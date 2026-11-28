@@ -1,10 +1,12 @@
 import type { LogEntry } from "./types.js";
 import { codeawMeta } from "./types.js";
+import { planEntriesFromToolUpdate } from "./steps.js";
 import { parentToolCallId } from "./subagent.js";
 import type { CompactGroup } from "./compact.js";
 
 export const DETAIL_THRESHOLD = 4 * 1024;
 const INLINE_INPUT_LIMIT = 1024;
+const CHECKLIST_INLINE_INPUT_LIMIT = 8 * 1024;
 
 function collaboration(update: any): boolean {
   // Match tool identities, never words inside a shell command or its arguments.
@@ -55,7 +57,8 @@ export function lazyToolEntry(entry: LogEntry, threshold = DETAIL_THRESHOLD): Lo
   const bytes = Buffer.byteLength(JSON.stringify(u));
   if (bytes < threshold) return entry;
   const { content, rawOutput, rawInput, _meta, ...header } = u;
-  if (rawInput !== undefined && Buffer.byteLength(JSON.stringify(rawInput)) <= INLINE_INPUT_LIMIT) header.rawInput = rawInput;
+  const inputLimit = planEntriesFromToolUpdate(u) ? CHECKLIST_INLINE_INPUT_LIMIT : INLINE_INPUT_LIMIT;
+  if (rawInput !== undefined && Buffer.byteLength(JSON.stringify(rawInput)) <= inputLimit) header.rawInput = rawInput;
   if (typeof header.title === "string" && header.title.length > 256) header.title = header.title.slice(0, 256) + "…";
   const meta = { ..._meta };
   delete meta.terminal_output;
@@ -121,6 +124,20 @@ export interface HistoryPage {
   before?: number;
 }
 
+function latestChecklistPlan(groups: CompactGroup[]): LogEntry | undefined {
+  for (let i = groups.length - 1; i >= 0; i--) {
+    for (let j = groups[i].entries.length - 1; j >= 0; j--) {
+      const entry = groups[i].entries[j];
+      if (entry.kind !== "update") continue;
+      const u = entry.update as any;
+      if ((u.sessionUpdate !== "tool_call" && u.sessionUpdate !== "tool_call_update") || parentToolCallId(u) || u.status === "failed") continue;
+      const entries = planEntriesFromToolUpdate(u);
+      if (entries) return { seq: entry.seq, t: entry.t, kind: "update", update: { sessionUpdate: "plan", entries } };
+    }
+  }
+  return undefined;
+}
+
 /**
  * The newest part of a compacted log. Session snapshots and an active turn state
  * come first wherever they appeared, so the page alone sets up the session.
@@ -133,10 +150,15 @@ export function tailPage(groups: CompactGroup[], options: HistoryOptions & { pag
   const lastState = groups.findLast((g) => g.entries[0]?.kind === "event" && g.entries[0].event.type === "state");
   const activeState = lastState && lastState.first < before && lastState.entries[0].kind === "event" &&
     lastState.entries[0].event.type === "state" && lastState.entries[0].event.state !== "idle";
+  const snapshots = groups.filter(isSnapshot).flatMap((g) => g.entries);
+  if (!snapshots.some((e) => e.kind === "update" && e.update.sessionUpdate === "plan")) {
+    const fallback = latestChecklistPlan(items);
+    if (fallback) snapshots.push(fallback);
+  }
   return {
     entries: [
       ...(activeState ? lastState.entries : []),
-      ...groups.filter(isSnapshot).flatMap((g) => g.entries),
+      ...snapshots,
       ...items.slice(start).flatMap((g) => g.entries),
     ],
     before,

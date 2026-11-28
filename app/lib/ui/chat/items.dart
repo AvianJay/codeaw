@@ -24,6 +24,7 @@ import '../common/markdown_image.dart';
 import 'agent_cards.dart';
 import 'codex_permissions.dart';
 import 'elicitation_sheet.dart';
+import 'plan_view.dart';
 import 'subagent_card.dart';
 import 'turn_summary.dart';
 import 'workflow_view.dart';
@@ -118,7 +119,14 @@ class TimelineItemView extends StatelessWidget {
                     : _ToolDetails(t, showInput: false, showEmpty: false, excludeText: t.subagent?.task),
                 itemBuilder: (child) => TimelineItemView(key: ValueKey(child.key), item: child, controller: controller, isLast: false, depth: depth + 1),
               )
-            : ToolCallCard(t, controller: controller),
+            : t.checklist != null
+                ? StepsToolCard(
+                    t,
+                    checklist: t.checklist!,
+                    extraDetails: t.status == 'failed' && !t.detailsDeferred ? _ToolDetails(t, showInput: false, showEmpty: false) : null,
+                    footer: toolReportsPolicyBlock(t) ? CodexPolicyHint(controller) : null,
+                  )
+                : ToolCallCard(t, controller: controller),
         PermissionItem p => PermissionCard(p, controller: controller),
         ElicitationItem e => ElicitationCard(e, controller: controller),
         NoticeItem n => _Note(icon: Icons.info_outline_rounded, text: n.description == null ? n.title : '${n.title}\n${n.description}'),

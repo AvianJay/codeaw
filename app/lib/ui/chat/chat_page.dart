@@ -17,6 +17,7 @@ import 'composer.dart';
 import 'chat_header.dart';
 import 'elicitation_sheet.dart';
 import 'items.dart';
+import 'plan_view.dart';
 import 'subagent_panel.dart';
 import 'working_indicator.dart';
 import 'scroll_to_latest.dart';
@@ -257,7 +258,7 @@ class _ChatPageState extends State<ChatPage> {
                                   content: Text(errorText(c.error!)),
                                   actions: [TextButton(onPressed: c.attach, child: const Text('重試'))],
                                 ),
-                              if (c.timeline.plan != null && c.timeline.plan!.isNotEmpty) _PlanPanel(c.timeline.plan!),
+                              if (c.timeline.planChecklist.isNotEmpty) PlanPanel(c.timeline.planChecklist),
                             ],
                           ),
                         ),
@@ -408,141 +409,6 @@ class _OlderHistory extends StatelessWidget {
                 icon: const Icon(Icons.history_rounded, size: 18),
                 label: Text(c.olderError ?? (ready ? '載入較早的訊息' : '連上電腦後可載入較早的訊息')),
               ),
-      ),
-    );
-  }
-}
-
-class _PlanPanel extends StatefulWidget {
-  const _PlanPanel(this.entries);
-  final List<Map<String, dynamic>> entries;
-
-  @override
-  State<_PlanPanel> createState() => _PlanPanelState();
-}
-
-class _PlanPanelState extends State<_PlanPanel> {
-  bool _open = false;
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    final total = widget.entries.length;
-    final done = widget.entries.where((e) => e['status'] == 'completed').length;
-    final current = widget.entries.firstWhere((e) => e['status'] == 'in_progress', orElse: () => const {});
-    // In the page's column above the conversation, so it never covers a message;
-    // kept as short as a single line so the conversation keeps its room.
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(12, 0, 12, 4),
-      child: Material(
-        color: scheme.surfaceContainerLow,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(CodeawRadii.md),
-          side: BorderSide(color: scheme.outlineVariant.withValues(alpha: .7)),
-        ),
-        clipBehavior: Clip.antiAlias,
-        child: InkWell(
-          onTap: () => setState(() => _open = !_open),
-          child: Stack(
-            children: [
-              Padding(
-                padding: EdgeInsets.fromLTRB(12, 7, 8, _open ? 12 : 7),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      children: [
-                        Icon(Icons.checklist_rounded, size: 18, color: scheme.primary),
-                        const SizedBox(width: 8),
-                        Text(
-                          '計畫 $done/$total',
-                          style: TextStyle(
-                            fontWeight: FontWeight.w600,
-                            fontSize: 13,
-                            color: scheme.onSurface,
-                            fontFeatures: const [FontFeature.tabularFigures()],
-                          ),
-                        ),
-                        const SizedBox(width: 10),
-                        if (!_open && current.isNotEmpty)
-                          Expanded(
-                            child: Text(
-                              '${current['content']}',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(fontSize: 13, color: scheme.onSurfaceVariant),
-                            ),
-                          )
-                        else
-                          const Spacer(),
-                        const SizedBox(width: 4),
-                        Icon(_open ? Icons.expand_less_rounded : Icons.expand_more_rounded, size: 20, color: scheme.outline),
-                      ],
-                    ),
-                    if (_open)
-                      for (final e in widget.entries)
-                        Padding(
-                          padding: const EdgeInsets.only(top: 10),
-                          child: Row(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Padding(
-                                padding: const EdgeInsets.only(top: 1),
-                                child: Icon(
-                                  switch (e['status']) {
-                                    'completed' => Icons.check_circle_rounded,
-                                    'in_progress' => Icons.radio_button_checked_rounded,
-                                    _ => Icons.radio_button_unchecked_rounded,
-                                  },
-                                  size: 16,
-                                  color: e['status'] == 'completed'
-                                      ? scheme.success
-                                      : e['status'] == 'in_progress'
-                                      ? scheme.primary
-                                      : scheme.outline,
-                                ),
-                              ),
-                              const SizedBox(width: 10),
-                              Expanded(
-                                child: Text(
-                                  '${e['content']}',
-                                  style: TextStyle(
-                                    fontSize: 13,
-                                    height: 1.4,
-                                    fontWeight: e['status'] == 'in_progress' ? FontWeight.w600 : FontWeight.w400,
-                                    decoration: e['status'] == 'completed' ? TextDecoration.lineThrough : null,
-                                    decorationColor: scheme.outline,
-                                    color: e['status'] == 'completed' ? scheme.outline : scheme.onSurface,
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                  ],
-                ),
-              ),
-              // Progress along the bottom edge; drawn, not a progress indicator, since it never animates.
-              Positioned(
-                left: 0,
-                right: 0,
-                bottom: 0,
-                height: 2.5,
-                child: Stack(
-                  fit: StackFit.expand,
-                  children: [
-                    ColoredBox(color: scheme.surfaceContainerHighest),
-                    FractionallySizedBox(
-                      alignment: Alignment.centerLeft,
-                      widthFactor: total == 0 ? 0 : done / total,
-                      child: ColoredBox(color: done == total ? scheme.success : scheme.primary),
-                    ),
-                  ],
-                ),
-              ),
-            ],
-          ),
-        ),
       ),
     );
   }

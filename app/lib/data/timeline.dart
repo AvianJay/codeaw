@@ -1,5 +1,6 @@
 import 'package:flutter/foundation.dart';
 
+import 'plan.dart';
 import 'subagent.dart';
 import 'tool_display.dart';
 import 'workflow.dart';
@@ -114,6 +115,7 @@ class ToolItem extends TimelineItem {
 
   SubagentInfo? get subagent => SubagentInfo.fromTool(name: name, title: title, input: rawInput, output: rawOutput, metadata: meta);
   WorkflowInfo? get workflow => WorkflowInfo.fromTool(name: name, title: title, input: rawInput, metadata: meta);
+  PlanChecklist? get checklist => PlanChecklist.fromTool(name: name, title: title, input: rawInput, metadata: meta);
   McpToolRef? get mcp => mcpToolOf(title: title, name: name, rawInput: rawInput, metadata: meta);
   String get displayTitle => toolTitle(title: title, name: name, rawInput: rawInput, metadata: meta);
 
@@ -335,6 +337,8 @@ class Timeline extends ChangeNotifier {
   int _anon = 0;
 
   List<Map<String, dynamic>>? plan;
+  int _planRevision = -1;
+  PlanChecklist get planChecklist => PlanChecklist.fromPlanEntries(plan);
   List<Map<String, dynamic>> commands = const [];
   String? modeId;
   List<Map<String, dynamic>>? configOptions;
@@ -619,6 +623,7 @@ class Timeline extends ChangeNotifier {
     _revision = 0;
     _hierarchyDirty = false;
     plan = null;
+    _planRevision = -1;
     commands = const [];
     modeId = null;
     usage = null;
@@ -677,6 +682,7 @@ class Timeline extends ChangeNotifier {
     _revision = source._revision;
     _anon = source._anon;
     plan = source.plan;
+    _planRevision = source._planRevision;
     commands = source.commands;
     modeId = source.modeId;
     configOptions = source.configOptions;
@@ -801,6 +807,7 @@ class Timeline extends ChangeNotifier {
       'revision': _revision,
       'anon': _anon,
       'plan': plan,
+      'planRevision': _planRevision,
       'commands': commands,
       'modeId': modeId,
       'configOptions': configOptions,
@@ -947,6 +954,7 @@ class Timeline extends ChangeNotifier {
       .._revision = (s['revision'] as num).toInt()
       .._anon = (s['anon'] as num).toInt()
       ..plan = s['plan'] == null ? null : maps(s['plan'])
+      .._planRevision = (s['planRevision'] as num?)?.toInt() ?? -1
       ..commands = maps(s['commands'])
       ..modeId = s['modeId'] as String?
       ..configOptions = s['configOptions'] == null
@@ -965,6 +973,17 @@ class Timeline extends ChangeNotifier {
     for (final e in (map(s['activeTools']) ?? const {}).entries) {
       final tool = timeline._byKey[e.key];
       if (tool is ToolItem) timeline._activeTools[tool] = time(e.value)!;
+    }
+    if (timeline.plan == null) {
+      ToolItem? latest;
+      for (final item in timeline.items.whereType<ToolItem>()) {
+        if (item.parentToolCallId != null || item.status == 'failed' || item.checklist == null) continue;
+        if (latest == null || item.activityRevision >= latest.activityRevision) latest = item;
+      }
+      if (latest != null) {
+        timeline.plan = [for (final step in latest.checklist!.steps) step.toPlanEntry()];
+        timeline._planRevision = latest.activityRevision;
+      }
     }
     return timeline;
   }
@@ -1055,6 +1074,10 @@ class Timeline extends ChangeNotifier {
       if (known == null || known.revision < value.revision) _agentStates[key] = value;
     }
     if (older._revision > _revision) _revision = older._revision;
+    if (plan == null && older.plan != null) {
+      plan = older.plan;
+      _planRevision = older._planRevision;
+    }
     for (final MapEntry(:key, :value) in older._detachedPromptEvents.entries) {
       (_detachedPromptEvents[key] ??= []).insertAll(0, value);
     }
@@ -1190,6 +1213,14 @@ class Timeline extends ChangeNotifier {
         _dirty.add(item);
         final statesRevision = objectMap(objectMap(u['_meta'])['codeaw'])['agentStatesSeq'];
         _recordAgentStates(u, statesRevision is num ? statesRevision.toInt() : revision);
+        if (item.parentToolCallId == null && item.status != 'failed') {
+          final checklist = item.checklist;
+          if (checklist != null && revision >= _planRevision) {
+            plan = [for (final step in checklist.steps) step.toPlanEntry()];
+            _planRevision = revision;
+            _snapshotChanged = true;
+          }
+        }
         if (turnStartedAt == null || !at.isBefore(turnStartedAt!)) {
           if (item.status == 'pending' || item.status == 'in_progress') {
             _activeTools.putIfAbsent(item, () => at);
@@ -1199,8 +1230,11 @@ class Timeline extends ChangeNotifier {
         }
         if (before != (activeTool, activeTool?.title, activeTool?.displayTitle, activeTool?.kind, activity)) _snapshotChanged = true;
       case 'plan':
-        plan = (u['entries'] as List?)?.whereType<Map<String, dynamic>>().toList();
-        _snapshotChanged = true;
+        if (revision >= _planRevision) {
+          plan = (u['entries'] as List?)?.whereType<Map<String, dynamic>>().toList();
+          _planRevision = revision;
+          _snapshotChanged = true;
+        }
       case 'available_commands_update':
         commands = (u['availableCommands'] as List?)?.whereType<Map<String, dynamic>>().toList() ?? const [];
         _snapshotChanged = true;

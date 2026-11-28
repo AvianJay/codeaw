@@ -12,6 +12,7 @@ import { VERSION } from "../version.js";
 import { compactGroups, compactLog, type CompactGroup } from "./compact.js";
 import { planFork, type ForkPlan } from "./fork.js";
 import { historyOptions, olderPage, preferFullReplay, projectEntry, tailPage, type HistoryOptions, type HistoryPage } from "./history.js";
+import { checklistKindOfToolUpdate, planEntriesFromToolUpdate } from "./steps.js";
 import { parentToolCallId } from "./subagent.js";
 import { WorkTracker } from "./work-status.js";
 import type { LiveActivityPush, ActivitySnapshot } from "../notify/live-activity.js";
@@ -118,6 +119,10 @@ class BridgeSession {
   replaying = 0;
   /** Notices already in the log, so a resumed agent cannot repeat them. */
   notices?: Set<string>;
+  /** Latest plan entries emitted in this session, to avoid duplicate checklist snapshots. */
+  lastPlan?: acp.PlanEntry[];
+  /** Top-level checklist tools whose follow-up updates may omit `name`/`title`. */
+  checklistTools?: Map<string, "steps" | "plan" | "todos">;
   activating?: Promise<void>;
   midRun?: { type: string; mid: string; parent?: string };
   lastActivity = Date.now();
@@ -1069,6 +1074,8 @@ export class SessionManager implements AgentHandlers, McpHost {
     s.midRun = undefined;
     s.emitted = undefined;
     s.notices = undefined;
+    s.lastPlan = undefined;
+    s.checklistTools = undefined;
     s.work.reset();
     for (const c of s.subscribers) void c.notify("_codeaw/replay", { sessionId: s.id, mode: "full", epoch: s.meta.epoch, lastSeq: 0 });
     // Build the authoritative log first, then send its compact transport projection.
@@ -1144,6 +1151,9 @@ export class SessionManager implements AgentHandlers, McpHost {
       case "session_info_update":
         if (typeof update.title === "string") s.meta.title = update.title;
         break;
+      case "plan":
+        if (Array.isArray(update.entries)) s.lastPlan = update.entries;
+        break;
       case "notice": {
         // Agents repeat configuration warnings on every resume; show each one once per chat.
         const seen = this.noticeKeys(s);
@@ -1172,6 +1182,19 @@ export class SessionManager implements AgentHandlers, McpHost {
       s.midRun = undefined;
     }
     this.append(s, { kind: "update", update });
+    if ((update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") && !parentToolCallId(update)) {
+      const id = typeof update.toolCallId === "string" ? update.toolCallId : undefined;
+      const detected = checklistKindOfToolUpdate(update);
+      if (id && detected) (s.checklistTools ??= new Map()).set(id, detected);
+      const kind = detected ?? (id ? s.checklistTools?.get(id) : undefined);
+      if (kind && update.status !== "failed") {
+        const entries = planEntriesFromToolUpdate(update, kind);
+        if (entries && !sameJson(entries, s.lastPlan)) {
+          s.lastPlan = entries;
+          this.append(s, { kind: "update", update: { sessionUpdate: "plan", entries } });
+        }
+      }
+    }
     if (s.work.ingest(update) && s.state !== "idle" && !s.workTimer) {
       s.workTimer = setTimeout(() => { s.workTimer = undefined; this.activity(s); }, 500);
       s.workTimer.unref();

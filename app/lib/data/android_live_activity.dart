@@ -8,6 +8,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'bridge_client.dart';
 import 'model_family.dart';
 import 'models.dart';
+import 'plan.dart';
 import 'session_controller.dart';
 import 'sessions_model.dart';
 import 'timeline.dart';
@@ -309,8 +310,8 @@ class LiveActivityTracker extends ChangeNotifier {
       'startedAt': timeline?.turnStartedAt?.millisecondsSinceEpoch,
       // ACP plan entry statuses: pending, in_progress, completed.
       'steps': [
-        for (final e in timeline?.plan ?? const <Map<String, dynamic>>[])
-          '${e['status'] ?? 'pending'}',
+        for (final step in (timeline?.planChecklist ?? const PlanChecklist([])).steps)
+          step.acpStatus,
       ],
     };
   }
@@ -344,6 +345,7 @@ class LiveActivityTracker extends ChangeNotifier {
     null => '執行中',
     TurnActivity.thinking => '思考中',
     TurnActivity.responding => '回覆中',
+    TurnActivity.tool when t?.activeTool?.checklist != null => '更新步驟',
     TurnActivity.tool when t?.activeTool?.mcp != null => '使用整合',
     TurnActivity.tool => switch (t?.activeTool?.kind) {
       'read' => '讀取檔案',

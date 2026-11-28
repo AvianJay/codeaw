@@ -1,6 +1,7 @@
 /// Readable labels for tool calls whose adapters only report a machine name.
 library;
 
+import 'plan.dart';
 import 'subagent.dart';
 
 // Claude Code, Kimi and DeepSeek Harness: `mcp__<server>__<tool>`; codex-acp: `mcp.<server>.<tool>`.
@@ -85,6 +86,12 @@ String shellCommand(String command) {
 
 /// One line of tool title for lists, banners and progress text.
 String toolTitle({String? title, String? name, Object? rawInput, Object? metadata}) {
+  final checklist = PlanChecklist.fromTool(title: title, name: name, input: rawInput, metadata: metadata);
+  if (checklist != null) {
+    final summary = checklist.summary;
+    return summary == null ? '步驟 ${checklist.progressLabel}' : '步驟 ${checklist.progressLabel} · $summary';
+  }
+  if (PlanChecklist.isChecklistTool(title: title, name: name, metadata: metadata)) return '更新步驟';
   final mcp = mcpToolOf(title: title, name: name, rawInput: rawInput, metadata: metadata);
   final shown = nonEmptyString(title);
   return argumentTitle(mcp?.arguments ?? objectMap(rawInput)) ?? mcp?.label ?? (shown == null ? null : shellCommand(shown)) ?? nonEmptyString(name) ?? '工具';

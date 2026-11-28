@@ -53,6 +53,7 @@ class _WorkingIndicatorState extends State<WorkingIndicator> {
             : switch (timeline.activity) {
                 TurnActivity.thinking => '思考中…',
                 TurnActivity.responding => '回覆中…',
+                TurnActivity.tool when tool?.checklist != null => '更新步驟中…',
                 TurnActivity.tool when tool?.mcp != null => '使用 MCP 工具中…',
                 TurnActivity.tool => switch (tool?.kind) {
                   'read' => '讀取檔案中…',

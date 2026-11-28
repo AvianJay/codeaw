@@ -1,3 +1,4 @@
+import { checklistToolSummary } from "./steps.js";
 import { parentToolCallId } from "./subagent.js";
 import { codeawMeta, type TurnState } from "./types.js";
 
@@ -43,7 +44,7 @@ export class WorkTracker {
       const input = update.rawInput;
       const command = input?.command ?? input?.cmd;
       const kind = update.kind ?? (old?.phase === "command" ? "execute" : undefined);
-      const text = command != null ? (Array.isArray(command) ? command.join(" ") : String(command)) : update.title ?? old?.text ?? "使用工具";
+      const text = command != null ? (Array.isArray(command) ? command.join(" ") : String(command)) : checklistToolSummary(update) ?? update.title ?? old?.text ?? "使用工具";
       this.put(key, { nativeKey: key, phase: kind === "execute" ? "command" : "tool", text,
         status: update.status ?? old?.status ?? "pending", order: ++this.order });
       return true;
