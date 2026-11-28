@@ -104,7 +104,7 @@ Windows 背景 bridge、系統匣與登入啟動由附帶的 `codeaw-launcher.ex
 | `agents.<id>.transport: agy` | 使用 Antigravity CLI 的原生 NDJSON 串流；省略時使用 ACP |
 | `agents.<id>.geminiEnvFile` | 選擇讓 bridge 讀取 CC Switch 的 Gemini `.env`，只匯入 key、endpoint、預設 model |
 | `notifications.ntfy` | 推播設定，見下方 |
-| `mcp.enabled` / `mcp.instructions` / `agents.<id>.mcp` | 給 agent 的 codeaw 工具與提示詞，見[讓 agent 使用 codeaw](#讓-agent-使用-codeaw工具與提示詞) |
+| `mcp.enabled` / `mcp.conversations` / `mcp.instructions` / `agents.<id>.mcp` | 給 agent 的 codeaw 工具與提示詞，見[讓 agent 使用 codeaw](#讓-agent-使用-codeaw工具與提示詞) |
 | `idleSessionCloseMinutes` / `idleAgentStopMinutes` | 閒置多久後釋放 agent 資源（需要時會自動恢復） |
 | `autoUpdateAgents` | 預設 `true`；每天自動更新由 Codeaw 安裝的 ACP adapter，取得新模型。設為 `false` 關閉 |
 
@@ -138,9 +138,9 @@ bridge 內建一個名為 `codeaw` 的 MCP 伺服器，開新對話或重新開�
 | `suggest_replies` | 回合結束時，在輸入框上方顯示可點的快速回覆；點一下就當成你的下一則訊息送出 |
 | `notify` | 回合進行中主動通知你。正在看該對話時只顯示在對話裡；App 開在其他畫面時顯示於 App 內；App 在背景時發系統通知；沒有任何裝置顯示時改走 ntfy。每個對話每分鐘最多 4 則 |
 
-這些工具只是把內容呈現給你，不會動到電腦上的東西，所以不會跳出權限詢問。
+這三個呈現工具不會跳出權限詢問。`show_files` 會回傳如 `<codeaw-files id="k_...">` 的標記；AI 把它單獨放一行，就能把該組檔案放在回覆上方、段落之間或下方。不放標記時，檔案會放在該回合最後一段回覆底下。這需要同時更新 bridge 和 App。
 
-bridge 同時會告訴 agent：它正透過 codeaw 被使用、你通常在手機上且看不到電腦畫面，以及這三個工具的用途。要加上自己的提示詞，在 `~/.codeaw/config.yaml` 加入（最多 4000 字元）後重新載入 bridge：
+bridge 同時會告訴 agent：它正透過 codeaw 被使用、你通常在手機上且看不到電腦畫面，以及可用工具的用途。要加上自己的提示詞，在 `~/.codeaw/config.yaml` 加入（最多 4000 字元）後重新載入 bridge：
 
 ```yaml
 mcp:
@@ -169,6 +169,28 @@ mcp:
 另外，若 bridge 本身是從 Claude Code session 裡啟動（例如由 Claude 桌面 app 的 agent 重新啟動），它會先移除該 session 帶來的 `CLAUDECODE`、`CLAUDE_CODE_*`、`CLAUDE_AGENT_SDK_*`、`ANTHROPIC_DEFAULT_*_MODEL` 等變數（保留 `CLAUDE_CODE_GIT_BASH_PATH`），否則 agent 會沿用桌面 app 代管的登入，回合以「Authentication required」結束。
 
 關閉全部：`mcp: { enabled: false }`；只對某個 agent 關閉：`agents.<id>.mcp: false`。
+
+#### 跨 ACP 對話（選用）
+
+在 `~/.codeaw/config.yaml` 的 `mcp:` 區塊加上 `conversations: true`，再重新啟動 bridge。啟用後，受信任的 agent 可以操作**同一工作目錄**內已由 Codeaw 管理的 ACP 對話；不會掃描其他專案或匯入任意原生聊天紀錄。
+
+| 工具 | 用途 |
+|---|---|
+| `list_conversations` | 查詢可用的 ACP agent 和同工作目錄的其他對話 |
+| `create_conversation` | 在指定 agent 開一個空對話；未指定時沿用目前 agent |
+| `continue_conversation` | 對另一個空閒的對話送出一則訊息；在原對話放可點開的入口 |
+| `follow_conversation` | 用游標追蹤對話文字與狀態；已授權主 Agent 審查時，也會列出待審項目 |
+| `respond_conversation_permission` | 主 Agent 逐筆批准或拒絕已授權回合的工具請求 |
+| `ask_user` | 在聊天中顯示選擇題或文字表單，等待你回答，不會代替權限確認 |
+| `get_conversation_settings` / `set_conversation_setting` | 讀取和調整目前或指定對話的模型、思考等級及其他由 ACP 提供的底部選單設定 |
+
+`continue_conversation` 會啟動新的 AI 回合，可能消耗額度或執行工具。已有回合在跑時不會插隊，目標 Agent 也不能在受委派的回合再轉派。
+
+- **你親自確認（`user`，預設）**：權限提示照原本的方式出現在目標對話。
+- **主 Agent 審查（`review`）**：你先在原對話授權這個回合。主 Agent 之後可以逐筆選「允許一次」或「拒絕一次」；你也仍可在目標對話處理。
+- **自動批准（`auto_approve`）**：你先在原對話授權這個回合。只會自動選目標 Agent 提供的「允許一次」，不會選「永遠允許」、解除沙箱、改變系統權限或回答表單。
+
+設定工具只接受 Agent 有提供的選項，不改成新對話的預設。切換模型後可重新讀取可用思考等級；權限或模式變更會先請你在 App 確認。
 
 這個 MCP 伺服器只聽 `127.0.0.1` 的隨機埠，不會出現在 Tailscale 位址上；每個對話有自己的 token，和裝置配對的 token 互不通用。
 

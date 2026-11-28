@@ -44,13 +44,13 @@ Map<String, dynamic> _card(String id, Map<String, dynamic> card) => _event({'typ
 
 Map<String, dynamic> _replies(String id, List<String> replies) => _card(id, {'kind': 'replies', 'replies': replies});
 
-void _say(Timeline t, String type, String mid, String text, {String? promptId}) {
+void _say(Timeline t, String type, String mid, String text, {String? promptId, String? turnId}) {
   t.apply('session/update', {
     'update': {
       'sessionUpdate': type,
       'content': {'type': 'text', 'text': text},
       '_meta': {
-        'codeaw': {'mid': mid, 'promptId': ?promptId},
+        'codeaw': {'mid': mid, 'promptId': ?promptId, 'turnPromptId': ?turnId},
       },
     },
   });
@@ -149,7 +149,7 @@ void main() {
               listenable: controller.timeline,
               builder: (context, _) => ListView(
                 children: [
-                  for (final item in chatTimelineItems(controller))
+                  for (final item in chatTimelineLayout(controller).items)
                     TimelineItemView(key: ValueKey(item.key), item: item, controller: controller, isLast: false),
                 ],
               ),
@@ -205,6 +205,118 @@ void main() {
     await tester.pumpAndSettle();
     expect(opened, [r'C:\out\report.pdf']);
     expect(find.text('file viewer'), findsOneWidget);
+  });
+
+  testWidgets('places scoped file groups above, between, and below streamed reply text', (tester) async {
+    final client = _Client();
+    final c = SessionController(client, 'claude:one');
+    addTearDown(c.dispose);
+    addTearDown(client.dispose);
+    final t = c.timeline;
+    void file(String id, String name, [String turn = 'p1']) => t.apply('_codeaw/event', _card(id, {
+      'kind': 'files', 'turnPromptId': turn,
+      'files': [{'path': 'C:/out/$name', 'name': name}],
+    }));
+    await tester.pumpWidget(MaterialApp(home: Scaffold(body: ListenableBuilder(
+      listenable: t,
+      builder: (context, _) {
+        final layout = chatTimelineLayout(c);
+        return ListView(children: [
+          for (final item in layout.items) TimelineItemView(
+            key: ValueKey(item.key), item: item, files: layout.files[item] ?? const [], controller: c, isLast: true,
+          ),
+        ]);
+      },
+    ))));
+    t.apply('_codeaw/event', _event({'type': 'state', 'state': 'running', 'queued': 0, 'turnStartedAt': 1000, 'turnPromptId': 'p1'}));
+    file('k_top', 'top.txt');
+    file('k_middle', 'middle.txt');
+    file('k_bottom', 'bottom.txt');
+    _say(t, 'agent_message_chunk', 'a1', '<codeaw-files id="k_top">\n\nFirst paragraph', turnId: 'p1');
+    _say(t, 'agent_message_chunk', 'a2', 'Second paragraph\n\n<codeaw-files id=k_mid', turnId: 'p1');
+    t.flush();
+    await tester.pump();
+    final second = find.text('Second paragraph', findRichText: true);
+    double y(Finder finder) => tester.getTopLeft(finder).dy;
+    expect(y(second), lessThan(y(find.text('middle.txt'))));
+
+    _say(t, 'agent_message_chunk', 'a2', 'dle />\n\nLast paragraph\n\n<codeaw-files id=k_middle>', turnId: 'p1');
+    t.flush();
+    await tester.pump();
+    final first = find.text('First paragraph', findRichText: true);
+    final last = find.text('Last paragraph', findRichText: true);
+    expect(y(find.text('top.txt')), lessThan(y(first)));
+    expect(y(second), lessThan(y(find.text('middle.txt'))));
+    expect(y(find.text('middle.txt')), lessThan(y(last)));
+    expect(y(last), lessThan(y(find.text('bottom.txt'))));
+    expect(find.text('middle.txt'), findsOneWidget);
+    expect(find.textContaining('codeaw-files', findRichText: true), findsNothing);
+
+    // Cache and replay keep the association, and other turns cannot claim a card.
+    final snapshot = Timeline.fromSnapshot(t.toSnapshot());
+    t.replaceWith(snapshot);
+    _say(t, 'agent_message_chunk', 'a3', '<codeaw-files id=k_bottom>', turnId: 'p2');
+    t.flush();
+    await tester.pump();
+    expect(y(last), lessThan(y(find.text('bottom.txt'))));
+    expect(find.text('bottom.txt'), findsOneWidget);
+  });
+
+  test('does not place cards at examples in code or claim cards without a matching turn', () {
+    final c = SessionController(_Client(), 'claude:one');
+    addTearDown(c.dispose);
+    addTearDown(c.client.dispose);
+    final t = c.timeline;
+    t.apply('_codeaw/event', _card('k_example', {'kind': 'files', 'turnPromptId': 'p1'}));
+    t.apply('_codeaw/event', _card('k_orphan', {'kind': 'files', 'turnPromptId': 'orphan'}));
+    _say(t, 'agent_message_chunk', 'a1', '```html\n<codeaw-files id=k_example>\n```\n\n    <codeaw-files id=k_example>', turnId: 'p1');
+    _say(t, 'agent_message_chunk', 'a2', 'Done', turnId: 'p1');
+    t.flush();
+    final layout = chatTimelineLayout(c);
+    expect(layout.files.keys.single.mid, 'a2');
+    expect(layout.files.values.single.single.cardId, 'k_example');
+    expect(layout.items.whereType<CardItem>().single.cardId, 'k_orphan');
+  });
+
+  testWidgets('opens a linked ACP conversation from its card', (tester) async {
+    final c = SessionController(_Client(), 'claude:one');
+    addTearDown(c.dispose);
+    addTearDown(c.client.dispose);
+    final router = GoRouter(routes: [
+      GoRoute(path: '/', builder: (_, _) => Scaffold(body: AgentCardView(
+        CardItem('card:k_1', 'k_1', {'kind': 'conversation', 'sessionId': 'codex:target', 'title': 'Codex'}),
+        controller: c,
+      ))),
+      GoRoute(path: '/session', builder: (_, state) => Scaffold(body: Text(state.uri.queryParameters['id']!))),
+    ]);
+    addTearDown(router.dispose);
+    await tester.pumpWidget(MaterialApp.router(routerConfig: router));
+    await tester.tap(find.text('Codex'));
+    await tester.pumpAndSettle();
+    expect(find.text('codex:target'), findsOneWidget);
+  });
+
+  testWidgets('shows the target task in a delegated permission confirmation', (tester) async {
+    final c = SessionController(_Client(), 'claude:one');
+    addTearDown(c.dispose);
+    addTearDown(c.client.dispose);
+    final t = c.timeline;
+    t.apply('_codeaw/event', _event({
+      'type': 'permission_request', 'requestId': 'r_grant', 'options': [],
+      'toolCall': {
+        'title': '讓主 Agent 逐筆審查工具，只限一回合',
+        '_meta': {'codeaw': {'mcpConfirmation': true}},
+        'content': [{'type': 'content', 'content': {'type': 'text', 'text': '目標：Fake（fake:target）\n\nReview the changes'}}],
+      },
+    }));
+    t.flush();
+    await tester.pumpWidget(MaterialApp(home: Scaffold(body: PermissionCard(t.items.whereType<PermissionItem>().single, controller: c))));
+    expect(find.textContaining('逐筆審查工具'), findsOneWidget);
+    expect(find.textContaining('Review the changes'), findsNothing);
+    await tester.tap(find.text('檢視授權內容'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('fake:target'), findsOneWidget);
+    expect(find.textContaining('Review the changes'), findsOneWidget);
   });
 
   testWidgets('sends a quick reply on tap and withdraws the offer', (tester) async {

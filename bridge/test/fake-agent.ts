@@ -28,6 +28,8 @@ interface StoredSession {
   title?: string;
   updatedAt: string;
   mode: string;
+  model?: string;
+  effort?: string;
   history: acp.SessionUpdate[];
   nativeHistory?: acp.SessionNotification[];
   /** The MCP servers each session setup request carried, for tests to inspect. */
@@ -59,7 +61,7 @@ function opened(client: { notify(method: string, params: any): Promise<void> }, 
   setTimeout(() => void client.notify("session/update", { sessionId, update: CONFIG_WARNING }), 0);
 }
 
-function configOptions(mode: string): acp.SessionConfigOption[] {
+function configOptions(mode: string, session?: StoredSession): acp.SessionConfigOption[] {
   return [
     {
       id: "mode",
@@ -72,6 +74,12 @@ function configOptions(mode: string): acp.SessionConfigOption[] {
         { value: "code", name: "Code" },
       ],
     } as acp.SessionConfigOption,
+    ...(process.env.FAKE_AGENT_MODEL_SETTINGS === "1" ? [
+      { id: "model", name: "Model", category: "model", type: "select", currentValue: session?.model ?? "fast",
+        options: [{ value: "fast", name: "Fast" }, { value: "deep", name: "Deep" }] },
+      { id: "reasoning_effort", name: "Effort", category: "thought_level", type: "select", currentValue: session?.effort ?? "low",
+        options: [{ value: "low", name: "Low" }, ...(session?.model === "deep" ? [{ value: "high", name: "High" }] : [])] },
+    ] as acp.SessionConfigOption[] : []),
   ];
 }
 
@@ -154,7 +162,7 @@ const app = acp
       for (const update of s.history) await ctx.client.notify("session/update", { sessionId: ctx.params.sessionId, update });
     }
     opened(ctx.client, ctx.params.sessionId);
-    return { configOptions: configOptions(s.mode) };
+    return { configOptions: configOptions(s.mode, s) };
   })
   .onRequest("session/resume", (ctx) => {
     const s = sessions[ctx.params.sessionId];
@@ -164,7 +172,7 @@ const app = acp
     // Like Codex: resume resets the mode.
     s.mode = "ask";
     opened(ctx.client, ctx.params.sessionId);
-    return { configOptions: configOptions(s.mode) };
+    return { configOptions: configOptions(s.mode, s) };
   })
   .onRequest("session/fork", (ctx) => {
     const s = sessions[ctx.params.sessionId];
@@ -196,9 +204,17 @@ const app = acp
   })
   .onRequest("session/set_config_option", (ctx) => {
     const s = sessions[ctx.params.sessionId];
-    s.mode = String((ctx.params as any).value);
+    const value = String((ctx.params as any).value);
+    if (process.env.FAKE_AGENT_MODEL_SETTINGS === "1" && ctx.params.configId === "model") {
+      s.model = value;
+      s.effort = "low";
+    } else if (process.env.FAKE_AGENT_MODEL_SETTINGS === "1" && ctx.params.configId === "reasoning_effort") {
+      s.effort = value;
+    } else {
+      s.mode = value;
+    }
     save();
-    return { configOptions: configOptions(s.mode) };
+    return { configOptions: configOptions(s.mode, s) };
   })
   .onNotification("session/cancel", (ctx) => {
     const l = live.get(ctx.params.sessionId);

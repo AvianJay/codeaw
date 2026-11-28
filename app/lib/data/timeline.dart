@@ -34,6 +34,8 @@ class MessageItem extends TimelineItem {
   final String mid;
   final parts = <Map<String, dynamic>>[];
   String? promptId;
+  String? replyTurnId;
+  String? sourceSessionId;
   bool queued = false;
   bool steered = false;
   String? receipt;
@@ -723,6 +725,8 @@ class Timeline extends ChangeNotifier {
                 'mid': m.mid,
                 'parts': m.parts,
                 'promptId': m.promptId,
+                if (m.replyTurnId != null) 'replyTurnId': m.replyTurnId,
+                if (m.sourceSessionId != null) 'sourceSessionId': m.sourceSessionId,
                 'queued': m.queued,
                 'steered': m.steered,
                 'receipt': m.receipt,
@@ -842,6 +846,8 @@ class Timeline extends ChangeNotifier {
                 )
                 ..parts.addAll(maps(j['parts']))
                 ..promptId = j['promptId'] as String?
+                ..replyTurnId = j['replyTurnId'] as String?
+                ..sourceSessionId = j['sourceSessionId'] as String?
                 ..queued = j['queued'] == true
                 ..steered = j['steered'] == true
                 ..receipt = j['receipt'] as String?
@@ -1125,6 +1131,8 @@ class Timeline extends ChangeNotifier {
         item.activityRevision = revision;
         if (codeaw != null) {
           item.promptId ??= codeaw['promptId'] as String?;
+          item.replyTurnId ??= codeaw['turnPromptId'] as String?;
+          item.sourceSessionId ??= codeaw['sourceSessionId'] as String?;
           if (codeaw['queued'] is bool) item.queued = codeaw['queued'] as bool;
           if (codeaw['steered'] is bool) item.steered = codeaw['steered'] as bool;
           if (codeaw['receipt'] == 'read') item.receipt = 'read';

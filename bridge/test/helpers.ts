@@ -49,6 +49,8 @@ export interface TestBridgeOptions {
   followMs?: number;
   /** The fake agent re-reads its saved state on every load, so a test can add turns "elsewhere". */
   reloadOnLoad?: boolean;
+  otherAgents?: string[];
+  modelSettings?: boolean;
 }
 
 export interface TestBridge {
@@ -65,17 +67,26 @@ export async function startTestBridge(opts: TestBridgeOptions = {}): Promise<Tes
   const home = opts.home ?? fs.mkdtempSync(path.join(os.tmpdir(), "codeaw-test-"));
   const config = ConfigSchema.parse({
     workspaces: [home],
-    agents: {
-      [opts.agentId ?? "fake"]: {
-        name: "Fake",
+    agents: Object.fromEntries([opts.agentId ?? "fake", ...(opts.otherAgents ?? [])].map((id) => {
+      const primary = id === (opts.agentId ?? "fake");
+      return [id, {
+        name: primary ? "Fake" : id,
         command: process.execPath,
         args: ["--import", "tsx", FAKE_AGENT],
         cwd: BRIDGE_DIR,
-        env: { FAKE_AGENT_STATE: path.join(home, "fake-state.json"), FAKE_AGENT_STEERING: opts.steering ? "1" : "0", FAKE_AGENT_FORK: opts.fork ? "1" : "0", FAKE_AGENT_TOUCH_ON_OPEN: opts.touchOnOpen ? "1" : "0", FAKE_AGENT_MCP: opts.mcpHttp ? "http" : "stdio", FAKE_AGENT_RELOAD: opts.reloadOnLoad ? "1" : "0" },
+        env: {
+          FAKE_AGENT_STATE: path.join(home, primary ? "fake-state.json" : `${id}-state.json`),
+          FAKE_AGENT_STEERING: opts.steering ? "1" : "0",
+          FAKE_AGENT_FORK: opts.fork ? "1" : "0",
+          FAKE_AGENT_TOUCH_ON_OPEN: opts.touchOnOpen ? "1" : "0",
+          FAKE_AGENT_MCP: opts.mcpHttp ? "http" : "stdio",
+          FAKE_AGENT_RELOAD: opts.reloadOnLoad ? "1" : "0",
+          FAKE_AGENT_MODEL_SETTINGS: opts.modelSettings ? "1" : "0",
+        },
         ...(opts.desktopSync !== undefined ? { desktopSync: opts.desktopSync } : {}),
         ...opts.agent,
-      },
-    },
+      }];
+    })),
     ...(opts.mcp ? { mcp: opts.mcp } : {}),
     notifications: opts.ntfy ? { ntfy: opts.ntfy } : {},
   });

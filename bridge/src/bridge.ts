@@ -114,7 +114,7 @@ export async function startBridge(loaded: LoadedConfig, opts: BridgeOptions = {}
   manager.liveActivity = liveActivity;
   let mcp: McpServer | undefined;
   if (config.mcp.enabled) {
-    mcp = new McpServer(manager, { hostName: os.hostname(), instructions: config.mcp.instructions });
+    mcp = new McpServer(manager, { hostName: os.hostname(), ...config.mcp });
     // Agents work without the bridge's tools; a busy loopback must not stop the bridge.
     try { await mcp.start(); manager.mcp = mcp; }
     catch (err) { log.warn(`agents will not get codeaw tools: ${(err as Error).message}`); mcp = undefined; }

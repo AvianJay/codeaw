@@ -76,12 +76,14 @@ export const ConfigSchema = z.object({
   remoteDesktop: z.object({ enabled: z.boolean().default(false) }).default({ enabled: false }),
   agents: z.record(z.string().regex(/^[a-z0-9][a-z0-9_-]*$/), AgentConfigSchema),
   notifications: z.object({ ntfy: NtfySchema.optional(), liveActivity: LiveActivitySchema.optional() }).default({}),
-  /** The bridge's own MCP server: tools that let an agent present things in the app. */
+  /** The bridge's own MCP server for presentation and optional ACP conversation tools. */
   mcp: z.object({
     enabled: z.boolean().default(true),
+    /** Allow trusted MCP agents to read and prompt other Codeaw chats in the same directory. */
+    conversations: z.boolean().default(false),
     /** Extra text for the agent, after the description of the tools. */
     instructions: z.string().max(4000).optional(),
-  }).default({ enabled: true }),
+  }).default({ enabled: true, conversations: false }),
   /** Release an idle agent-side session (frees e.g. claude.exe) after this many minutes. */
   idleSessionCloseMinutes: z.number().min(1).default(30),
   /** Stop an agent process with no live sessions after this many minutes. */

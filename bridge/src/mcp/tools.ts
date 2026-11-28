@@ -12,11 +12,21 @@ export const MCP_SERVER_NAME = "codeaw";
 export type NotifyDelivery = "watching" | "devices" | "push" | "none";
 
 /** What the tools need from the session layer. */
+export type DelegatedPermissions = "user" | "review" | "auto_approve";
+
 export interface McpHost {
   /** Undefined once the chat is gone. */
   mcpSession(sessionId: string): { cwd: string } | undefined;
   /** Adds a card to the chat. `share` lists files paired devices may now read. */
-  showCard(sessionId: string, card: Card, share?: string[]): void;
+  showCard(sessionId: string, card: Card, share?: string[]): string;
+  mcpListConversations(source: string, offset: number): unknown;
+  mcpCreateConversation(source: string, agentId?: string): Promise<unknown>;
+  mcpContinueConversation(source: string, target: string, message: string, permissions: DelegatedPermissions): Promise<unknown>;
+  mcpRespondPermission(source: string, target: string, promptId: string, requestId: string, decision: "allow" | "reject"): unknown;
+  mcpAskUser(source: string, question: string, choices?: string[]): Promise<unknown>;
+  mcpGetSettings(source: string, target?: string): unknown;
+  mcpSetSetting(source: string, id: string, value: string | boolean, target?: string): Promise<unknown>;
+  mcpFollowConversation(source: string, target: string, cursor?: string): unknown;
   notifyUser(sessionId: string, notice: { title?: string; message: string; urgent: boolean }): Promise<NotifyDelivery>;
   /** Replaces the task list shown above the composer. */
   showPlan(sessionId: string, entries: acp.PlanEntry[]): void;
@@ -32,6 +42,8 @@ export interface McpTool {
   title: string;
   description: string;
   inputSchema: Record<string, unknown>;
+  mutates?: boolean;
+  mayRunTools?: boolean;
   run(args: Record<string, unknown>, sessionId: string, host: McpHost): Promise<string> | string;
 }
 
@@ -44,7 +56,7 @@ const MAX_MESSAGE_LENGTH = 500;
 const NOTIFY_WINDOW_MS = 60_000;
 const NOTIFY_LIMIT = 4;
 
-function text(value: unknown, name: string, limit: number, required = false): string | undefined {
+export function text(value: unknown, name: string, limit: number, required = false): string | undefined {
   if (value === undefined || value === null || value === "") {
     if (required) throw new ToolError(`${name} is required`);
     return undefined;
@@ -86,8 +98,8 @@ function showFiles(args: Record<string, unknown>, sessionId: string, host: McpHo
   // Showing half of what was asked would look like the whole answer.
   if (problems.length) throw new ToolError(`Nothing was shown. ${problems.join("; ")}. Relative paths resolve against ${session.cwd}.`);
   const title = text(args.title, "title", MAX_TITLE_LENGTH);
-  host.showCard(sessionId, { kind: "files", ...(title ? { title } : {}), files }, files.map((file) => file.path));
-  return `Shown in the user's chat: ${files.map((file) => file.name).join(", ")}. They can preview, open, download or share ${files.length === 1 ? "it" : "them"} from the app.`;
+  const id = host.showCard(sessionId, { kind: "files", ...(title ? { title } : {}), files }, files.map((file) => file.path));
+  return `Shown in the user's chat: ${files.map((file) => file.name).join(", ")}. They can preview, open, download or share ${files.length === 1 ? "it" : "them"} from the app. To place this group above, between or below paragraphs, put <codeaw-files id="${id}"> on its own line in this reply. Without the marker it appears below the reply.`;
 }
 
 function suggestReplies(args: Record<string, unknown>, sessionId: string, host: McpHost): string {
@@ -134,7 +146,7 @@ export const MCP_TOOLS: McpTool[] = [
       "Put files from this computer into the user's codeaw chat. The user is usually on a phone and cannot open paths on this computer, " +
       "so use this for anything they should look at or keep: screenshots, generated images, charts, PDFs, logs, build outputs. " +
       "Images are previewed inline; other files can be opened, downloaded or shared from the app. " +
-      "Files are shown, not uploaded anywhere else, and stay where they are on disk.",
+      "Files stay on disk. Place the returned <codeaw-files id=...> marker on its own line in your reply, or omit it to show the files at the bottom.",
     inputSchema: {
       type: "object",
       properties: {
@@ -201,6 +213,7 @@ export const MCP_TOOLS: McpTool[] = [
   },
 ];
 
+// Only the presentation tools may bypass ACP permission prompts, never cross-chat tools.
 const TOOL_NAMES = new Set(MCP_TOOLS.map((tool) => tool.name));
 /**
  * Every MCP server the bridge answers, with its tools. `ccd_turn` stands in for the Claude

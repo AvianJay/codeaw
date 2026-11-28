@@ -58,7 +58,7 @@ Widget _conversation(SessionController c) => MaterialApp(
       listenable: c.timeline,
       builder: (context, _) => ListView(
         children: [
-          for (final item in chatTimelineItems(c))
+          for (final item in chatTimelineLayout(c).items)
             TimelineItemView(
               key: ValueKey(item.key),
               item: item,

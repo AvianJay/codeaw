@@ -19,8 +19,9 @@ import type { CpaUsageService } from "../server/cpa.js";
 import { endClaudeProcess, NativeActivity, type DesktopHolder, type ProcessEnd, type TranscriptTurn } from "./native-activity.js";
 import type { McpServer } from "../mcp/server.js";
 import { DESKTOP_TURN_SERVER } from "../mcp/desktop-compat.js";
-import { isOwnToolCall, type McpHost, type NotifyDelivery } from "../mcp/tools.js";
-import { pathKey } from "../util/paths.js";
+import { transcriptPage } from "../mcp/conversations.js";
+import { ToolError, isOwnToolCall, type DelegatedPermissions, type McpHost, type NotifyDelivery } from "../mcp/tools.js";
+import { pathKey, samePath } from "../util/paths.js";
 import { newEpoch, type SessionStore } from "./store.js";
 import {
   codeawMeta,
@@ -55,6 +56,8 @@ export interface ClientHandle {
 }
 
 interface Turn {
+  cancelled?: boolean;
+  delegation?: { source: string; permissions: DelegatedPermissions };
   promptId: string;
   startedAt: number;
   done: Promise<acp.PromptResponse>;
@@ -83,6 +86,10 @@ interface PendingRequest {
   dispatched: Map<string, AbortController>;
   title?: string;
   resolvedOnDesktop?: boolean;
+  turn?: Turn;
+  interaction?: boolean;
+  reviewable?: boolean;
+  removeAbort?: () => void;
 }
 
 class BridgeSession {
@@ -98,6 +105,7 @@ class BridgeSession {
   readonly steering = new Set<string>();
   dequeues?: Map<string, Extract<CodeawEvent, { type: "dequeued" }>>;
   readonly pending = new Map<string, PendingRequest>();
+  mcpSettingInProgress = false;
   receipts?: Map<string, "received" | "read" | "failed">;
   /** Agent process generation in which this session is live; 0 = not live. */
   backendGen = 0;
@@ -680,7 +688,7 @@ export class SessionManager implements AgentHandlers, McpHost {
     return s && { cwd: s.meta.cwd };
   }
 
-  showCard(sessionId: string, card: Card, share: string[] = []): void {
+  showCard(sessionId: string, card: Card, share: string[] = []): string {
     const s = this.requireLoaded(sessionId);
     if (share.length) {
       const shared = new Set(s.meta.shared ?? []);
@@ -692,7 +700,215 @@ export class SessionManager implements AgentHandlers, McpHost {
       this.indexShares(s.id, s.meta.shared);
       this.saveMeta(s, true);
     }
-    this.appendEvent(s, { type: "card", cardId: "k_" + crypto.randomBytes(6).toString("hex"), card });
+    const cardId = "k_" + crypto.randomBytes(6).toString("hex");
+    if (card.kind === "files" && s.turn) card = { ...card, turnPromptId: s.turn.promptId };
+    this.appendEvent(s, { type: "card", cardId, card });
+    return cardId;
+  }
+
+  private conversationSource(id: string, writing = false): BridgeSession {
+    if (!this.mcpSession(id)) throw new ToolError("This chat no longer exists in codeaw");
+    const s = this.requireLoaded(id);
+    if (s.meta.connection === "desktop" || !this.registry.has(s.meta.agentId) || !this.givesTools(this.registry.get(s.meta.agentId))) {
+      throw new ToolError("This chat cannot use conversation tools");
+    }
+    if (writing && s.turn?.delegation) throw new ToolError("A delegated turn cannot start another conversation or turn");
+    return s;
+  }
+
+  private eligibleConversation(source: BridgeSession, meta: SessionMeta): boolean {
+    return meta.id !== source.id && meta.connection !== "desktop" && !this.deleting.has(meta.id) && !this.store.isDeleted(meta.id) &&
+      samePath(meta.cwd, source.meta.cwd) && this.registry.has(meta.agentId) && this.givesTools(this.registry.get(meta.agentId));
+  }
+
+  private conversationTarget(source: BridgeSession, id: string): BridgeSession {
+    // Never import an arbitrary agent history or trust a caller-supplied cwd.
+    const meta = this.sessions.get(id)?.meta ?? this.store.readMeta(id);
+    if (!meta || meta.id !== id || !this.eligibleConversation(source, meta)) throw new ToolError("Choose another eligible chat from list_conversations");
+    return this.requireLoaded(id);
+  }
+
+  mcpListConversations(source: string, offset: number) {
+    const s = this.conversationSource(source);
+    const agents = this.registry.all().filter(a => this.givesTools(a)).map(a => ({ agentId: a.id, name: a.config.name }));
+    const metas = new Map(this.store.listMetas().map(meta => [meta.id, meta]));
+    for (const [id, chat] of this.sessions) metas.set(id, chat.meta);
+    const chats = [...metas.values()].filter(meta => this.eligibleConversation(s, meta)).sort((a, b) =>
+      (b.activityAt ?? b.createdAt).localeCompare(a.activityAt ?? a.createdAt) || a.id.localeCompare(b.id));
+    return { currentAgentId: s.meta.agentId, agents, conversations: chats.slice(offset, offset + 50).map(meta => ({
+      sessionId: meta.id, agentId: meta.agentId, title: meta.title?.slice(0, 200), state: this.sessions.get(meta.id)?.state ?? "idle",
+    })), nextOffset: offset + 50 < chats.length ? offset + 50 : null };
+  }
+
+  async mcpCreateConversation(source: string, agentId?: string) {
+    const s = this.conversationSource(source, true);
+    agentId ??= s.meta.agentId;
+    if (!this.registry.has(agentId) || !this.givesTools(this.registry.get(agentId))) throw new ToolError("Choose an enabled ACP agent from list_conversations");
+    // Projectless sibling chats share the private directory, not a project root.
+    const { sessionId } = await this.newSession(undefined, { cwd: s.meta.cwd, mcpServers: [], _meta: { codeaw: { agentId } } }, s.meta.projectless === true);
+    this.showCard(source, { kind: "conversation", sessionId, title: this.registry.get(agentId).config.name });
+    return { sessionId, agentId, state: this.requireLoaded(sessionId).state };
+  }
+
+  async mcpContinueConversation(source: string, target: string, message: string, permissions: DelegatedPermissions = "user") {
+    const check = () => {
+      const chat = this.conversationTarget(this.conversationSource(source, true), target);
+      if (chat.state !== "idle" || chat.queue.length || chat.mcpSettingInProgress) throw new ToolError("That chat is busy; follow it instead of sending another prompt");
+      if (chat.stale) throw new ToolError("That chat changed outside Codeaw; reopen it in the app before continuing");
+      return chat;
+    };
+    const chat = check();
+    const parent = this.conversationSource(source, true);
+    const parentTurn = parent.turn;
+    if (permissions !== "user") {
+      const targetName = chat.meta.title || this.registry.get(chat.meta.agentId).config.name;
+      await this.confirmMcpAction(parent, `${permissions === "review" ? "讓主 Agent 逐筆審查工具" : "自動允許工具請求（不解除沙箱）"}，只限一回合`, `目標：${targetName.slice(0, 100)}（${chat.id}）\n\n${message}`);
+    }
+    await this.ensureActive(chat);
+    if (check() !== chat || (permissions !== "user" && (parent.turn !== parentTurn || parentTurn?.cancelled))) throw new ToolError("The authorized turn is no longer active");
+    const blocks: acp.ContentBlock[] = [{ type: "text", text: message }];
+    const promptId = crypto.randomUUID();
+    if (chat.meta.quotaBlocked) {
+      chat.meta.quotaBlocked = undefined;
+      this.saveMeta(chat);
+    }
+    this.logUserMessage(chat, blocks, promptId, { sourceSessionId: source, delegatedPermissions: permissions });
+    this.receipt(chat, promptId, "received");
+    const cursor = `${chat.meta.epoch}:${this.ensureEntries(chat).length}:0`;
+    // runTurn owns the work, broadcasts real approvals and logs the result even if the caller disconnects.
+    void this.runTurn(chat, promptId, blocks, { source, permissions }).catch(() => undefined);
+    this.showCard(source, { kind: "conversation", sessionId: chat.id, title: chat.meta.title ?? chat.meta.agentId });
+    return { sessionId: chat.id, promptId, cursor, permissions, state: chat.state };
+  }
+
+  mcpFollowConversation(source: string, target: string, cursor?: string) {
+    const chat = this.conversationTarget(this.conversationSource(source), target);
+    const turn = chat.turn;
+    const permissions = turn && !turn.cancelled && turn.delegation?.source === source && turn.delegation.permissions === "review"
+      ? [...chat.pending.values()].filter(pr => pr.kind === "permission" && pr.turn === turn && pr.reviewable && !pr.settled).slice(0, 10).map(pr => {
+          const call = pr.params.toolCall as acp.ToolCallUpdate;
+          return { requestId: pr.id, promptId: turn.promptId, toolCallId: call.toolCallId, title: call.title?.slice(0, 500), kind: call.kind,
+            locations: call.locations?.slice(0, 5), decisions: (pr.params.options as acp.PermissionOption[]).flatMap(o =>
+              o.kind === "allow_once" ? ["allow"] : o.kind === "reject_once" ? ["reject"] : []) };
+        }) : undefined;
+    return { sessionId: chat.id, state: chat.state, stopReason: chat.stopReason, activePromptId: turn?.promptId, permissions,
+      ...transcriptPage(this.ensureEntries(chat), chat.meta.epoch, cursor) };
+  }
+
+  mcpRespondPermission(source: string, target: string, promptId: string, requestId: string, decision: "allow" | "reject") {
+    const chat = this.conversationTarget(this.conversationSource(source, true), target);
+    const turn = chat.turn, pr = chat.pending.get(requestId);
+    if (!turn || turn.cancelled || turn.promptId !== promptId || turn.delegation?.permissions !== "review" || turn.delegation?.source !== source ||
+        !pr || pr.kind !== "permission" || pr.turn !== turn || !pr.reviewable || pr.settled) {
+      throw new ToolError("No matching pending permission in a turn you were authorized to review");
+    }
+    const option = (pr.params.options as acp.PermissionOption[]).find(o => o.kind === (decision === "allow" ? "allow_once" : "reject_once"));
+    if (!option) throw new ToolError("The target did not offer this one-time option; let the user decide in Codeaw");
+    this.settle(chat, pr, { outcome: { outcome: "selected", optionId: option.optionId } }, undefined, "主 Agent");
+    return { requestId, decision };
+  }
+
+  private activeInteraction(s: BridgeSession): Turn {
+    if (!s.turn || s.turn.cancelled || this.shuttingDown) throw new ToolError("This tool requires an active turn in the source chat");
+    if ([...s.pending.values()].some(pr => pr.interaction)) throw new ToolError("Wait for the current Codeaw question or confirmation first");
+    return s.turn;
+  }
+
+  private async confirmMcpAction(s: BridgeSession, title: string, details?: string): Promise<void> {
+    const turn = this.activeInteraction(s);
+    const toolCall: acp.ToolCallUpdate = { toolCallId: `codeaw-${crypto.randomUUID()}`, title, kind: "switch_mode", _meta: { codeaw: { mcpConfirmation: true } },
+      ...(details ? { content: [{ type: "content", content: { type: "text", text: details } }] } : {}) };
+    const options: acp.PermissionOption[] = [
+      { optionId: "confirm", kind: "allow_once", name: "確認這次授權" },
+      { optionId: "reject", kind: "reject_once", name: "拒絕" },
+    ];
+    const { outcome } = await this.openRequest<acp.RequestPermissionResponse>(s, {
+      kind: "permission", method: "session/request_permission", params: { sessionId: s.id, toolCall, options },
+      cancelValue: { outcome: { outcome: "cancelled" } }, event: requestId => ({ type: "permission_request", requestId, toolCall, options }),
+      signal: AbortSignal.timeout(120_000), interaction: true,
+    });
+    if (outcome.outcome !== "selected" || outcome.optionId !== "confirm" || s.turn !== turn || turn.cancelled) {
+      throw new ToolError("The user did not confirm the requested change; nothing was applied");
+    }
+  }
+
+  async mcpAskUser(source: string, question: string, choices?: string[]) {
+    const s = this.conversationSource(source);
+    this.activeInteraction(s);
+    const request = {
+      sessionId: s.id, mode: "form" as const, message: question,
+      requestedSchema: { type: "object" as const, properties: { answer: choices
+        ? { type: "string" as const, title: "回答", enum: choices }
+        : { type: "string" as const, title: "回答", minLength: 1, maxLength: 2000 } }, required: ["answer"] },
+    };
+    const answer = await this.openRequest<acp.CreateElicitationResponse>(s, {
+      kind: "elicitation", method: "elicitation/create", params: request, cancelValue: { action: "cancel" },
+      event: requestId => ({ type: "elicitation_request", requestId, request }), title: question,
+      signal: AbortSignal.timeout(120_000), interaction: true,
+    });
+    if (answer.action !== "accept") return { action: answer.action };
+    const value = (answer.content as Record<string, unknown> | undefined)?.answer;
+    if (typeof value !== "string" || !value.trim() || value.length > 2000 || (choices && !choices.includes(value))) return { action: "cancel" };
+    return { action: "accept", answer: value };
+  }
+
+  mcpGetSettings(source: string, target?: string) {
+    const s = this.conversationSource(source);
+    const chat = !target || target === source ? s : this.conversationTarget(s, target);
+    return { sessionId: chat.id, configOptions: chat.meta.configOptions ?? [], modes: chat.meta.modes };
+  }
+
+  async mcpSetSetting(source: string, id: string, value: string | boolean, target?: string) {
+    const s = this.conversationSource(source, true);
+    const turn = s.turn;
+    const other = !!target && target !== s.id;
+    const check = () => {
+      this.conversationSource(source, true);
+      if (s.turn !== turn || turn?.cancelled) throw new ToolError("The source turn changed");
+      const chat = other ? this.conversationTarget(s, target!) : s;
+      if ((other && chat.state !== "idle") || chat.stale) throw new ToolError("Reopen the target if stale, and wait until it is idle");
+      return chat;
+    };
+    const chat = check();
+    if (!turn) throw new ToolError("This tool requires an active turn in the source chat");
+    const current = () => {
+      const config = chat.meta.configOptions?.find(o => o.id === id);
+      const choices = selectValues(config?.type === "select" ? config : undefined);
+      const legacy = !config && id === "mode" && typeof value === "string" ? chat.meta.modes?.availableModes.find(o => o.id === value) : undefined;
+      if (!(legacy || (config?.type === "boolean" && typeof value === "boolean") || (config?.type === "select" && choices.some(c => c.value === value)))) {
+        throw new ToolError("Choose an advertised setting and value from get_conversation_settings");
+      }
+      return { config, legacy, label: choices.find(c => c.value === value)?.name ?? legacy?.name ?? String(value) };
+    };
+    const setting = current();
+    if ((setting.legacy ? chat.meta.modes?.currentModeId : setting.config?.currentValue) === value) return this.mcpGetSettings(source, target);
+    // Only model/effort are applied without an additional device acknowledgement.
+    const confirm = setting.config?.type !== "select" || !["model", "thought_level", "reasoning_effort"].includes(id);
+    if (confirm) {
+      await this.confirmMcpAction(s, `變更對話設定：${(setting.config?.name ?? id).slice(0, 70)} → ${setting.label.slice(0, 100)}`,
+        `目標：${(chat.meta.title ?? chat.meta.agentId).slice(0, 100)}（${chat.id}）\n${id} = ${value}`);
+    }
+    const agent = await this.ensureActive(chat);
+    if (check() !== chat) throw new ToolError("The target conversation changed");
+    const updated = current();
+    if (updated.label !== setting.label || updated.config?.type !== setting.config?.type || updated.config?.category !== setting.config?.category) {
+      throw new ToolError("The advertised setting changed; read its options again");
+    }
+    if (chat.mcpSettingInProgress) throw new ToolError("Another setting is being changed; refresh the options before trying again");
+    chat.mcpSettingInProgress = true;
+    try {
+      if (updated.legacy) {
+        await agent.request("session/set_mode", { sessionId: chat.meta.backendId, modeId: value });
+        if (chat.meta.modes) this.applySetup(chat, { modes: { ...chat.meta.modes, currentModeId: value } });
+      } else {
+        await this.applyConfigOption(chat, agent, id, value);
+        if (chat.meta.configOptions?.find(o => o.id === id)?.currentValue !== value) throw new ToolError("The agent did not confirm the requested setting; refresh its settings");
+      }
+      this.saveMeta(chat, true);
+    } finally {
+      chat.mcpSettingInProgress = false;
+    }
+    return this.mcpGetSettings(source, target);
   }
 
   showPlan(sessionId: string, entries: acp.PlanEntry[]): void {
@@ -951,7 +1167,7 @@ export class SessionManager implements AgentHandlers, McpHost {
       else if (s.midRun?.type === type && s.midRun.parent === parent) mid = s.midRun.mid;
       else mid = `m${s.meta.lastSeq + 1}`;
       s.midRun = { type, mid, parent };
-      update = withCodeawMeta(update, { mid });
+      update = withCodeawMeta(update, { mid, ...(type === "agent_message_chunk" && !parent && s.turn ? { turnPromptId: s.turn.promptId } : {}) });
     } else if (!SNAPSHOT_UPDATES.has(update.sessionUpdate)) {
       s.midRun = undefined;
     }
@@ -967,24 +1183,29 @@ export class SessionManager implements AgentHandlers, McpHost {
     const s = this.sessions.get(extId(agentId, params.sessionId));
     if (!s) return { outcome: { outcome: "cancelled" } };
     if (s.turn && !s.turn.autonomous) this.receipt(s, s.turn.promptId, "read");
-    // The bridge's own tools only present something to the user; asking first would be noise.
-    if (this.mcp) {
-      const id = (params.toolCall as any)?.toolCallId;
-      const logged = this.ensureEntries(s).findLast((e) => e.kind === "update" && e.update.sessionUpdate === "tool_call" && (e.update as any).toolCallId === id);
-      const allow = params.options.find((o) => o.kind === "allow_once") ?? params.options.find((o) => o.kind === "allow_always");
-      if (allow && isOwnToolCall(params.toolCall, logged?.kind === "update" ? logged.update : undefined)) {
-        return { outcome: { outcome: "selected", optionId: allow.optionId } };
-      }
+    if (signal.aborted || s.turn?.cancelled) return { outcome: { outcome: "cancelled" } };
+    const id = params.toolCall.toolCallId;
+    const logged = this.ensureEntries(s).findLast((e) => e.kind === "update" && e.update.sessionUpdate === "tool_call" && e.update.toolCallId === id);
+    const reported = logged?.kind === "update" && logged.update.sessionUpdate === "tool_call" ? logged.update : undefined;
+    const allowOnce = params.options.find(o => o.kind === "allow_once");
+    if (this.mcp && isOwnToolCall(params.toolCall, reported)) {
+      const allow = allowOnce ?? params.options.find(o => o.kind === "allow_always");
+      if (allow) return { outcome: { outcome: "selected", optionId: allow.optionId } };
     }
-    const toolTitle = (params.toolCall as any)?.title as string | undefined;
+    const toolCall = { ...params.toolCall, title: params.toolCall.title ?? reported?.title,
+      kind: params.toolCall.kind ?? reported?.kind, locations: params.toolCall.locations ?? reported?.locations };
+    const toolTitle = toolCall.title ?? undefined;
+    const reviewable = codeawMeta(params).async !== true;
     return this.openRequest(s, {
       kind: "permission",
       method: "session/request_permission",
-      params: { ...params, sessionId: s.id },
+      params: { ...params, sessionId: s.id, toolCall },
       cancelValue: { outcome: { outcome: "cancelled" } },
-      event: (requestId) => ({ type: "permission_request", requestId, toolCall: params.toolCall, options: params.options }),
+      event: (requestId) => ({ type: "permission_request", requestId, toolCall, options: params.options }),
       title: toolTitle,
       signal,
+      reviewable,
+      autoAllow: reviewable && s.turn?.delegation?.permissions === "auto_approve" ? allowOnce?.optionId : undefined,
     });
   }
 
@@ -1032,6 +1253,9 @@ export class SessionManager implements AgentHandlers, McpHost {
       event: (requestId: string) => CodeawEvent;
       title?: string;
       signal: AbortSignal;
+      interaction?: boolean;
+      autoAllow?: string;
+      reviewable?: boolean;
     },
   ): Promise<T> {
     return new Promise<T>((resolve) => {
@@ -1045,9 +1269,16 @@ export class SessionManager implements AgentHandlers, McpHost {
         resolve,
         dispatched: new Map(),
         title: spec.title,
+        turn: s.turn,
+        interaction: spec.interaction,
+        reviewable: spec.reviewable,
       };
       s.pending.set(pr.id, pr);
       this.appendEvent(s, spec.event(pr.id));
+      if (spec.autoAllow !== undefined && !spec.signal.aborted) {
+        this.settle(s, pr, { outcome: { outcome: "selected", optionId: spec.autoAllow } }, undefined, "本回合自動批准");
+        return;
+      }
       this.emitState(s);
       for (const c of s.subscribers) this.dispatch(s, pr, c);
       const cancelled = () => {
@@ -1055,7 +1286,10 @@ export class SessionManager implements AgentHandlers, McpHost {
         this.settle(s, pr, pr.cancelValue, undefined);
       };
       if (spec.signal.aborted) cancelled();
-      else spec.signal.addEventListener("abort", cancelled, { once: true });
+      else {
+        spec.signal.addEventListener("abort", cancelled, { once: true });
+        pr.removeAbort = () => spec.signal.removeEventListener("abort", cancelled);
+      }
       this.push(s, "permission", spec.title, () => !pr.settled);
     });
   }
@@ -1077,16 +1311,17 @@ export class SessionManager implements AgentHandlers, McpHost {
     );
   }
 
-  private settle(s: BridgeSession, pr: PendingRequest, answer: any, by: ClientHandle | undefined): void {
+  private settle(s: BridgeSession, pr: PendingRequest, answer: any, by: ClientHandle | undefined, reviewedBy?: string): void {
     if (pr.settled) return;
     pr.settled = true;
+    pr.removeAbort?.();
     s.pending.delete(pr.id);
     for (const [clientId, ac] of pr.dispatched) if (clientId !== by?.id) ac.abort();
     pr.dispatched.clear();
     if (pr.kind === "permission") {
       const outcome = answer?.outcome ?? { outcome: "cancelled" };
       const option = (pr.params.options as acp.PermissionOption[] | undefined)?.find((o) => o.optionId === outcome.optionId);
-      this.appendEvent(s, { type: "permission_resolved", requestId: pr.id, outcome, optionName: pr.resolvedOnDesktop ? "已在桌面處理" : option?.name, by: pr.resolvedOnDesktop ? "桌面" : by?.deviceName });
+      this.appendEvent(s, { type: "permission_resolved", requestId: pr.id, outcome, optionName: pr.resolvedOnDesktop ? "已在桌面處理" : option?.name, by: pr.resolvedOnDesktop ? "桌面" : reviewedBy ?? by?.deviceName });
       pr.resolve({ outcome });
     } else {
       const action = typeof answer?.action === "string" ? answer.action : "cancel";
@@ -1680,14 +1915,15 @@ export class SessionManager implements AgentHandlers, McpHost {
 
   // ───────────────────────────── client → bridge ─────────────────────────────
 
-  async newSession(c: ClientHandle, params: acp.NewSessionRequest): Promise<acp.NewSessionResponse> {
+  async newSession(c: ClientHandle | undefined, params: acp.NewSessionRequest, inheritProjectless = false): Promise<acp.NewSessionResponse> {
     const m = codeawMeta(params as any);
     const agentId: string = m.agentId ?? (this.registry.ids().length === 1 ? this.registry.ids()[0] : undefined);
     if (!agentId) throw acp.RequestError.invalidParams(undefined, "_meta.codeaw.agentId is required");
     const agent = this.requireAgent(agentId);
     await agent.ensureStarted();
-    const projectless = m.projectless === true;
-    const cwd = projectless ? this.store.createChatDirectory() : params.cwd;
+    const allocateDirectory = m.projectless === true;
+    const projectless = allocateDirectory || inheritProjectless;
+    const cwd = allocateDirectory ? this.store.createChatDirectory() : params.cwd;
     const token = this.mcpToken(agent);
     const req: Record<string, unknown> = { cwd, mcpServers: this.mcpServers(token) };
     let defaults: Record<string, string>;
@@ -1702,7 +1938,7 @@ export class SessionManager implements AgentHandlers, McpHost {
       s = this.createSession({ id: extId(agentId, resp.sessionId), agentId, backendId: resp.sessionId, cwd, ...(projectless ? { projectless: true } : {}), origin: "bridge" });
     } catch (error) {
       if (token) this.mcp?.revoke(token);
-      if (projectless) this.store.discardEmptyChatDirectory(cwd);
+      if (allocateDirectory) this.store.discardEmptyChatDirectory(cwd);
       throw error;
     }
     if (token) this.mcp?.bind(token, s.id);
@@ -1735,7 +1971,7 @@ export class SessionManager implements AgentHandlers, McpHost {
       await this.removeChat(s.id, s, { native: false });
       throw acp.RequestError.invalidRequest(undefined, "Could not apply the initial settings; no message was sent");
     }
-    await this.attach(c, s);
+    if (c) await this.attach(c, s);
     this.activity(s);
     const { models: _models, sessionId: _sid, configOptions: _co, modes: _modes, _meta: agentMeta, ...rest } = resp;
     const view = this.setupView(s) as any;
@@ -1886,6 +2122,7 @@ export class SessionManager implements AgentHandlers, McpHost {
       if (s.turn && s.turn.promptId === promptId) return s.turn.done;
       return { stopReason: "end_turn", _meta: { codeaw: { duplicate: true, promptId } } };
     }
+    if (s.mcpSettingInProgress) throw acp.RequestError.invalidRequest(undefined, "A chat setting is being applied; try sending again in a moment");
     const blocks = params.prompt;
     // A deliberate user prompt replaces a pending automatic continuation.
     if (s.meta.quotaBlocked) {
@@ -1894,9 +2131,11 @@ export class SessionManager implements AgentHandlers, McpHost {
     }
 
     const busy = s.turn !== undefined || (s.desktop?.connected && s.desktop.state !== "idle");
-    this.logUserMessage(s, blocks, promptId, { queued: busy, steered: busy && delivery !== "queue" && agent.supportsSteering });
+    // An unrelated prompt must not inherit an elevated delegated turn's authorization.
+    const canSteer = !s.turn?.delegation && delivery !== "queue" && agent.supportsSteering;
+    this.logUserMessage(s, blocks, promptId, { queued: busy, steered: busy && canSteer });
     this.receipt(s, promptId, "received");
-    if (busy && delivery !== "queue" && agent.supportsSteering && (s.meta.connection === "desktop" || s.backendGen === agent.generation)) {
+    if (busy && canSteer && (s.meta.connection === "desktop" || s.backendGen === agent.generation)) {
       s.steering.add(promptId);
       try {
         const r = await agent.request<any>("_session/steering", {
@@ -1928,7 +2167,7 @@ export class SessionManager implements AgentHandlers, McpHost {
     return this.runTurn(s, promptId, blocks);
   }
 
-  private runTurn(s: BridgeSession, promptId: string, blocks: acp.ContentBlock[]): Promise<acp.PromptResponse> {
+  private runTurn(s: BridgeSession, promptId: string, blocks: acp.ContentBlock[], delegation?: Turn["delegation"]): Promise<acp.PromptResponse> {
     let resolveDone!: (r: acp.PromptResponse) => void;
     let rejectDone!: (e: unknown) => void;
     const done = new Promise<acp.PromptResponse>((res, rej) => {
@@ -1936,7 +2175,7 @@ export class SessionManager implements AgentHandlers, McpHost {
       rejectDone = rej;
     });
     done.catch(() => undefined);
-    s.turn = { promptId, startedAt: Date.now(), done };
+    s.turn = { promptId, startedAt: Date.now(), done, delegation };
     s.work.reset();
     s.completedTurn = undefined;
     s.stopReason = undefined;
@@ -1950,7 +2189,9 @@ export class SessionManager implements AgentHandlers, McpHost {
       } catch (err) {
         error = err;
       }
-      const completedTurn = s.turn && { promptId: s.turn.promptId, startedAt: s.turn.startedAt, endedAt: Date.now() };
+      const turn = s.turn;
+      const completedTurn = turn && { promptId: turn.promptId, startedAt: turn.startedAt, endedAt: Date.now() };
+      for (const pr of [...s.pending.values()]) if (pr.turn === turn && pr.interaction) this.settle(s, pr, pr.cancelValue, undefined);
       s.turn = undefined;
       if (this.shuttingDown) { rejectDone(toRequestError(error ?? new Error("Bridge stopped"))); return; }
       if (result) {
@@ -2195,6 +2436,7 @@ export class SessionManager implements AgentHandlers, McpHost {
     const s = this.sessions.get(params.sessionId);
     if (!s) return;
     const turn = s.turn;
+    if (turn) turn.cancelled = true;
     for (const pr of [...s.pending.values()]) this.settle(s, pr, pr.cancelValue, undefined);
     for (const q of s.queue.splice(0)) {
       this.appendEvent(s, { type: "dequeued", promptId: q.promptId, cancelled: true });
@@ -2290,7 +2532,7 @@ export class SessionManager implements AgentHandlers, McpHost {
     if (s?.meta.connection === "desktop") await this.ensureActive(s);
     if (this.store.isDeleted(id)) return {};
     if (this.deleting.has(id)) throw acp.RequestError.invalidRequest(undefined, "Chat deletion is already in progress");
-    if (s && (s.turn || s.state !== "idle" || s.pending.size || s.queue.length)) {
+    if (s && (s.turn || s.state !== "idle" || s.pending.size || s.queue.length || s.mcpSettingInProgress)) {
       throw acp.RequestError.invalidRequest(undefined, "Chat is busy; stop the turn before deleting it");
     }
     await this.removeChat(id, s, { native: true });

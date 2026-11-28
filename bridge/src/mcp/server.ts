@@ -7,6 +7,7 @@ import { logger } from "../util/log.js";
 import { VERSION } from "../version.js";
 import { mcpInstructions, mcpToolNote } from "./instructions.js";
 import { MCP_STDIO_COMMAND, MCP_TOKEN_ENV, MCP_URL_ENV } from "./stdio.js";
+import { CONVERSATION_TOOLS } from "./conversations.js";
 import { DESKTOP_TURN_SERVER, DESKTOP_TURN_TOOLS, desktopTurnInstructions } from "./desktop-compat.js";
 import { MCP_SERVER_NAME, MCP_TOOLS, ToolError, type McpHost, type McpTool } from "./tools.js";
 
@@ -69,7 +70,7 @@ export function resolveMcpServers(servers: unknown, http: boolean): unknown {
 }
 
 /**
- * The bridge's own MCP server: tools that let an agent present things in the app.
+ * The bridge's own MCP server for app presentation and optional ACP conversations.
  * It listens on a loopback port of its own, so it is never reachable from the tailnet,
  * and every chat has its own bearer token, which is how a tool call finds its chat.
  */
@@ -82,11 +83,13 @@ export class McpServer {
   private port = 0;
 
   private readonly profiles: Map<string, Profile>;
+  private readonly tools: McpTool[];
 
-  constructor(private readonly host: McpHost, private readonly opts: { hostName: string; instructions?: string }) {
-    this.instructions = mcpInstructions(opts.hostName, opts.instructions);
+  constructor(private readonly host: McpHost, private readonly opts: { hostName: string; instructions?: string; conversations?: boolean }) {
+    this.tools = opts.conversations ? [...MCP_TOOLS, ...CONVERSATION_TOOLS] : MCP_TOOLS;
+    this.instructions = mcpInstructions(opts.hostName, opts.instructions, opts.conversations);
     this.profiles = new Map([
-      [MCP_SERVER_NAME, { name: MCP_SERVER_NAME, title: "codeaw", tools: MCP_TOOLS, instructions: () => this.instructions, noted: true }],
+      [MCP_SERVER_NAME, { name: MCP_SERVER_NAME, title: "codeaw", tools: this.tools, instructions: () => this.instructions, noted: true }],
       [DESKTOP_TURN_SERVER, { name: DESKTOP_TURN_SERVER, title: "codeaw (Claude desktop turn tools)", tools: DESKTOP_TURN_TOOLS, instructions: desktopTurnInstructions, noted: false }],
     ]);
   }
@@ -129,7 +132,7 @@ export class McpServer {
   }
 
   get toolNames(): string[] {
-    return MCP_TOOLS.map((tool) => tool.name);
+    return this.tools.map((tool) => tool.name);
   }
 
   /** Credentials for a chat the agent has not named yet; `bind` them once it has. */
@@ -277,8 +280,7 @@ export class McpServer {
             title: tool.title,
             description: index === 0 && profile.noted ? this.withNote(tool.description, entry.client) : tool.description,
             inputSchema: tool.inputSchema,
-            // They present something to the user and change nothing on the computer.
-            annotations: { title: tool.title, readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+            annotations: { title: tool.title, readOnlyHint: !tool.mutates, destructiveHint: tool.mayRunTools === true, openWorldHint: tool.mayRunTools === true },
           })),
         };
       case "tools/call": {

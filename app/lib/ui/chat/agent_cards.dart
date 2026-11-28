@@ -17,6 +17,13 @@ class AgentCardView extends StatelessWidget {
   @override
   Widget build(BuildContext context) => switch (item.kind) {
         'files' => _FilesCard(item, controller: controller),
+        'conversation' when item.card['sessionId'] is String => ListTile(
+          leading: const Icon(Icons.forum_outlined),
+          title: Text('${item.card['title'] ?? 'ACP 對話'}'),
+          subtitle: const Text('開啟對話'),
+          trailing: const Icon(Icons.chevron_right),
+          onTap: () => context.push(Uri(path: '/session', queryParameters: {'id': item.card['sessionId'] as String}).toString()),
+        ),
         'notice' => _NoticeCard(item),
         // Quick replies sit above the composer; other kinds come from a newer bridge.
         _ => const SizedBox.shrink(),

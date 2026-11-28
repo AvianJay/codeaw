@@ -166,7 +166,7 @@ void main() {
         });
       c.timeline.prependHistory(older);
       expect(c.timeline.items.whereType<MessageItem>().single.removed, isTrue);
-      expect(chatTimelineItems(c).whereType<MessageItem>(), isEmpty);
+      expect(chatTimelineLayout(c).items.whereType<MessageItem>(), isEmpty);
     },
   );
 

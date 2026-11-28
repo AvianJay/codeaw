@@ -4,6 +4,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { PassThrough } from "node:stream";
 import { afterEach, expect, it } from "vitest";
+import { transcriptPage } from "../src/mcp/conversations.js";
 import { mcpToolNote } from "../src/mcp/instructions.js";
 import { resolveMcpServers } from "../src/mcp/server.js";
 import { runMcpStdio } from "../src/mcp/stdio.js";
@@ -160,7 +161,10 @@ it("shows files as a card and lets paired devices read exactly what was shown", 
   expect(c.text(s.sessionId)).toContain("tool-ok: Shown in the user's chat: chart.png, notes.txt");
   const [shown] = c.events(s.sessionId, "card");
   expect(shown.event.cardId).toMatch(/^k_[0-9a-f]+$/);
-  expect(shown.event.card).toEqual({ kind: "files", title: "Results", files: [
+  const turnId = c.events(s.sessionId, "state").find((e) => e.event.state === "running").event.turnPromptId;
+  expect(c.text(s.sessionId)).toContain(`<codeaw-files id="${shown.event.cardId}">`);
+  expect(c.updates(s.sessionId).find(({ update }) => update.sessionUpdate === "agent_message_chunk").update._meta.codeaw.turnPromptId).toBe(turnId);
+  expect(shown.event.card).toEqual({ kind: "files", turnPromptId: turnId, title: "Results", files: [
     { path: fs.realpathSync.native(chart), name: "chart.png", size: 4, mimeType: "image/png", caption: "Latency" },
     // Relative paths are the chat's working directory.
     { path: fs.realpathSync.native(path.join(tb.home, "notes.txt")), name: "notes.txt", size: 5, mimeType: "text/plain" },
@@ -495,4 +499,151 @@ it("leaves agents alone when the tools are turned off", async () => {
   s = await newFakeSession(c, tb.home);
   expect(setups(s.sessionId)[0].servers).toEqual([]);
   expect(tb.bridge.manager.agentInstructions("fake")).toBeUndefined();
+});
+
+
+it("only advertises and accepts conversation tools when enabled", async () => {
+  tb = await startTestBridge({ mcpHttp: true });
+  const c = await connect(), s = await newFakeSession(c, tb.home);
+  expect((await callTool(s.sessionId, "list_conversations", {})).error).toMatchObject({ code: -32602 });
+  expect(isOwnToolCall({ title: "mcp__codeaw__create_conversation" })).toBe(false);
+  expect(isOwnToolCall({ rawInput: { server: "codeaw", tool: "continue_conversation" } })).toBe(false);
+});
+
+it("creates, follows and continues another ACP agent without crossing working directories", async () => {
+  tb = await startTestBridge({ mcpHttp: true, mcp: { conversations: true }, otherAgents: ["reviewer"] });
+  const c = await connect(), s = await newFakeSession(c, tb.home);
+  const elsewhere = path.join(tb.home, "elsewhere");
+  fs.mkdirSync(elsewhere);
+  const privateChat = await newFakeSession(c, elsewhere);
+  const invoke = (name: string, args: unknown, source = s.sessionId) => callTool(source, name, args);
+  const success = async (name: string, args: unknown) => {
+    const r = await invoke(name, args);
+    expect(r.result?.isError).toBeUndefined();
+    return JSON.parse(r.result.content[0].text);
+  };
+  const tools = (await rpc(s.sessionId, "tools/list")).result.tools;
+  expect(tools.map((t: any) => t.name)).toEqual(c.init._meta.codeaw.agentTools);
+  expect(tools.find((t: any) => t.name === "continue_conversation").annotations).toMatchObject({ readOnlyHint: false, openWorldHint: true });
+  expect(await success("list_conversations", {})).toMatchObject({
+    currentAgentId: "fake", agents: [{ agentId: "fake", name: "Fake" }, { agentId: "reviewer" }], conversations: [], nextOffset: null,
+  });
+  for (const id of [privateChat.sessionId, s.sessionId, "reviewer:unknown"]) {
+    expect((await invoke("follow_conversation", { sessionId: id })).result.isError).toBe(true);
+    expect((await invoke("continue_conversation", { sessionId: id, message: "echo private" })).result.isError).toBe(true);
+  }
+  expect((await invoke("create_conversation", { agentId: "missing" })).result.isError).toBe(true);
+
+  const { sessionId } = await success("create_conversation", { agentId: "reviewer" });
+  expect(sessionId).toMatch(/^reviewer:/);
+  expect((await success("list_conversations", {})).conversations).toEqual([{ sessionId, agentId: "reviewer", state: "idle" }]);
+  await c.waitFor(() => c.events(s.sessionId, "card").length === 1);
+  expect(c.events(s.sessionId, "card")[0].event.card).toEqual({ kind: "conversation", sessionId, title: "reviewer" });
+  expect((await success("follow_conversation", { sessionId })).chunks).toEqual([]);
+
+  // The target keeps running independently; its approval is not auto-granted.
+  const started = await success("continue_conversation", { sessionId, message: "perm" });
+  expect(started).toMatchObject({ sessionId, promptId: expect.any(String), cursor: expect.any(String), state: "running" });
+  c.permissionAnswer = () => ({ outcome: { outcome: "selected", optionId: "reject" } });
+  expect((await invoke("continue_conversation", { sessionId, message: "echo duplicate" })).result).toMatchObject({ isError: true, content: [{ text: expect.stringContaining("busy") }] });
+  expect((await invoke("create_conversation", {}, sessionId)).result).toMatchObject({ isError: true, content: [{ text: expect.stringContaining("delegated turn") }] });
+  await c.request("session/load", { sessionId, cwd: tb.home, mcpServers: [] });
+  await c.waitFor(() => c.events(sessionId, "state").some((e) => e.event.stopReason === "end_turn"));
+  expect(c.received.some(r => r.method === "session/request_permission" && r.params.sessionId === sessionId)).toBe(true);
+  expect(c.updates(sessionId).find(({ update }) => update.sessionUpdate === "user_message_chunk").update._meta.codeaw.sourceSessionId).toBe(s.sessionId);
+  const result = await success("follow_conversation", { sessionId, cursor: started.cursor });
+  expect(result).toMatchObject({ state: "idle", stopReason: "end_turn", hasMore: false, chunks: [{ role: "assistant", promptId: started.promptId, text: "rejected" }] });
+  expect((await success("follow_conversation", { sessionId, cursor: result.nextCursor })).chunks).toEqual([]);
+  expect((await invoke("follow_conversation", { sessionId, cursor: "dead:0:0" })).result.isError).toBe(true);
+
+  // An MCP write requested through ACP's permission flow still needs the normal approval.
+  await ask(c, s.sessionId, 'mcp-perm create_conversation {}');
+  expect(c.text(s.sessionId)).toContain("permission=reject");
+  await c.request("session/delete", { sessionId });
+  expect((await success("list_conversations", {})).conversations).toEqual([]);
+});
+
+it("pages transcript text without dropping Unicode at the response boundary", () => {
+  const value = "x".repeat(11999) + "🎉tail";
+  const entries = [{ kind: "update", seq: 1, t: 0, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: value } } }] as const;
+  const first = transcriptPage([...entries], "abc");
+  expect(first).toMatchObject({ hasMore: true, chunks: [{ text: "x".repeat(11999) }] });
+  expect(transcriptPage([...entries], "abc", first.nextCursor)).toMatchObject({ hasMore: false, chunks: [{ text: "🎉tail" }] });
+});
+
+
+it("lets only the originating chat review exact one-time permissions after a device grants review", async () => {
+  tb = await startTestBridge({ mcpHttp: true, mcp: { conversations: true } });
+  const c = await connect();
+  const source = (await newFakeSession(c, tb.home)).sessionId;
+  const target = (await newFakeSession(c, tb.home)).sessionId;
+  const stranger = (await newFakeSession(c, tb.home)).sessionId;
+  const args = { sessionId: target, message: "perm", permissions: "review" };
+  let confirm = false;
+  c.permissionAnswer = (request) => request.sessionId === source
+    ? { outcome: { outcome: "selected", optionId: confirm ? "confirm" : "reject" } }
+    : new Promise(() => undefined); // a human could still answer on a paired device
+  await ask(c, source, `mcp continue_conversation ${JSON.stringify(args)}`);
+  expect(c.text(source)).toContain("did not confirm");
+  expect(c.updates(target).some(({ update }) => update.sessionUpdate === "user_message_chunk")).toBe(false);
+  confirm = true;
+  await ask(c, source, `mcp continue_conversation ${JSON.stringify(args)}`);
+  await c.waitFor(() => c.events(target, "permission_request").length === 1);
+  const read = async (id: string) => JSON.parse((await callTool(id, "follow_conversation", { sessionId: target })).result.content[0].text);
+  expect((await read(stranger)).permissions).toBeUndefined();
+  const pending = (await read(source)).permissions;
+  expect(pending).toMatchObject([{ promptId: expect.any(String), requestId: expect.any(String), title: "rm -rf build", kind: "delete", decisions: ["allow", "reject"] }]);
+  const { promptId, requestId } = pending[0];
+  const answer = { sessionId: target, promptId, requestId, decision: "allow" };
+  for (const [id, input] of [[stranger, answer], [source, { ...answer, promptId: "wrong" }]]) {
+    expect((await callTool(id as string, "respond_conversation_permission", input)).result.isError).toBe(true);
+  }
+  expect((await callTool(source, "respond_conversation_permission", answer)).result.isError).toBeUndefined();
+  await c.waitFor(() => c.events(target, "state").some(e => e.event.stopReason === "end_turn"));
+  expect(c.text(target)).toBe("allowed");
+  expect(c.events(target, "permission_resolved").at(-1).event.by).toBe("主 Agent");
+  expect((await callTool(source, "respond_conversation_permission", answer)).result.isError).toBe(true);
+});
+
+it("auto-approves only the confirmed delegated turn, leaving the next turn subject to normal approval", async () => {
+  tb = await startTestBridge({ mcpHttp: true, mcp: { conversations: true }, steering: true });
+  const c = await connect();
+  const source = (await newFakeSession(c, tb.home)).sessionId;
+  const target = (await newFakeSession(c, tb.home)).sessionId;
+  c.permissionAnswer = (request) => ({ outcome: { outcome: "selected", optionId: request.sessionId === source ? "confirm" : "reject" } });
+  await ask(c, source, `mcp continue_conversation ${JSON.stringify({ sessionId: target, message: "perm", permissions: "auto_approve" })}`);
+  await c.waitFor(() => c.events(target, "state").some(e => e.event.stopReason === "end_turn"));
+  expect(c.text(target)).toBe("allowed");
+  expect(c.events(target, "permission_resolved").at(-1).event.by).toBe("本回合自動批准");
+  expect(c.received.filter(r => r.method === "session/request_permission").map(r => r.params.sessionId)).toEqual([source]);
+  await ask(c, target, "perm");
+  expect(c.text(target)).toBe("allowedrejected");
+  expect(c.received.filter(r => r.method === "session/request_permission").map(r => r.params.sessionId)).toEqual([source, target]);
+});
+
+it("asks the user via the chat form and validates and applies advertised settings", async () => {
+  tb = await startTestBridge({ mcpHttp: true, mcp: { conversations: true }, modelSettings: true });
+  const c = await connect();
+  const source = (await newFakeSession(c, tb.home)).sessionId;
+  const read = async () => JSON.parse((await callTool(source, "get_conversation_settings", {})).result.content[0].text).configOptions;
+  expect((await read()).find((o: any) => o.id === "mode").currentValue).toBe("ask");
+  expect((await callTool(source, "set_conversation_setting", { configId: "mode", value: "unknown" })).result.isError).toBe(true);
+  expect((await callTool(source, "set_conversation_setting", { configId: "mode", value: "code" })).result.isError).toBe(true); // no active requester for confirmation
+  c.permissionAnswer = () => ({ outcome: { outcome: "selected", optionId: "confirm" } });
+  await ask(c, source, 'mcp set_conversation_setting {"configId":"mode","value":"code"}');
+  expect((await read()).find((o: any) => o.id === "mode").currentValue).toBe("code");
+  expect(c.events(source, "permission_request").length).toBe(1);
+  await ask(c, source, 'mcp set_conversation_setting {"configId":"reasoning_effort","value":"high"}');
+  expect(c.text(source)).toContain("Choose an advertised setting");
+  await ask(c, source, 'mcp set_conversation_setting {"configId":"model","value":"deep"}');
+  await ask(c, source, 'mcp set_conversation_setting {"configId":"reasoning_effort","value":"high"}');
+  expect(await read()).toEqual(expect.arrayContaining([expect.objectContaining({ id: "model", currentValue: "deep" }),
+    expect.objectContaining({ id: "reasoning_effort", currentValue: "high" })]));
+  expect(c.events(source, "permission_request").length).toBe(1);
+  c.elicitationAnswer = () => ({ action: "accept", content: { answer: "React" } });
+  await ask(c, source, 'mcp ask_user {"question":"Which framework?","choices":["React","Vue"]}');
+  expect(c.text(source)).toContain('tool-ok: {"action":"accept","answer":"React"}');
+  c.elicitationAnswer = () => ({ action: "accept", content: { answer: "invalid choice" } });
+  await ask(c, source, 'mcp ask_user {"question":"Which framework?","choices":["React","Vue"]}');
+  expect(c.text(source)).toContain('tool-ok: {"action":"cancel"}');
 });

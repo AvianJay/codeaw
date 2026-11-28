@@ -6,7 +6,6 @@ import 'package:flutter/services.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../app_state.dart';
-import '../../data/bridge_client.dart';
 import '../../data/models.dart';
 import '../../data/session_controller.dart';
 import '../../data/subagent.dart';
@@ -19,6 +18,7 @@ import '../common/diff_view.dart';
 import '../common/error_text.dart';
 import '../common/link_text.dart';
 import '../common/markdown.dart';
+import '../common/markdown_blocks.dart';
 import '../common/image_preview.dart';
 import '../common/markdown_image.dart';
 import 'agent_cards.dart';
@@ -28,24 +28,64 @@ import 'subagent_card.dart';
 import 'turn_summary.dart';
 import 'workflow_view.dart';
 
-/// Codex and GPT thought messages stay in the log; their turn's card presents them once.
-/// Thoughts without a matching turn remain visible, including older histories.
-List<TimelineItem> chatTimelineItems(SessionController controller) {
+typedef ChatTimelineLayout = ({List<TimelineItem> items, Map<MessageItem, List<CardItem>> files});
+
+/// Place scoped file cards without rewriting the persisted timeline. Codex/GPT
+/// thoughts are shown by their turn summary, except in histories without one.
+ChatTimelineLayout chatTimelineLayout(SessionController controller) {
   final timeline = controller.timeline;
-  final roots = timeline.rootItems.where((item) => (item is! MessageItem || !item.removed) && (item is! CardItem || item.inline)).toList();
-  if (!controller.thoughtSummary) return roots;
-  final grouped = <MessageItem>{
-    for (final turn in [...roots.whereType<TurnSummaryItem>(), ?timeline.currentTurn])
-      ...turn.messages.where((m) => m.role == MessageRole.thought),
-  };
-  return roots.where((item) => !grouped.contains(item)).toList();
+  final roots = timeline.rootItems;
+  final hidden = <TimelineItem>{};
+  if (controller.thoughtSummary) {
+    for (final turn in [...roots.whereType<TurnSummaryItem>(), ?timeline.currentTurn]) {
+      hidden.addAll(turn.messages.where((m) => m.role == MessageRole.thought));
+    }
+  }
+  final byTurn = <String, Map<String, CardItem>>{};
+  for (final card in roots.whereType<CardItem>()) {
+    if (!card.inline) hidden.add(card);
+    if (card.kind == 'files' && card.card['turnPromptId'] is String) {
+      (byTurn[card.card['turnPromptId']] ??= {})[card.cardId] = card;
+    }
+  }
+  final files = <MessageItem, List<CardItem>>{};
+  if (byTurn.isNotEmpty) {
+    final messages = <String, List<MessageItem>>{};
+    for (final m in roots.whereType<MessageItem>()) {
+      if (m.role == MessageRole.agent && m.parentToolCallId == null && byTurn.containsKey(m.replyTurnId)) {
+        (messages[m.replyTurnId!] ??= []).add(m);
+      }
+    }
+    for (final entry in messages.entries) {
+      final cards = byTurn[entry.key]!;
+      hidden.addAll(cards.values);
+      // The last reply hosts any unclaimed cards, including during streaming.
+      // Earlier messages in this turn keep only the groups they explicitly used.
+      for (final m in entry.value.take(entry.value.length - 1)) {
+        if (cards.isEmpty || !m.text.contains('<codeaw-files')) continue;
+        for (final marker in _fileMarkers(m.text, cards.keys.toSet())) {
+          final card = cards.remove(marker.id);
+          if (card != null) (files[m] ??= []).add(card);
+        }
+      }
+      if (cards.isNotEmpty) files[entry.value.last] = cards.values.toList();
+    }
+  }
+  return (items: roots.where((i) => !hidden.contains(i) && !(i is MessageItem && i.removed)).toList(), files: files);
+}
+
+Iterable<({int line, String id})> _fileMarkers(String text, Set<String> ids) sync* {
+  for (final section in splitMarkdownBlocks(text, fileIds: ids)) {
+    if (section.node?.type == 'codeaw-files') yield (line: section.line, id: section.node!.body);
+  }
 }
 
 /// Builds the widget for one timeline item; rebuilt only when that item changes.
 class TimelineItemView extends StatelessWidget {
-  const TimelineItemView({super.key, required this.item, required this.controller, required this.isLast, this.depth = 0, this.expandSubagent = false});
+  const TimelineItemView({super.key, required this.item, required this.controller, required this.isLast, this.files = const [], this.depth = 0, this.expandSubagent = false});
 
   final TimelineItem item;
+  final List<CardItem> files;
   final SessionController controller;
   final bool isLast;
   final int depth;
@@ -63,7 +103,7 @@ class TimelineItemView extends StatelessWidget {
               }
             : m.role == MessageRole.thought
                 ? ThoughtView(m, markdown: controller.thoughtSummary)
-                : AgentMessageView(m, streaming: isLast && controller.running, client: controller.client, basePath: controller.cwd),
+                : AgentMessageView(m, streaming: isLast && controller.running, controller: controller, files: files),
         ToolItem t => controller.timeline.isSubagent(t)
             ? SubagentCard(
                 tool: t,
@@ -139,6 +179,7 @@ class UserMessageView extends StatelessWidget {
     final scheme = Theme.of(context).colorScheme;
     if (m.removed) return const SizedBox.shrink();
     final badges = <String>[
+      if (m.sourceSessionId != null) '來自 ${m.sourceSessionId!.split(':').first} 對話',
       if (m.steered) '插入回合中',
       if (m.queued && m.dequeued == null) '排隊中',
       if (m.dequeued == 'cancelled') '已取消',
@@ -393,15 +434,45 @@ class BlockImage extends StatelessWidget {
 }
 
 class AgentMessageView extends StatelessWidget {
-  const AgentMessageView(this.m, {super.key, required this.streaming, this.client, this.basePath});
+  const AgentMessageView(this.m, {super.key, required this.streaming, this.controller, this.files = const []});
   final MessageItem m;
   final bool streaming;
-  final BridgeClient? client;
-  final String? basePath;
+  final SessionController? controller;
+  final List<CardItem> files;
 
   @override
   Widget build(BuildContext context) {
     final text = m.text;
+    final activeController = controller;
+    Widget markdown(String value) => SelectionArea(
+      child: Markdown(
+        value,
+        streaming: streaming,
+        client: activeController?.client,
+        basePath: activeController?.cwd,
+        style: Theme.of(context).textTheme.bodyLarge?.copyWith(fontSize: 15, height: 1.55),
+      ),
+    );
+    Widget group(CardItem card) => AgentCardView(card, key: ValueKey(card.cardId), controller: activeController!);
+    final remaining = activeController == null ? <String, CardItem>{} : {for (final card in files) card.cardId: card};
+    final body = <Widget>[];
+    if (remaining.isNotEmpty && text.contains('<codeaw-files')) {
+      final lines = text.split('\n');
+      var start = 0;
+      void addText(int end) {
+        final value = lines.sublist(start, end).join('\n');
+        if (value.trim().isNotEmpty) body.add(markdown(value));
+      }
+      for (final marker in _fileMarkers(text, remaining.keys.toSet())) {
+        addText(marker.line);
+        final card = remaining.remove(marker.id);
+        if (card != null) body.add(group(card));
+        start = marker.line + 1;
+      }
+      addText(lines.length);
+    } else if (text.isNotEmpty) {
+      body.add(markdown(text));
+    }
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 8, 16, 6),
       child: GestureDetector(
@@ -410,17 +481,9 @@ class AgentMessageView extends StatelessWidget {
           ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('已複製訊息'), duration: Duration(seconds: 1)));
         },
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          if (text.isNotEmpty)
-            SelectionArea(
-              child: Markdown(
-                text,
-                streaming: streaming,
-                client: client,
-                basePath: basePath,
-                style: Theme.of(context).textTheme.bodyLarge?.copyWith(fontSize: 15, height: 1.55),
-              ),
-            ),
+          ...body,
           for (final p in m.parts.where((p) => p['type'] == 'image')) Padding(padding: const EdgeInsets.only(top: 6), child: BlockImage(p)),
+          ...remaining.values.map(group),
         ]),
       ),
     );
@@ -798,6 +861,13 @@ class PermissionCard extends StatelessWidget {
             padding: const EdgeInsets.only(left: 26),
             child: Text('$label${p.by != null ? '（${p.by}）' : ''}', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w500, color: color)),
           ),
+          if ((p.toolCall?['content'] as List?)?.firstOrNull case {'content': {'text': final String task}}
+              when objectMap(objectMap(p.toolCall?['_meta'])['codeaw'])['mcpConfirmation'] == true)
+            ExpansionTile(
+              tilePadding: EdgeInsets.zero,
+              title: const Text('檢視授權內容', style: TextStyle(fontSize: 13)),
+              children: [SelectableText(task)],
+            ),
           if (live != null) ...[
             const SizedBox(height: 8),
             PermissionButtons(req: live, controller: controller),

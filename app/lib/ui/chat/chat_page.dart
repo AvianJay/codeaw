@@ -318,7 +318,8 @@ class _TimelineList extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final items = chatTimelineItems(controller);
+    final layout = chatTimelineLayout(controller);
+    final items = layout.items;
     final running = controller.running;
     final older = controller.hasOlder;
     if (items.isEmpty && !running && !older) {
@@ -373,6 +374,7 @@ class _TimelineList extends StatelessWidget {
           return TimelineItemView(
             key: ValueKey(item.key),
             item: item,
+            files: layout.files[item] ?? const [],
             controller: controller,
             isLast: i == items.length - 1 || (i == items.length - 2 && items.last is! MessageItem),
           );
