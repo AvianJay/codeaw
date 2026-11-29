@@ -13,6 +13,7 @@ import { createHttpHandlers } from "./server/http.js";
 import { UploadStore } from "./server/uploads.js";
 import { SessionManager, type ManagerOptions } from "./session/manager.js";
 import { SessionStore } from "./session/store.js";
+import { AutoAcceptStore, baseAutoAcceptFromConfig } from "./session/auto-accept.js";
 import { logger } from "./util/log.js";
 import { tailscaleIPv4 } from "./util/tailscale.js";
 import { TerminalManager } from "./terminal/manager.js";
@@ -93,6 +94,7 @@ export async function startBridge(loaded: LoadedConfig, opts: BridgeOptions = {}
     dataDir,
     opts.agentStartTimeoutMs,
   );
+  const autoAccept = new AutoAcceptStore(dataDir, baseAutoAcceptFromConfig(config));
   manager = new SessionManager(registry, store, {
     idleSessionCloseMs: config.idleSessionCloseMinutes * 60_000,
     idleAgentStopMs: config.idleAgentStopMinutes * 60_000,
@@ -100,6 +102,7 @@ export async function startBridge(loaded: LoadedConfig, opts: BridgeOptions = {}
     claudeProcessAlive: opts.claudeProcessAlive,
     endClaudeProcess: opts.endClaudeProcess,
     followMs: opts.followMs,
+    autoAccept,
   });
   const cpa = new CpaUsageService(opts.fetchImpl, Date.now, new FileCpaSettingsStore(dataDir));
   manager.cpa = cpa;

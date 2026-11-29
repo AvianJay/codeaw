@@ -105,6 +105,8 @@ class BridgeClient extends ChangeNotifier {
   /// The bridge can branch a chat from an edited, already sent message.
   bool supportsPromptEditing = false;
   bool supportsFileArchives = false;
+  bool supportsAutoAccept = false;
+  AutoAcceptConfig autoAccept = const AutoAcceptConfig();
   BridgeUpdateInfo? bridgeUpdate;
 
   // Synchronous on purpose: a replayed entry must reach its SessionController before the
@@ -254,6 +256,9 @@ class BridgeClient extends ChangeNotifier {
         supportsProjectless = meta?['projectless'] == true;
         supportsPromptEditing = meta?['editPrompts'] == true;
         supportsFileArchives = meta?['fileArchives'] == true;
+        final autoAcceptConfig = AutoAcceptConfig.fromJson(meta?['autoAccept']);
+        supportsAutoAccept = autoAcceptConfig != null;
+        autoAccept = autoAcceptConfig ?? const AutoAcceptConfig();
         _setBridgeUpdate(BridgeUpdateInfo.fromJson(meta?['bridgeUpdate']));
         activeUrl = url;
         lastError = null;
@@ -308,8 +313,15 @@ class BridgeClient extends ChangeNotifier {
       case 'session/update' ||
           '_codeaw/event' ||
           '_codeaw/replay' ||
-          '_codeaw/history/page':
+          '_codeaw/history/page' ||
+          '_codeaw/session/auto_accept':
         _messages.add(SessionMessage(method, params));
+      case '_codeaw/auto_accept':
+        final updated = AutoAcceptConfig.fromJson(params);
+        if (updated != null) {
+          supportsAutoAccept = true;
+          _setAutoAccept(updated);
+        }
       case '_codeaw/activity':
         _activity.add(params);
       case '_codeaw/terminal/event':
@@ -323,6 +335,33 @@ class BridgeClient extends ChangeNotifier {
   void _setBridgeUpdate(BridgeUpdateInfo? value) {
     bridgeUpdate = value;
     if (!_disposed) notifyListeners();
+  }
+
+  void _setAutoAccept(AutoAcceptConfig value) {
+    if (autoAccept == value) return;
+    autoAccept = value;
+    if (!_disposed) notifyListeners();
+  }
+
+  Future<AutoAcceptConfig> setBridgeAutoAccept({
+    AutoAcceptMode? defaultMode,
+    String? agentId,
+    AutoAcceptMode? agentMode,
+    bool clearAgent = false,
+  }) async {
+    final resp =
+        await request('_codeaw/auto_accept/set', {
+              if (defaultMode != null) 'default': defaultMode.id,
+              if (agentId != null) ...{
+                'agentId': agentId,
+                'mode': clearAgent ? null : agentMode?.id,
+              },
+            })
+            as Map<String, dynamic>;
+    final updated = AutoAcceptConfig.fromJson(resp) ?? autoAccept;
+    supportsAutoAccept = true;
+    _setAutoAccept(updated);
+    return updated;
   }
 
   void _setStatus(ConnStatus s) {

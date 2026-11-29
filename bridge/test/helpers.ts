@@ -51,6 +51,8 @@ export interface TestBridgeOptions {
   reloadOnLoad?: boolean;
   otherAgents?: string[];
   modelSettings?: boolean;
+  /** `autoAccept` section of the bridge config. */
+  autoAccept?: Record<string, unknown>;
 }
 
 export interface TestBridge {
@@ -88,6 +90,7 @@ export async function startTestBridge(opts: TestBridgeOptions = {}): Promise<Tes
       }];
     })),
     ...(opts.mcp ? { mcp: opts.mcp } : {}),
+    ...(opts.autoAccept ? { autoAccept: opts.autoAccept } : {}),
     notifications: opts.ntfy ? { ntfy: opts.ntfy } : {},
   });
   const dataDir = path.join(home, opts.freshData ? `data-${Date.now()}` : "data");
@@ -149,6 +152,8 @@ export class TestClient {
       .onNotification("_codeaw/replay", any, record("_codeaw/replay"))
       .onNotification("_codeaw/history/page", any, record("_codeaw/history/page"))
       .onNotification("_codeaw/activity", any, record("_codeaw/activity"))
+      .onNotification("_codeaw/auto_accept", any, record("_codeaw/auto_accept"))
+      .onNotification("_codeaw/session/auto_accept", any, record("_codeaw/session/auto_accept"))
       .onRequest("_codeaw/notify", any, async (ctx) => {
         c.received.push({ method: "_codeaw/notify", params: ctx.params });
         if (c.noticeShown === undefined) return new Promise<never>(() => undefined);

@@ -519,6 +519,27 @@ describe("Codex desktop synchronization", () => {
     expect(desktop.requests.filter((message) => message.method === "thread-follower-file-approval-decision")).toHaveLength(0);
   });
 
+  it("auto-accepts desktop approvals on the bridge according to session policy without asking the phone", async () => {
+    const { a, desktop } = await setup(); await load(a);
+    await a.request("_codeaw/session/auto_accept", { sessionId: nativeId, mode: "edits" });
+    desktop.begin();
+    // Under `edits`, fileChange is auto-accepted on the bridge immediately.
+    desktop.patch([{ op: "add", path: ["requests", 0], value: { id: "auto-edit", method: "item/fileChange/requestApproval", params: { turnId: desktop.conversation.turns.at(-1).turnId, itemId: "edit", reason: "edit file" } } }]);
+    await a.waitFor(() => desktop.requests.some((message) => message.method === "thread-follower-file-approval-decision"));
+    expect(desktop.requests.find((message) => message.method === "thread-follower-file-approval-decision")?.params).toMatchObject({ requestId: "auto-edit", decision: "accept" });
+    expect(a.received.filter((message) => message.method === "session/request_permission")).toHaveLength(0);
+    expect(a.events(nativeId, "permission_resolved").at(-1)?.event.by).toBe("Bridge 自動接受");
+
+    // Under `edits`, commandExecution still waits for manual approval until upgraded to `tools`.
+    desktop.patch([{ op: "replace", path: ["requests"], value: [{ id: "auto-cmd", method: "item/commandExecution/requestApproval", params: { turnId: desktop.conversation.turns.at(-1).turnId, itemId: "cmd", command: "npm test", cwd: desktop.home } }] }]);
+    await a.waitFor(() => a.received.some((message) => message.method === "session/request_permission"));
+    await a.request("_codeaw/session/auto_accept", { sessionId: nativeId, mode: "tools" });
+    await a.waitFor(() => desktop.requests.some((message) => message.method === "thread-follower-command-approval-decision"));
+    expect(desktop.requests.find((message) => message.method === "thread-follower-command-approval-decision")?.params).toMatchObject({ requestId: "auto-cmd", decision: "accept" });
+    expect(a.permissionSignals.at(-1)?.aborted).toBe(true);
+    expect(a.events(nativeId, "permission_resolved").at(-1)?.event.by).toBe("Bridge 自動接受");
+  });
+
   it("forwards user questions without duplicating or persisting their answers in history", async () => {
     const { a, desktop } = await setup(); await load(a); desktop.begin();
     a.elicitationAnswer = () => ({ action: "accept", content: { choice: "A" } });

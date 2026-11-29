@@ -71,6 +71,7 @@ class MenuDelegate: NSObject, NSApplicationDelegate {
     var detectionMessage: String?
     var progressLabel: NSTextField?
     var portField: NSTextField?
+    var autoAcceptPicker: NSPopUpButton?
     var foldersField: NSTextView?
     var agentChecks: [(String, NSButton)] = []
     var settings: [String: Any] = [:]
@@ -305,12 +306,20 @@ class MenuDelegate: NSObject, NSApplicationDelegate {
         request("settings") { result in
             guard let settings = result as? [String: Any] else { return }
             self.settings = settings
-            let view = self.newWindow("設定", "settings", height: 600)
-            self.label(view, "連接埠（0 = 自動分配）", 542)
-            let port = NSTextField(frame: NSRect(x: 300, y: 550, width: 236, height: 26))
+            let view = self.newWindow("設定", "settings", height: 644)
+            self.label(view, "連接埠（0 = 自動分配）", 586)
+            let port = NSTextField(frame: NSRect(x: 300, y: 594, width: 236, height: 26))
             port.stringValue = "\(settings["port"] ?? 7860)"
             view.addSubview(port)
             self.portField = port
+            self.label(view, "預設自動接受權限（Bridge）", 542)
+            let autoPicker = NSPopUpButton(frame: NSRect(x: 300, y: 548, width: 236, height: 28))
+            autoPicker.addItems(withTitles: ["手動批准", "讀寫與檔案", "所有工具", "全部接受"])
+            let modes = ["off", "edits", "tools", "all"]
+            let currentAuto = settings["autoAcceptDefault"] as? String ?? "off"
+            autoPicker.selectItem(at: modes.firstIndex(of: currentAuto) ?? 0)
+            view.addSubview(autoPicker)
+            self.autoAcceptPicker = autoPicker
             self.label(view, "工作目錄（每行一個完整路徑）", 490)
             let scroll = NSScrollView(frame: NSRect(x: 24, y: 312, width: 512, height: 176))
             scroll.hasVerticalScroller = true
@@ -347,7 +356,10 @@ class MenuDelegate: NSObject, NSApplicationDelegate {
         guard confirm("套用設定並重新啟動 Bridge？正在執行的回合將中止。") else { return }
         let folders = (foldersField?.string ?? "").split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
         let enabled = Dictionary(uniqueKeysWithValues: agentChecks.map { ($0.0, $0.1.state == .on) })
-        let values: [String: Any] = ["port": port, "workspaces": folders, "agents": enabled,
+        let modes = ["off", "edits", "tools", "all"]
+        let autoIdx = autoAcceptPicker?.indexOfSelectedItem ?? 0
+        let autoDefault = modes.indices.contains(autoIdx) ? modes[autoIdx] : "off"
+        let values: [String: Any] = ["port": port, "workspaces": folders, "agents": enabled, "autoAcceptDefault": autoDefault,
             "idleSessionCloseMinutes": settings["idleSessionCloseMinutes"] ?? 30, "idleAgentStopMinutes": settings["idleAgentStopMinutes"] ?? 60]
         request("saveSettings", ["settings": values]) { _ in self.window?.close() }
     }

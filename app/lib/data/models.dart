@@ -156,6 +156,79 @@ class UploadException implements Exception {
   String toString() => message;
 }
 
+/// Bridge-side permission auto-accept levels (evaluated on the bridge even while
+/// no device is connected).
+enum AutoAcceptMode {
+  off('off', '手動批准', '手動', '每次權限請求都由你確認'),
+  edits('edits', '讀寫與檔案', '讀寫', '自動接受讀取、搜尋與編輯檔案，指令與刪除仍詢問'),
+  tools('tools', '所有工具', '工具', '自動接受所有工具請求，切換模式與計畫審核仍詢問'),
+  all('all', '全部接受', '全部', '自動接受所有 Agent 權限請求（不含提問與授權確認）');
+
+  const AutoAcceptMode(this.id, this.label, this.shortLabel, this.description);
+  final String id;
+  final String label;
+  final String shortLabel;
+  final String description;
+
+  static AutoAcceptMode? parse(Object? value) {
+    if (value is! String) return null;
+    for (final mode in values) {
+      if (mode.id == value) return mode;
+    }
+    return null;
+  }
+}
+
+/// Bridge-wide global and per-agent auto-accept defaults.
+class AutoAcceptConfig {
+  const AutoAcceptConfig({
+    this.defaultMode = AutoAcceptMode.off,
+    this.agents = const {},
+  });
+
+  final AutoAcceptMode defaultMode;
+  final Map<String, AutoAcceptMode> agents;
+
+  AutoAcceptMode forAgent(String agentId) => agents[agentId] ?? defaultMode;
+
+  static AutoAcceptConfig? fromJson(Object? value) {
+    if (value is! Map) return null;
+    final def = AutoAcceptMode.parse(value['default']) ?? AutoAcceptMode.off;
+    final agents = <String, AutoAcceptMode>{};
+    final rawAgents = value['agents'];
+    if (rawAgents is Map) {
+      for (final entry in rawAgents.entries) {
+        final mode = AutoAcceptMode.parse(entry.value);
+        if (entry.key is String && mode != null) {
+          agents[entry.key as String] = mode;
+        }
+      }
+    }
+    return AutoAcceptConfig(defaultMode: def, agents: Map.unmodifiable(agents));
+  }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    if (other is! AutoAcceptConfig || other.defaultMode != defaultMode) {
+      return false;
+    }
+    if (other.agents.length != agents.length) return false;
+    for (final entry in agents.entries) {
+      if (other.agents[entry.key] != entry.value) return false;
+    }
+    return true;
+  }
+
+  @override
+  int get hashCode => Object.hash(
+    defaultMode,
+    Object.hashAllUnordered(
+      agents.entries.map((e) => Object.hash(e.key, e.value)),
+    ),
+  );
+}
+
 /// Plain text of an ACP content block, for previews and copy.
 String blockText(Map<String, dynamic> block) {
   switch (block['type']) {

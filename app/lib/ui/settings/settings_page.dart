@@ -9,8 +9,10 @@ import 'package:url_launcher/url_launcher.dart';
 import '../../acp/jsonrpc.dart';
 import '../../app_state.dart';
 import '../../data/bridge_client.dart';
+import '../../data/models.dart';
 import '../common/adaptive.dart';
 import '../common/app_theme.dart';
+import '../common/auto_accept_sheet.dart';
 import '../common/widgets.dart';
 import 'live_activity_settings.dart';
 
@@ -51,6 +53,46 @@ class _SettingsPageState extends State<SettingsPage> {
         SnackBar(
           content: Text('已重新啟動（${(r['agents'] as List).length} 個 agent）'),
         ),
+      );
+    } on RpcError catch (e) {
+      messenger.showSnackBar(SnackBar(content: Text(e.detail)));
+    }
+  }
+
+  Future<void> _pickDefaultAutoAccept(BridgeClient client) async {
+    final messenger = ScaffoldMessenger.of(context);
+    final picked = await showAutoAcceptSheet(
+      context,
+      title: 'Bridge 全域預設自動接受',
+      subtitle: '所有未單獨設定的對話都會套用此規則。由電腦直接回應，不會更改 Agent 沙箱。',
+      selected: client.autoAccept.defaultMode,
+    );
+    if (picked?.mode case final mode? when mode != client.autoAccept.defaultMode) {
+      try {
+        await client.setBridgeAutoAccept(defaultMode: mode);
+      } on RpcError catch (e) {
+        messenger.showSnackBar(SnackBar(content: Text(e.detail)));
+      }
+    }
+  }
+
+  Future<void> _pickAgentAutoAccept(BridgeClient client, AgentInfo agent) async {
+    final messenger = ScaffoldMessenger.of(context);
+    final current = client.autoAccept.agents[agent.id];
+    final picked = await showAutoAcceptSheet(
+      context,
+      title: '${agent.name} 預設自動接受',
+      subtitle: '套用於所有未單獨覆寫的 ${agent.name} 對話。',
+      selected: current,
+      inheritLabel: '跟隨全域預設（${client.autoAccept.defaultMode.label}）',
+      inheritSummary: '使用 Bridge 的全域自動接受設定',
+    );
+    if (picked == null || picked.mode == current) return;
+    try {
+      await client.setBridgeAutoAccept(
+        agentId: agent.id,
+        agentMode: picked.mode,
+        clearAgent: picked.mode == null,
       );
     } on RpcError catch (e) {
       messenger.showSnackBar(SnackBar(content: Text(e.detail)));
@@ -216,6 +258,46 @@ class _SettingsPageState extends State<SettingsPage> {
                               icon: const Icon(Icons.restart_alt_rounded),
                               onPressed: () => _restartAgent(a.id),
                             ),
+                          ),
+                      ]),
+                    ],
+                    if (client.supportsAutoAccept) ...[
+                      const _Section('自動接受（Bridge）'),
+                      _Group([
+                        ListTile(
+                          key: const ValueKey('settings-auto-accept-default'),
+                          leading: Icon(
+                            client.autoAccept.defaultMode == AutoAcceptMode.off
+                                ? Icons.bolt_outlined
+                                : Icons.bolt_rounded,
+                            color: client.autoAccept.defaultMode ==
+                                    AutoAcceptMode.all
+                                ? scheme.warning
+                                : client.autoAccept.defaultMode ==
+                                        AutoAcceptMode.off
+                                    ? null
+                                    : scheme.primary,
+                          ),
+                          title: const Text('全域預設'),
+                          subtitle: Text(
+                            '${client.autoAccept.defaultMode.label} · 手機離線時也會由電腦自動回應',
+                          ),
+                          trailing: const Icon(Icons.chevron_right_rounded),
+                          onTap: () => _pickDefaultAutoAccept(client),
+                        ),
+                        for (final a in client.agents)
+                          ListTile(
+                            key: ValueKey('settings-auto-accept-agent-${a.id}'),
+                            horizontalTitleGap: 8,
+                            leading: AgentAvatar(agentId: a.id, label: a.name),
+                            title: Text(a.name),
+                            subtitle: Text(
+                              client.autoAccept.agents[a.id] != null
+                                  ? '獨立設定：${client.autoAccept.agents[a.id]!.label}'
+                                  : '跟隨全域預設（${client.autoAccept.defaultMode.label}）',
+                            ),
+                            trailing: const Icon(Icons.chevron_right_rounded),
+                            onTap: () => _pickAgentAutoAccept(client, a),
                           ),
                       ]),
                     ],

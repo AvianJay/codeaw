@@ -19,6 +19,7 @@ import '../../main.dart';
 import '../../util/image_clipboard.dart';
 import '../common/adaptive.dart';
 import '../common/app_theme.dart';
+import '../common/auto_accept_sheet.dart';
 import '../common/widgets.dart';
 import 'codex_permissions.dart';
 import 'items.dart';
@@ -1566,8 +1567,16 @@ class ConfigBar extends StatelessWidget {
   Widget build(BuildContext context) {
     final options = controller.configOptions;
     final usage = controller.timeline.usage;
-    if (options.isEmpty && usage == null) return const SizedBox.shrink();
+    final showAutoAccept = controller.client.supportsAutoAccept;
+    if (options.isEmpty && usage == null && !showAutoAccept) {
+      return const SizedBox.shrink();
+    }
     final scheme = Theme.of(context).colorScheme;
+    final autoMode = controller.effectiveAutoAccept;
+    final autoActive = autoMode != AutoAcceptMode.off;
+    final autoAccent = autoMode == AutoAcceptMode.all
+        ? scheme.warning
+        : scheme.primary;
     return SizedBox(
       height: 42,
       child: ListView(
@@ -1621,6 +1630,50 @@ class ConfigBar extends StatelessWidget {
                       onPressed: () => _pickValue(context, o),
                     ),
             ),
+          if (showAutoAccept)
+            Padding(
+              padding: const EdgeInsets.only(right: 6),
+              child: ActionChip(
+                key: const ValueKey('auto-accept-chip'),
+                visualDensity: VisualDensity.compact,
+                backgroundColor: autoActive
+                    ? Color.alphaBlend(
+                        autoAccent.withValues(alpha: .16),
+                        scheme.surfaceContainerHigh,
+                      )
+                    : scheme.surfaceContainerHigh.withValues(alpha: .7),
+                side: autoActive
+                    ? BorderSide(color: autoAccent.withValues(alpha: .45))
+                    : BorderSide.none,
+                shape: const StadiumBorder(),
+                avatar: Icon(
+                  autoActive ? Icons.bolt_rounded : Icons.bolt_outlined,
+                  size: 15,
+                  color: autoActive ? autoAccent : scheme.onSurfaceVariant,
+                ),
+                labelPadding: const EdgeInsets.only(left: 2, right: 4),
+                label: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      autoActive ? '自動：${autoMode.shortLabel}' : '自動：關',
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w500,
+                        color: autoActive ? autoAccent : null,
+                      ),
+                    ),
+                    const SizedBox(width: 3),
+                    Icon(
+                      Icons.keyboard_arrow_down_rounded,
+                      size: 13,
+                      color: autoActive ? autoAccent : scheme.outline,
+                    ),
+                  ],
+                ),
+                onPressed: () => _pickAutoAccept(context),
+              ),
+            ),
           if (usage != null &&
               usage['size'] is num &&
               (usage['size'] as num) > 0)
@@ -1669,6 +1722,21 @@ class ConfigBar extends StatelessWidget {
     );
     if (picked != null && picked != '${o.currentValue}') {
       await controller.setConfig(o, picked);
+    }
+  }
+
+  Future<void> _pickAutoAccept(BuildContext context) async {
+    final inherited = controller.inheritedAutoAccept;
+    final picked = await showAutoAcceptSheet(
+      context,
+      title: 'Bridge 自動接受',
+      subtitle: '由電腦 Bridge 直接回應權限請求，手機離線或背景時也會生效；不會更改 Agent 沙箱，也不會自動回答提問。',
+      selected: controller.autoAcceptOverride,
+      inheritLabel: '跟隨預設（${inherited.label}）',
+      inheritSummary: '套用電腦設定的 Agent 預設或全域預設',
+    );
+    if (picked != null && picked.mode != controller.autoAcceptOverride) {
+      await controller.setAutoAccept(picked.mode);
     }
   }
 }

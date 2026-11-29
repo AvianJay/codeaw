@@ -1,4 +1,5 @@
 import type * as acp from "@agentclientprotocol/sdk";
+import type { AutoAcceptMode } from "./auto-accept.js";
 
 export type TurnState = "idle" | "running" | "requires_action";
 
@@ -83,6 +84,8 @@ export interface SessionMeta {
   quotaBlocked?: { provider: string; promptId: string; at: number };
   /** Files the agent showed in this chat; paired devices may read them outside the workspaces. */
   shared?: string[];
+  /** Per-chat bridge-side permission auto-accept override; omitted inherits agent/global default. */
+  autoAccept?: AutoAcceptMode;
 }
 
 export function isChunk(u: acp.SessionUpdate): u is Extract<acp.SessionUpdate, { sessionUpdate: "user_message_chunk" | "agent_message_chunk" | "agent_thought_chunk" }> {

@@ -6,6 +6,7 @@ import YAML from "yaml";
 import { z } from "zod";
 import { codeawHome, expandHome } from "./util/paths.js";
 import { resolveCommand } from "./util/environment.js";
+import { AutoAcceptModeSchema } from "./session/auto-accept.js";
 
 const AgentConfigSchema = z.object({
   name: z.string(),
@@ -21,6 +22,8 @@ const AgentConfigSchema = z.object({
   enabled: z.boolean().default(true),
   /** Set to false to keep the bridge's own tools (see `mcp`) away from this agent. */
   mcp: z.boolean().optional(),
+  /** Default bridge-side permission auto-accept mode for this agent's chats. */
+  autoAccept: AutoAcceptModeSchema.optional(),
   /** Windows Codex: attach to a desktop owner before resuming through ACP. */
   desktopSync: z.union([z.boolean(), z.object({
     pipe: z.string().optional(),
@@ -84,6 +87,11 @@ export const ConfigSchema = z.object({
     /** Extra text for the agent, after the description of the tools. */
     instructions: z.string().max(4000).optional(),
   }).default({ enabled: true, conversations: false }),
+  /** Bridge-side permission auto-accept defaults (global and per-agent). */
+  autoAccept: z.object({
+    default: AutoAcceptModeSchema.default("off"),
+    agents: z.record(z.string().regex(/^[a-z0-9][a-z0-9_-]*$/), AutoAcceptModeSchema).default({}),
+  }).default({ default: "off", agents: {} }),
   /** Release an idle agent-side session (frees e.g. claude.exe) after this many minutes. */
   idleSessionCloseMinutes: z.number().min(1).default(30),
   /** Stop an agent process with no live sessions after this many minutes. */

@@ -321,20 +321,26 @@ const app = acp
           await send({ sessionUpdate: "tool_call_update", toolCallId: "delegate", status: "completed", rawOutput: "Review complete" });
           break;
         }
-        case "perm": {
-          await send({ sessionUpdate: "tool_call", toolCallId: "p1", title: "rm -rf build", kind: "delete", status: "pending" });
+        case "perm":
+        case "perm-edit":
+        case "perm-switch":
+        case "perm-always": {
+          const kind = cmd === "perm-edit" ? "edit" : cmd === "perm-switch" ? "switch_mode" : "delete";
+          const title = cmd === "perm-edit" ? "Edit notes.md" : cmd === "perm-switch" ? "Exit Plan Mode" : "rm -rf build";
+          const options: acp.PermissionOption[] = cmd === "perm-always"
+            ? [{ optionId: "always", name: "Allow Always", kind: "allow_always" }, { optionId: "reject", name: "Reject", kind: "reject_once" }]
+            : [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "reject", name: "Reject", kind: "reject_once" }];
+          const callId = "p_" + crypto.randomBytes(3).toString("hex");
+          await send({ sessionUpdate: "tool_call", toolCallId: callId, title, kind, status: "pending" });
           const answer = await ctx.client.request("session/request_permission", {
             sessionId,
-            toolCall: { toolCallId: "p1", title: "rm -rf build" },
-            options: [
-              { optionId: "allow", name: "Allow", kind: "allow_once" },
-              { optionId: "reject", name: "Reject", kind: "reject_once" },
-            ],
+            toolCall: { toolCallId: callId, title, kind },
+            options,
           });
           if (answer.outcome.outcome === "cancelled") return { stopReason: "cancelled" };
-          const ok = answer.outcome.optionId === "allow";
-          await send({ sessionUpdate: "tool_call_update", toolCallId: "p1", status: ok ? "completed" : "failed" });
-          await say(ok ? "allowed" : "rejected");
+          const ok = answer.outcome.optionId === "allow" || answer.outcome.optionId === "always";
+          await send({ sessionUpdate: "tool_call_update", toolCallId: callId, status: ok ? "completed" : "failed" });
+          await say(ok ? (cmd === "perm" ? "allowed" : `allowed:${answer.outcome.optionId}`) : "rejected");
           break;
         }
         case "elicit": {

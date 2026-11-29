@@ -24,6 +24,7 @@ import { transcriptPage } from "../mcp/conversations.js";
 import { ToolError, isOwnToolCall, type DelegatedPermissions, type McpHost, type NotifyDelivery } from "../mcp/tools.js";
 import { pathKey, samePath } from "../util/paths.js";
 import { newEpoch, type SessionStore } from "./store.js";
+import { autoAcceptOption, AutoAcceptStore, isAutoAcceptMode, type AutoAcceptMode, type AutoAcceptState } from "./auto-accept.js";
 import {
   codeawMeta,
   isActivity,
@@ -90,6 +91,7 @@ interface PendingRequest {
   turn?: Turn;
   interaction?: boolean;
   reviewable?: boolean;
+  reported?: acp.ToolCall;
   removeAbort?: () => void;
 }
 
@@ -153,6 +155,8 @@ export interface ManagerOptions {
   endClaudeProcess?: (holder: DesktopHolder) => Promise<ProcessEnd>;
   /** How often open chats are checked for turns taken in another app; 0 turns the check off. */
   followMs?: number;
+  /** Bridge-side permission auto-accept defaults store. */
+  autoAccept?: AutoAcceptStore;
 }
 
 /** Updates that only change session-level snapshot state. They do not split a run of chunks. */
@@ -290,12 +294,15 @@ export class SessionManager implements AgentHandlers, McpHost {
   mcp?: McpServer;
   /** How long a device has to confirm a notice before the bridge pushes instead. */
   notifyAckMs = 5000;
+  private readonly autoAccept: AutoAcceptStore;
 
   constructor(
     private readonly registry: AgentRegistry,
     private readonly store: SessionStore,
     private readonly opts: ManagerOptions,
-  ) {}
+  ) {
+    this.autoAccept = opts.autoAccept ?? new AutoAcceptStore();
+  }
 
   start(): void {
     this.sweepTimer = setInterval(() => void this.sweep(), 60_000);
@@ -427,8 +434,70 @@ export class SessionManager implements AgentHandlers, McpHost {
       agentInfo: { name: "codeaw-bridge", title: "codeaw", version: VERSION },
       authMethods: [],
       _meta: { codeaw: { version: 1, host: this.opts.hostName, agents: this.registry.describe(), projectless: true, editPrompts: true, fileArchives: true,
+        autoAccept: this.autoAcceptState(),
         ...(this.mcp ? { agentTools: this.mcp.toolNames } : {}) } },
     };
+  }
+
+  autoAcceptState(): AutoAcceptState {
+    return this.autoAccept.getState();
+  }
+
+  effectiveAutoAccept(s: BridgeSession): AutoAcceptMode {
+    return s.meta.autoAccept ?? this.autoAccept.defaultFor(s.meta.agentId);
+  }
+
+  setBridgeAutoAccept(params: { default?: unknown; agentId?: unknown; mode?: unknown }): AutoAcceptState {
+    const hasDefault = params.default !== undefined;
+    const hasAgent = params.agentId !== undefined;
+    if (!hasDefault && !hasAgent) {
+      throw acp.RequestError.invalidParams(undefined, "Specify default and/or agentId");
+    }
+    if (hasDefault && !isAutoAcceptMode(params.default)) {
+      throw acp.RequestError.invalidParams(undefined, "Invalid autoAccept default mode");
+    }
+    if (hasAgent) {
+      if (typeof params.agentId !== "string" || !params.agentId) {
+        throw acp.RequestError.invalidParams(undefined, "agentId must be a non-empty string");
+      }
+      if (params.mode !== null && !isAutoAcceptMode(params.mode)) {
+        throw acp.RequestError.invalidParams(undefined, "mode must be off, edits, tools, all, or null");
+      }
+      if (params.mode !== null && !this.registry.has(params.agentId)) {
+        throw acp.RequestError.invalidParams(undefined, `Unknown agent "${params.agentId}"`);
+      }
+    }
+    if (hasDefault) this.autoAccept.setDefault(params.default as AutoAcceptMode);
+    if (hasAgent) this.autoAccept.setAgent(params.agentId as string, params.mode as AutoAcceptMode | null);
+    const state = this.autoAcceptState();
+    for (const c of this.clients) void c.notify("_codeaw/auto_accept", state);
+    for (const s of this.sessions.values()) this.settleAutoAccepted(s);
+    return state;
+  }
+
+  setSessionAutoAccept(params: { sessionId?: unknown; mode?: unknown }): { sessionId: string; mode: AutoAcceptMode | null; effective: AutoAcceptMode } {
+    const s = this.requireLoaded(params.sessionId);
+    if (params.mode !== null && !isAutoAcceptMode(params.mode)) {
+      throw acp.RequestError.invalidParams(undefined, "mode must be off, edits, tools, all, or null");
+    }
+    s.meta.autoAccept = params.mode === null ? undefined : params.mode;
+    this.saveMeta(s, true);
+    const result = { sessionId: s.id, mode: s.meta.autoAccept ?? null, effective: this.effectiveAutoAccept(s) };
+    for (const c of s.subscribers) void c.notify("_codeaw/session/auto_accept", result);
+    this.settleAutoAccepted(s);
+    return result;
+  }
+
+  private settleAutoAccepted(s: BridgeSession): void {
+    const mode = this.effectiveAutoAccept(s);
+    if (mode === "off" || s.pending.size === 0) return;
+    for (const pr of [...s.pending.values()]) {
+      if (pr.settled || pr.kind !== "permission" || pr.interaction || !pr.reviewable) continue;
+      const option = autoAcceptOption(mode, pr.params as acp.RequestPermissionRequest, pr.reported);
+      if (option) {
+        this.settle(s, pr, { outcome: { outcome: "selected", optionId: option.optionId } }, undefined, "Bridge 自動接受");
+      }
+    }
   }
 
   // ───────────────────────────── the bridge's own tools (MCP) ─────────────────────────────
@@ -1219,6 +1288,10 @@ export class SessionManager implements AgentHandlers, McpHost {
       kind: params.toolCall.kind ?? reported?.kind, locations: params.toolCall.locations ?? reported?.locations };
     const toolTitle = toolCall.title ?? undefined;
     const reviewable = codeawMeta(params).async !== true;
+    const delegatedAuto = reviewable && s.turn?.delegation?.permissions === "auto_approve" ? allowOnce : undefined;
+    const bridgeAuto = !delegatedAuto && reviewable ? autoAcceptOption(this.effectiveAutoAccept(s), params, reported) : undefined;
+    const auto = delegatedAuto ?? bridgeAuto;
+    const autoBy = delegatedAuto ? "本回合自動批准" : bridgeAuto ? "Bridge 自動接受" : undefined;
     return this.openRequest(s, {
       kind: "permission",
       method: "session/request_permission",
@@ -1228,7 +1301,9 @@ export class SessionManager implements AgentHandlers, McpHost {
       title: toolTitle,
       signal,
       reviewable,
-      autoAllow: reviewable && s.turn?.delegation?.permissions === "auto_approve" ? allowOnce?.optionId : undefined,
+      reported,
+      autoAllow: auto?.optionId,
+      autoAllowBy: autoBy,
     });
   }
 
@@ -1278,7 +1353,9 @@ export class SessionManager implements AgentHandlers, McpHost {
       signal: AbortSignal;
       interaction?: boolean;
       autoAllow?: string;
+      autoAllowBy?: string;
       reviewable?: boolean;
+      reported?: acp.ToolCall;
     },
   ): Promise<T> {
     return new Promise<T>((resolve) => {
@@ -1295,11 +1372,12 @@ export class SessionManager implements AgentHandlers, McpHost {
         turn: s.turn,
         interaction: spec.interaction,
         reviewable: spec.reviewable,
+        reported: spec.reported,
       };
       s.pending.set(pr.id, pr);
       this.appendEvent(s, spec.event(pr.id));
       if (spec.autoAllow !== undefined && !spec.signal.aborted) {
-        this.settle(s, pr, { outcome: { outcome: "selected", optionId: spec.autoAllow } }, undefined, "本回合自動批准");
+        this.settle(s, pr, { outcome: { outcome: "selected", optionId: spec.autoAllow } }, undefined, spec.autoAllowBy ?? "本回合自動批准");
         return;
       }
       this.emitState(s);
@@ -1696,6 +1774,8 @@ export class SessionManager implements AgentHandlers, McpHost {
           title: s.meta.title,
           cwd: s.meta.cwd,
           projectless: s.meta.projectless === true,
+          autoAccept: s.meta.autoAccept ?? null,
+          effectiveAutoAccept: this.effectiveAutoAccept(s),
         },
       },
     };
@@ -1940,6 +2020,10 @@ export class SessionManager implements AgentHandlers, McpHost {
 
   async newSession(c: ClientHandle | undefined, params: acp.NewSessionRequest, inheritProjectless = false): Promise<acp.NewSessionResponse> {
     const m = codeawMeta(params as any);
+    if (m.autoAccept !== undefined && m.autoAccept !== null && !isAutoAcceptMode(m.autoAccept)) {
+      throw acp.RequestError.invalidParams(undefined, "Invalid autoAccept mode");
+    }
+    const initialAutoAccept: AutoAcceptMode | undefined = isAutoAcceptMode(m.autoAccept) ? m.autoAccept : undefined;
     const agentId: string = m.agentId ?? (this.registry.ids().length === 1 ? this.registry.ids()[0] : undefined);
     if (!agentId) throw acp.RequestError.invalidParams(undefined, "_meta.codeaw.agentId is required");
     const agent = this.requireAgent(agentId);
@@ -1958,7 +2042,12 @@ export class SessionManager implements AgentHandlers, McpHost {
     try {
       defaults = codexDefaults(agent, m.initialConfig?.mode);
       resp = await agent.request<any>("session/new", req);
-      s = this.createSession({ id: extId(agentId, resp.sessionId), agentId, backendId: resp.sessionId, cwd, ...(projectless ? { projectless: true } : {}), origin: "bridge" });
+      s = this.createSession({
+        id: extId(agentId, resp.sessionId), agentId, backendId: resp.sessionId, cwd,
+        ...(projectless ? { projectless: true } : {}),
+        ...(initialAutoAccept ? { autoAccept: initialAutoAccept } : {}),
+        origin: "bridge",
+      });
     } catch (error) {
       if (token) this.mcp?.revoke(token);
       if (allocateDirectory) this.store.discardEmptyChatDirectory(cwd);
@@ -2351,7 +2440,9 @@ export class SessionManager implements AgentHandlers, McpHost {
     }
     const fork = this.createSession({
       id: extId(s.meta.agentId, resp.sessionId), agentId: s.meta.agentId, backendId: resp.sessionId, cwd: s.meta.cwd,
-      ...(s.meta.projectless ? { projectless: true } : {}), origin: "bridge", title: s.meta.title,
+      ...(s.meta.projectless ? { projectless: true } : {}),
+      ...(s.meta.autoAccept ? { autoAccept: s.meta.autoAccept } : {}),
+      origin: "bridge", title: s.meta.title,
       forkedFrom: { sessionId: s.id, messageId, promptId },
     });
     if (token) this.mcp?.bind(token, fork.id);

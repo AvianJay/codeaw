@@ -132,6 +132,10 @@ The response is a normal `InitializeResponse` with
   "projectless": true,                // supports managed no-project conversations
   "editPrompts": true,                // supports _codeaw/session/fork (editing sent messages)
   "fileArchives": true,               // supports authenticated POST /api/fs/archive
+  "autoAccept": {                     // bridge-side permission auto-accept defaults (absent on older bridges)
+    "default": "off",                 // "off" | "edits" | "tools" | "all"
+    "agents": { "claude": "tools" }   // per-agent overrides only
+  },
   "agentTools": ["show_files", "suggest_replies", "notify"],  // may include opt-in conversation tools; absent when off
   "bridgeUpdate": {                   // automatic bridge update status
     "state": "idle" | "checking" | "available" | "current" | "downloading" | "ready" | "installing" | "error",
@@ -149,6 +153,12 @@ While an automatic update is running, the bridge sends the same object as the
 `_codeaw/bridge/update` notification. The authenticated app can show progress
 without blocking the current screen; the bridge keeps the update verification
 and installer checks local to the desktop process.
+
+Windows installer handoff runs independently of the old bridge process. Failed
+or interrupted installation attempts suppress automatic retries of the same
+channel/build/payload across restarts. A surviving bridge reports `error` on
+installer failure or a bounded handoff timeout instead of remaining in
+`installing` indefinitely; an explicit local install action can retry.
 
 ```jsonc
 // AgentInfo
@@ -703,6 +713,38 @@ request from the other clients with `$/cancel_request`. A client attaching
 later receives still-open requests right after its replay. Requests never time
 out on the bridge.
 
+### Bridge-side auto-accept
+
+Bridge-side auto-accept lets the bridge itself answer matching agent
+`session/request_permission` requests immediately (`allow_once`, falling back
+to `allow_always`), even when no client is connected. It never changes the
+agent's sandbox, never auto-answers `elicitation/create` forms, and never
+auto-approves Codeaw's internal MCP confirmation prompts. Every auto-accepted
+request is still recorded as `permission_request` and `permission_resolved`
+(`by: "Bridge 自動接受"`) in the durable event log, and no ntfy permission push
+is sent.
+
+Modes are:
+- `off` (default): forward every permission request to attached clients.
+- `edits`: auto-accept non-shell, non-MCP `read`, `edit`, `move`, `search`,
+  `think`, and `fetch` tool calls.
+- `tools`: auto-accept all tool permission requests except mode/plan switches
+  (`kind: "switch_mode"` or `EnterPlanMode`/`ExitPlanMode`).
+- `all`: auto-accept every agent `session/request_permission` request that
+  offers an allow option.
+
+Precedence is per-chat override (`SessionMeta.autoAccept`, set via
+`_codeaw/session/auto_accept` or `session/new._meta.codeaw.autoAccept`, copied
+on fork) → per-agent default (`autoAccept.agents.<id>` or `agents.<id>.autoAccept`)
+→ global bridge default (`autoAccept.default`). Enabling or broadening
+auto-accept immediately settles matching open permission requests in affected
+sessions and withdraws them from connected clients. Runtime changes from paired
+devices (`_codeaw/auto_accept/set`) persist under `<dataDir>/auto-accept.json`
+without restarting the bridge; subsequent edits to `config.yaml` (or Desktop
+Settings) supersede stale runtime overrides for the changed key. Setup responses
+(`session/new`, `session/load`, `session/resume`, `_codeaw/session/fork`) report
+`_meta.codeaw.autoAccept` (`AutoAcceptMode | null`) and `effectiveAutoAccept`.
+
 ## Tools for agents
 
 The bridge runs an MCP server of its own, named `codeaw`, and hands it to the
@@ -941,6 +983,9 @@ keeps it from one agent; `mcp.instructions` (at most 4000 characters) adds text.
 | `_codeaw/session/reimport` | `{sessionId}` | `{epoch}` (attached clients get a `full` replay, then `complete`) |
 | `_codeaw/session/remove_prompt` | `{sessionId, promptId}` | `{removed, reason?: "processing"}` |
 | `_codeaw/session/fork` | `{sessionId, messageId, prompt, clientPromptId, replace?}` or `{sessionId, messageId, dryRun: true}` | new chat setup + `replaced?`, or `{ok, newSession}` (see editing a sent message) |
+| `_codeaw/session/auto_accept` | `{sessionId, mode: AutoAcceptMode \| null}` | `{sessionId, mode, effective}` (`null` clears per-chat override) |
+| `_codeaw/auto_accept/get` | `{}` | `{default: AutoAcceptMode, agents: Record<string, AutoAcceptMode>}` |
+| `_codeaw/auto_accept/set` | `{default?: AutoAcceptMode, agentId?: string, mode?: AutoAcceptMode \| null}` | `{default, agents}`; broadcasts `_codeaw/auto_accept` to all clients |
 | `_codeaw/history/tool` | `{sessionId, epoch, toolCallId}` | `{epoch, seq, t, update}` (see deferred tool history) |
 | `_codeaw/history/page` | `{sessionId, epoch, before, pageBytes?}` | `{}` after the `_codeaw/history/page` notification (see paged history) |
 | `_codeaw/notify/info` | – | `{enabled, server?, topic?}` |
@@ -1155,6 +1200,8 @@ releases use Bun's built-in PTY support.
 | bridge → client | `_codeaw/event` | see event log |
 | bridge → client | `_codeaw/terminal/event` | see interactive terminals |
 | bridge → client | `_codeaw/bridge/update` | automatic update status; same shape as `initialize._meta.codeaw.bridgeUpdate` |
+| bridge → client | `_codeaw/auto_accept` | `{default, agents}` — bridge-wide auto-accept defaults changed; sent to all connections |
+| bridge → client | `_codeaw/session/auto_accept` | `{sessionId, mode, effective}` — per-chat auto-accept override changed; sent to attached clients |
 | client → bridge | `_codeaw/client/state` | `{foreground: bool, activeSessionId?, notices?: true}` — the whole state each time: `activeSessionId` is the chat on screen, omitted when none is; `notices` says the client answers `_codeaw/notify` |
 | client → bridge | `_codeaw/session/detach` | `{sessionId}` — stop pushing this session's updates/requests to this connection |
 

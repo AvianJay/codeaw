@@ -86,6 +86,7 @@ class SessionController extends ChangeNotifier {
     _connSub = client.connected.listen((_) {
       if (_wantAttached) unawaited(attach());
     });
+    _lastBridgeAutoAccept = client.autoAccept;
     client.addListener(_onClientChange);
   }
 
@@ -130,6 +131,12 @@ class SessionController extends ChangeNotifier {
   bool desktopConnected = false;
   bool get waitingForDesktop =>
       desktopSync && (!attached || loading || !desktopConnected);
+
+  /// Per-chat bridge auto-accept override; null inherits the agent/bridge default.
+  AutoAcceptMode? autoAcceptOverride;
+  AutoAcceptConfig _lastBridgeAutoAccept = const AutoAcceptConfig();
+  AutoAcceptMode get inheritedAutoAccept => client.autoAccept.forAgent(agentId);
+  AutoAcceptMode get effectiveAutoAccept => autoAcceptOverride ?? inheritedAutoAccept;
   String? error;
   final pending = <String, PendingRequest>{};
 
@@ -238,6 +245,10 @@ class SessionController extends ChangeNotifier {
     if (client.isOnline && _quotaContinuationPending && _quotaRecoveryReady) {
       unawaited(_attemptQuotaContinuation());
     }
+    if (client.autoAccept != _lastBridgeAutoAccept) {
+      _lastBridgeAutoAccept = client.autoAccept;
+      _notify();
+    }
   }
 
   /// Attach to the session: full replay the first time, only missed entries afterwards.
@@ -284,6 +295,7 @@ class SessionController extends ChangeNotifier {
       if (cwd.isEmpty) cwd = saved['cwd'] as String? ?? '';
       projectless = saved['projectless'] == true;
       desktopSync = saved['desktopSync'] == true;
+      autoAcceptOverride = AutoAcceptMode.parse(saved['autoAccept']);
       olderBefore = (saved['before'] as num?)?.toInt();
       _savedRevision = _cacheRevision;
       _notify();
@@ -338,6 +350,9 @@ class SessionController extends ChangeNotifier {
       timeline.finishReplay();
       if (m['cwd'] is String) cwd = m['cwd'] as String;
       projectless = m['projectless'] == true;
+      if (m.containsKey('autoAccept')) {
+        autoAcceptOverride = AutoAcceptMode.parse(m['autoAccept']);
+      }
       if (m['title'] is String && timeline.title == null) {
         timeline.title = m['title'] as String;
       }
@@ -386,6 +401,12 @@ class SessionController extends ChangeNotifier {
     if (_disposed) return;
     if (msg.method == '_codeaw/history/page') {
       _applyOlderPage(msg.params);
+      return;
+    }
+    if (msg.method == '_codeaw/session/auto_accept') {
+      autoAcceptOverride = AutoAcceptMode.parse(msg.params['mode']);
+      _scheduleSave();
+      _notify();
       return;
     }
     if (msg.method == '_codeaw/replay') {
@@ -491,6 +512,7 @@ class SessionController extends ChangeNotifier {
       'cwd': cwd,
       'projectless': projectless,
       'desktopSync': desktopSync,
+      if (autoAcceptOverride != null) 'autoAccept': autoAcceptOverride!.id,
       'before': olderBefore,
       'timeline': timeline.toSnapshot(),
     });
@@ -967,6 +989,26 @@ class SessionController extends ChangeNotifier {
     }
   }
 
+  Future<void> setAutoAccept(AutoAcceptMode? mode) async {
+    try {
+      final resp =
+          await client.request('_codeaw/session/auto_accept', {
+                'sessionId': sessionId,
+                'mode': mode?.id,
+              })
+              as Map<String, dynamic>;
+      autoAcceptOverride = AutoAcceptMode.parse(resp['mode']);
+      _scheduleSave();
+      _notify();
+    } on RpcError catch (e) {
+      _toast(
+        e.code == RpcError.methodNotFound
+            ? '請先更新電腦 bridge，才能使用 Bridge 自動接受'
+            : e.detail,
+      );
+    }
+  }
+
   Future<bool> reimport() async {
     try {
       await client.request('_codeaw/session/reimport', {
@@ -1126,6 +1168,9 @@ class SessionHub {
         (newSessionResponse['_meta'] as Map?)?['codeaw'] as Map? ?? const {};
     if (m['cwd'] is String) c.cwd = m['cwd'] as String;
     c.projectless = m['projectless'] == true;
+    if (m.containsKey('autoAccept')) {
+      c.autoAcceptOverride = AutoAcceptMode.parse(m['autoAccept']);
+    }
     c.lastSeq = (m['lastSeq'] as num?)?.toInt() ?? 0;
     c.epoch = m['epoch'] as String?;
     if (newSessionResponse['configOptions'] is List) {

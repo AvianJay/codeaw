@@ -2,6 +2,7 @@ import fs from "node:fs";
 import YAML from "yaml";
 import { z } from "zod";
 import { ConfigSchema, loadConfig, type LoadedConfig } from "../config.js";
+import { AutoAcceptModeSchema, AutoAcceptStore, baseAutoAcceptFromConfig, clearStoredAutoAcceptDefault } from "../session/auto-accept.js";
 import { writeFileAtomic } from "../util/paths.js";
 import { gatewayRegistration } from "../remote-desktop/gateway-config.js";
 
@@ -10,6 +11,7 @@ const SettingsSchema = z.object({
   workspaces: z.array(z.string().trim().min(1)).max(100),
   allowAllPaths: z.boolean().optional(),
   remoteDesktopEnabled: z.boolean().optional(),
+  autoAcceptDefault: AutoAcceptModeSchema.optional(),
   idleSessionCloseMinutes: z.number().int().min(1).max(10080),
   idleAgentStopMinutes: z.number().int().min(1).max(10080),
   agents: z.record(z.string(), z.boolean()),
@@ -17,10 +19,12 @@ const SettingsSchema = z.object({
 
 /** Return only editable, non-secret fields. Agent env and notification tokens stay in the config. */
 export function desktopSettings(loaded: LoadedConfig) {
+  const autoAccept = new AutoAcceptStore(loaded.dataDir, baseAutoAcceptFromConfig(loaded.config)).getState();
   return { file: loaded.file, port: loaded.config.listen.port, workspaces: loaded.config.workspaces,
     allowAllPaths: loaded.config.filesystem.allowAllPaths,
     remoteDesktopEnabled: gatewayRegistration(loaded.file)?.enabled ?? loaded.config.remoteDesktop.enabled,
     advancedDesktopInstalled: !!gatewayRegistration(loaded.file),
+    autoAcceptDefault: autoAccept.default,
     idleSessionCloseMinutes: loaded.config.idleSessionCloseMinutes,
     idleAgentStopMinutes: loaded.config.idleAgentStopMinutes,
     agents: Object.entries(loaded.config.agents).map(([id, agent]) => ({ id, name: agent.name, enabled: agent.enabled })) };
@@ -43,10 +47,12 @@ export function saveDesktopSettings(file: string, input: unknown): { loaded: Loa
   doc.set("workspaces", [...new Set(settings.workspaces)]);
   if (settings.allowAllPaths !== undefined) doc.setIn(["filesystem", "allowAllPaths"], settings.allowAllPaths);
   if (settings.remoteDesktopEnabled !== undefined) doc.setIn(["remoteDesktop", "enabled"], settings.remoteDesktopEnabled);
+  if (settings.autoAcceptDefault !== undefined) doc.setIn(["autoAccept", "default"], settings.autoAcceptDefault);
   doc.set("idleSessionCloseMinutes", settings.idleSessionCloseMinutes);
   doc.set("idleAgentStopMinutes", settings.idleAgentStopMinutes);
   for (const [id, enabled] of Object.entries(settings.agents)) doc.setIn(["agents", id, "enabled"], enabled);
   if (!ConfigSchema.safeParse(doc.toJSON()).success) throw new Error("Settings would create an invalid config");
   writeFileAtomic(file, doc.toString());
-  return { loaded: loadConfig(file), restore: () => writeFileAtomic(file, original) };
+  const restoreAutoAccept = settings.autoAcceptDefault !== undefined ? clearStoredAutoAcceptDefault(current.dataDir) : () => {};
+  return { loaded: loadConfig(file), restore: () => { writeFileAtomic(file, original); restoreAutoAccept(); } };
 }
