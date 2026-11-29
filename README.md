@@ -419,6 +419,8 @@ codeaw-bridge update download    # 下載目前平台的可攜版並驗證
 
 bridge 啟動後會自動檢查所選頻道；已安裝的 Windows 版本發現新版後會自動下載、驗證並以靜默安裝器更新，再重新啟動 bridge，不需要點擊。下載會檢查檔案大小及 SHA-256；nightly 會比較建置編號。頻道選擇保存在設定資料夾，不修改 agent 設定。安裝更新會中止執行中的回合，保留設定與配對裝置；已註冊 Windows 服務時仍需先移除服務再更新。可攜版、Linux、macOS 或從原始碼執行時，使用 `update download` 取得已驗證的壓縮檔，停止 bridge 後解壓並替換執行檔與 `web/`。下載保存在設定資料夾的 `updates/`，更新完成後可刪除。
 
+Windows 更新器由獨立程序執行，不隨舊 bridge 關閉。安裝逾時或失敗會記錄在設定資料夾的 `bridge-update.log` 與 `bridge-update-attempt.json`；同一更新不會在每次啟動時反覆自動安裝、停止 bridge。可從系統匣重新檢查更新並手動重試，或執行 `codeaw-bridge update install`；新的建置仍會自動檢查。
+
 CI 發布 `bridge-update.json`，包含各平台安裝包與可攜版的網址、大小及 SHA-256，並將版本、建置編號、頻道與目標平台寫入執行檔。首次發布更新 manifest 前，檢查會提示該頻道尚未提供更新資料。
 
 ### Windows 防火牆

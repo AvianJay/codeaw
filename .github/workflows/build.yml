@@ -301,6 +301,9 @@ jobs:
       - name: Verify native desktop image and H.264 pipeline
         if: matrix.platform == 'windows-x64'
         run: npm run smoke:remote-desktop -- --synthetic-only
+      - name: Verify Windows updater survives bridge shutdown
+        if: matrix.platform == 'windows-x64'
+        run: npm test -- test/updater.test.ts test/windows-update.test.ts
       - name: Verify packaged Windows private HTTP and WebSocket pipe relay
         if: matrix.platform == 'windows-x64'
         shell: pwsh

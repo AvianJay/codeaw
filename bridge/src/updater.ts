@@ -1,15 +1,14 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { execFile, spawnSync } from "node:child_process";
-import { promisify } from "node:util";
+import { spawnSync } from "node:child_process";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { z } from "zod";
 import { BUILD_NUMBER, BUILD_TARGET, UPDATE_CHANNEL, UPDATE_REPOSITORY, VERSION } from "./version.js";
 import { bridgeInvocation } from "./desktop/process.js";
-import { requestControl, runningStatus } from "./desktop/control.js";
 import { serviceName } from "./desktop/service.js";
+import { launchWindowsUpdate, readUpdateAttempt, UPDATE_INSTALL_TIMEOUT, type UpdateAttempt } from "./desktop/windows-update.js";
 import { defaultConfigFile } from "./config.js";
 import { isInside, readJson, realPath, writeFileAtomic } from "./util/paths.js";
 
@@ -45,7 +44,7 @@ export function parseBridgeRelease(input: unknown, repository: string, channel: 
   return release;
 }
 
-export function newerBridgeRelease(release: BridgeRelease, version: string, build: number): boolean {
+export function newerBridgeRelease(release: Pick<BridgeRelease, "version" | "buildNumber">, version: string, build: number): boolean {
   const next = release.version.split(".").map(Number);
   const current = version.split(".").map(Number);
   for (let i = 0; i < 3; i++) { if (next[i] !== current[i]) return next[i] > current[i]; }
@@ -131,6 +130,7 @@ export class BridgeUpdater {
   private readonly listeners = new Set<(status: BridgeUpdateStatus) => void>();
   private lastProgressNotification = -1;
   private stopped = false;
+  private installMonitor?: ReturnType<typeof setInterval>;
 
   constructor(readonly file: string, options: UpdaterOptions = {}) {
     this.version = options.version ?? VERSION;
@@ -143,6 +143,22 @@ export class BridgeUpdater {
     this.preferences = path.join(path.dirname(file), `bridge-update-${this.buildChannel}.json`);
     const saved = readJson<{ channel?: string } | null>(this.preferences, null)?.channel;
     this.channel = saved === "release" || saved === "nightly" ? saved : this.buildChannel;
+    const attempt = readUpdateAttempt(file);
+    if (attempt && !this.installedAttempt(attempt) && this.installation()) {
+      this.status = { state: "error", message: "Bridge update did not complete. Automatic retry paused; check for updates to retry manually. See bridge-update.log." };
+    }
+  }
+
+  private installedAttempt(attempt: UpdateAttempt): boolean {
+    return attempt.channel === this.buildChannel && !newerBridgeRelease(attempt, this.version, this.buildNumber);
+  }
+
+  private attemptedRelease(status: BridgeUpdateStatus): boolean {
+    const attempt = readUpdateAttempt(this.file);
+    const release = status.release;
+    return !!attempt && !!release && attempt.channel === status.channel && attempt.target === this.target
+      && attempt.version === release.version && attempt.buildNumber === release.buildNumber
+      && attempt.sha256 === release.assets[`${this.target}-setup`]?.sha256 && !this.installedAttempt(attempt);
   }
 
   getStatus(): BridgeUpdateStatus {
@@ -277,6 +293,12 @@ export class BridgeUpdater {
       this.check();
       let status = await this.wait();
       if (status.state === "error" || !status.updateAvailable || !status.canInstall) return status;
+      // Persisted before handoff: even a power loss or killed watcher must not
+      // stop the old bridge on every launch to retry the same broken update.
+      if (this.attemptedRelease(status)) {
+        this.fail(new Error("Bridge update did not complete. Automatic retry paused; check for updates to retry manually. See bridge-update.log."), "Bridge update failed.");
+        return this.getStatus();
+      }
       this.prepare("installer");
       status = await this.wait();
       if (status.state !== "ready") return status;
@@ -292,20 +314,38 @@ export class BridgeUpdater {
     if (this.busy() || this.stopped) throw new Error("Wait for the current bridge update operation to finish");
     const status = this.getStatus();
     if (status.state !== "ready" || status.kind !== "installer" || !status.file) throw new Error("No verified bridge installer is ready");
+    // Reserve the operation before verification yields, including manual/auto races.
+    this.status = { ...this.status, state: "installing", message: "Installing the verified bridge update…" };
+    this.emit();
     try {
       // Verify immediately before changing state so a tampered staged file is
       // rejected while the bridge is still serving clients.
-      await verifiedBridgeInstaller(this.file, status);
-      this.status = { ...this.status, state: "installing", message: "Installing the verified bridge update…" };
-      this.emit();
-      await installBridgeUpdate(this.file, status);
+      await installBridgeUpdate(this.file, status, { installation: this.installation });
+      if (this.stopped) return this.getStatus();
+      const startedAt = Date.now();
+      this.installMonitor = setInterval(() => {
+        const attempt = readUpdateAttempt(this.file);
+        const expired = Date.now() - startedAt > UPDATE_INSTALL_TIMEOUT + 60_000;
+        if (attempt?.state === "installing" && !expired) return;
+        if (attempt?.state === "installed" && !expired) return; // Give the restarted process time to replace this one.
+        clearInterval(this.installMonitor);
+        this.installMonitor = undefined;
+        this.fail(new Error(expired ? "Bridge update installation timed out. Automatic retry paused; see bridge-update.log."
+          : "Bridge update installation failed. Automatic retry paused; see bridge-update.log."), "Bridge update installation failed.");
+      }, 500);
+      this.installMonitor.unref();
     } catch (error) {
       this.fail(error, "Bridge update installation failed. Check for updates again and retry.");
     }
     return this.getStatus();
   }
 
-  async stop(): Promise<void> { this.stopped = true; this.controller?.abort(); await this.pending; }
+  async stop(): Promise<void> {
+    this.stopped = true;
+    clearInterval(this.installMonitor);
+    this.controller?.abort();
+    await this.pending;
+  }
 }
 
 export interface InstallerChecks {
@@ -340,19 +380,10 @@ export async function verifiedBridgeInstaller(file: string, status: BridgeUpdate
 }
 
 /** Run in the caller's desktop session, after verification and an explicit install action. */
-export async function installBridgeUpdate(file: string, status: BridgeUpdateStatus): Promise<void> {
-  const installer = await verifiedBridgeInstaller(file, status);
-  const quote = (value: string) => "'" + value.replace(/'/g, "''") + "'";
-  // Silent mode keeps the complete update flow unattended. The watcher is a
-  // detached PowerShell process so it survives the old bridge's exit, waits
-  // for NSIS to finish replacing files, and starts the updated tray again.
-  const watcher = `$ErrorActionPreference = 'Stop'; $p = Start-Process -FilePath ${quote(installer.file)} -ArgumentList @(${quote("/S")}, ${quote(`/D=${installer.directory}`)}) -PassThru; Wait-Process -Id $p.Id; $bridge = Join-Path ${quote(installer.directory)} 'codeaw-bridge.exe'; if ([IO.File]::Exists($bridge)) { Start-Process -FilePath $bridge -ArgumentList @('tray', '--config', ${quote(path.resolve(file))}) -WorkingDirectory ${quote(installer.directory)} -WindowStyle Hidden }`;
-  const encodedWatcher = Buffer.from(watcher, "utf16le").toString("base64");
-  const script = `Start-Process -FilePath 'powershell.exe' -WindowStyle Hidden -ArgumentList @('-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', '${encodedWatcher}')`;
-  await promisify(execFile)("powershell.exe", ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand",
-    Buffer.from(script, "utf16le").toString("base64")], { windowsHide: true, timeout: 15_000 });
-  // NSIS stops the default profile when installation begins. Custom profiles need a local stop too.
-  if (installer.stopCustomProfile && await runningStatus(file)) {
-    await requestControl(file, { command: "stop" });
-  }
+export async function installBridgeUpdate(file: string, status: BridgeUpdateStatus, checks: InstallerChecks = {}): Promise<void> {
+  const installer = await verifiedBridgeInstaller(file, status, checks);
+  const release = status.release!;
+  await launchWindowsUpdate(file, installer, { id: crypto.randomUUID(), channel: status.channel,
+    version: release.version, buildNumber: release.buildNumber, target: status.target,
+    sha256: release.assets[`${status.target}-setup`].sha256, state: "installing", startedAt: Date.now() });
 }
