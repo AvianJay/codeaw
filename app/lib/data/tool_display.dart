@@ -1,6 +1,7 @@
 /// Readable labels for tool calls whose adapters only report a machine name.
 library;
 
+import 'models.dart';
 import 'plan.dart';
 import 'subagent.dart';
 
@@ -85,7 +86,7 @@ String shellCommand(String command) {
 }
 
 /// One line of tool title for lists, banners and progress text.
-String toolTitle({String? title, String? name, Object? rawInput, Object? metadata}) {
+String toolTitle({String? title, String? name, String? kind, Object? rawInput, Object? metadata}) {
   final checklist = PlanChecklist.fromTool(title: title, name: name, input: rawInput, metadata: metadata);
   if (checklist != null) {
     final summary = checklist.summary;
@@ -94,7 +95,8 @@ String toolTitle({String? title, String? name, Object? rawInput, Object? metadat
   if (PlanChecklist.isChecklistTool(title: title, name: name, metadata: metadata)) return '更新步驟';
   final mcp = mcpToolOf(title: title, name: name, rawInput: rawInput, metadata: metadata);
   final shown = nonEmptyString(title);
-  return argumentTitle(mcp?.arguments ?? objectMap(rawInput)) ?? mcp?.label ?? (shown == null ? null : shellCommand(shown)) ?? nonEmptyString(name) ?? '工具';
+  final normalized = shown == null ? null : normalizeToolTitlePath(shellCommand(shown), kind: kind);
+  return argumentTitle(mcp?.arguments ?? objectMap(rawInput)) ?? mcp?.label ?? normalized ?? nonEmptyString(name) ?? '工具';
 }
 
 /// What a shell command is for, when the agent said so alongside it (Claude Code's `description`).

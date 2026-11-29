@@ -48,9 +48,11 @@ class _NewSessionSheetState extends State<_NewSessionSheet> {
   Future<void> _loadRoots() async {
     final state = AppScope.read(context);
     final recent = <String>[];
+    final seen = <String>{};
     for (final s in state.sessions?.sessions ?? const <SessionSummary>[]) {
-      if (!s.projectless && s.cwd.isNotEmpty && !recent.contains(s.cwd)) {
-        recent.add(s.cwd);
+      final path = normalizeBridgePath(s.cwd);
+      if (!s.projectless && path.isNotEmpty && seen.add(bridgePathKey(path))) {
+        recent.add(path);
       }
       if (recent.length >= 8) break;
     }
@@ -60,9 +62,11 @@ class _NewSessionSheetState extends State<_NewSessionSheet> {
           await state.client!.request('_codeaw/workspaces/list')
               as Map<String, dynamic>;
       for (final w in (r['roots'] as List? ?? const []).whereType<Map>()) {
+        final path = normalizeBridgePath('${w['path']}');
         if ((w['source'] == 'config' || w['source'] == 'filesystem') &&
-            !roots.any((x) => x.path == w['path'])) {
-          roots.add((path: '${w['path']}', source: 'workspace'));
+            path.isNotEmpty &&
+            seen.add(bridgePathKey(path))) {
+          roots.add((path: path, source: 'workspace'));
         }
       }
     } catch (_) {}
@@ -73,12 +77,19 @@ class _NewSessionSheetState extends State<_NewSessionSheet> {
     });
   }
 
+  void _selectCwd(String path) {
+    final normalized = normalizeBridgePath(path);
+    final key = bridgePathKey(normalized);
+    final existing = _roots.where((r) => bridgePathKey(r.path) == key).firstOrNull;
+    setState(() => _cwd = existing?.path ?? normalized);
+  }
+
   Future<void> _browse() async {
     FocusManager.instance.primaryFocus?.unfocus();
     final picked = await Navigator.of(context).push<String>(
       MaterialPageRoute(builder: (_) => FolderPickerPage(start: _cwd)),
     );
-    if (mounted && picked != null) setState(() => _cwd = picked);
+    if (mounted && picked != null) _selectCwd(picked);
   }
 
   Future<void> _manual() async {
@@ -105,7 +116,7 @@ class _NewSessionSheetState extends State<_NewSessionSheet> {
       ),
     );
     controller.dispose();
-    if (mounted && v != null && v.isNotEmpty) setState(() => _cwd = v);
+    if (mounted && v != null && v.isNotEmpty) _selectCwd(v);
   }
 
   Future<void> _start() async {
@@ -326,7 +337,10 @@ class _NewSessionSheetState extends State<_NewSessionSheet> {
                               style: const TextStyle(fontSize: 11.5),
                             ),
                           ),
-                        if (_cwd != null && !_roots.any((r) => r.path == _cwd))
+                        if (_cwd != null &&
+                            !_roots.any(
+                              (r) => bridgePathKey(r.path) == bridgePathKey(_cwd!),
+                            ))
                           RadioListTile<String>(
                             enabled: !_busy,
                             contentPadding: const EdgeInsets.only(

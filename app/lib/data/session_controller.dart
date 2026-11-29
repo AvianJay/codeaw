@@ -80,7 +80,7 @@ class SessionController extends ChangeNotifier {
     this.projectless = false,
     HistoryCache? cache,
     bool Function()? dataSaver,
-  }) : cwd = cwd ?? '',
+  }) : cwd = normalizeBridgePath(cwd ?? ''),
        cache = cache ?? HistoryCache(client.host),
        _dataSaver = dataSaver ?? (() => false) {
     _connSub = client.connected.listen((_) {
@@ -292,7 +292,7 @@ class SessionController extends ChangeNotifier {
       timeline.replaceWith(restored);
       lastSeq = cursor;
       epoch = savedEpoch;
-      if (cwd.isEmpty) cwd = saved['cwd'] as String? ?? '';
+      if (cwd.isEmpty) cwd = normalizeBridgePath(saved['cwd'] as String? ?? '');
       projectless = saved['projectless'] == true;
       desktopSync = saved['desktopSync'] == true;
       autoAcceptOverride = AutoAcceptMode.parse(saved['autoAccept']);
@@ -348,7 +348,7 @@ class SessionController extends ChangeNotifier {
         return;
       }
       timeline.finishReplay();
-      if (m['cwd'] is String) cwd = m['cwd'] as String;
+      if (m['cwd'] is String) cwd = normalizeBridgePath(m['cwd'] as String);
       projectless = m['projectless'] == true;
       if (m.containsKey('autoAccept')) {
         autoAcceptOverride = AutoAcceptMode.parse(m['autoAccept']);
@@ -918,7 +918,7 @@ class SessionController extends ChangeNotifier {
               as Map<String, dynamic>;
       final meta = (r['_meta'] as Map?)?['codeaw'] as Map? ?? const {};
       if (!_disposed) _endEdit();
-      return (sessionId: r['sessionId'] as String, cwd: meta['cwd'] as String? ?? cwd, replaced: r['replaced'] == true);
+      return (sessionId: r['sessionId'] as String, cwd: normalizeBridgePath(meta['cwd'] as String? ?? cwd), replaced: r['replaced'] == true);
     } on RpcError catch (e) {
       _toast(e.code == RpcError.connectionClosed ? '連線中斷，結果待確認；重新連線後再送出一次，不會重複建立分支' : editErrorText(e));
       return null;
@@ -1130,7 +1130,7 @@ class SessionHub {
       _controllers[sessionId] = c;
       unawaited(c.attach());
     } else {
-      if (cwd != null && c.cwd.isEmpty) c.cwd = cwd;
+      if (cwd != null && c.cwd.isEmpty) c.cwd = normalizeBridgePath(cwd);
       if (projectless != null) c.projectless = projectless;
       if (!c.attached && !c.loading) unawaited(c.attach());
     }
@@ -1166,7 +1166,7 @@ class SessionHub {
     c.onQuotaBlocked = _onQuotaBlocked;
     final m =
         (newSessionResponse['_meta'] as Map?)?['codeaw'] as Map? ?? const {};
-    if (m['cwd'] is String) c.cwd = m['cwd'] as String;
+    if (m['cwd'] is String) c.cwd = normalizeBridgePath(m['cwd'] as String);
     c.projectless = m['projectless'] == true;
     if (m.containsKey('autoAccept')) {
       c.autoAcceptOverride = AutoAcceptMode.parse(m['autoAccept']);

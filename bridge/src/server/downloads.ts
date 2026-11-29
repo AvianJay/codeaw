@@ -4,7 +4,7 @@ import type http from "node:http";
 import { pipeline } from "node:stream/promises";
 import { Readable } from "node:stream";
 import { ZipFile } from "yazl";
-import { isInside } from "../util/paths.js";
+import { isInside, normalizeWindowsDrivePath } from "../util/paths.js";
 import { type PathGuard } from "./ext.js";
 
 export const MAX_ARCHIVE_BYTES = 2 * 1024 * 1024 * 1024;
@@ -64,8 +64,10 @@ export async function prepareArchive(guard: PathGuard, body: any): Promise<{ nam
     }
   };
   for (const selected of body.paths) {
-    if (typeof selected !== "string" || !path.isAbsolute(selected)) throw new DownloadError(400, "Selected paths must be absolute");
-    await visit(path.resolve(selected), 0);
+    if (typeof selected !== "string") throw new DownloadError(400, "Selected paths must be absolute");
+    const normalized = normalizeWindowsDrivePath(selected);
+    if (!path.isAbsolute(normalized)) throw new DownloadError(400, "Selected paths must be absolute");
+    await visit(path.resolve(normalized), 0);
   }
   return { name: `${path.basename(base) || "files"}.zip`, entries };
 }

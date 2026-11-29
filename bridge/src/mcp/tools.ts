@@ -3,7 +3,7 @@ import path from "node:path";
 import type * as acp from "@agentclientprotocol/sdk";
 import { mimeFor } from "../server/ext.js";
 import type { Card, CardFile } from "../session/types.js";
-import { expandHome, realPath } from "../util/paths.js";
+import { expandHome, normalizeWindowsDrivePath, realPath } from "../util/paths.js";
 
 /** The name agents see; their tool ids become e.g. `mcp__codeaw__show_files`. */
 export const MCP_SERVER_NAME = "codeaw";
@@ -84,7 +84,7 @@ function showFiles(args: Record<string, unknown>, sessionId: string, host: McpHo
     const entry = typeof item === "string" ? { path: item } : item as { path?: unknown; caption?: unknown } | null;
     if (!entry || typeof entry.path !== "string" || !entry.path.trim()) throw new ToolError("Every file needs a path");
     const caption = text(entry.caption, "caption", MAX_CAPTION_LENGTH);
-    const given = expandHome(entry.path.trim());
+    const given = normalizeWindowsDrivePath(expandHome(entry.path.trim()));
     const resolved = realPath(path.isAbsolute(given) ? given : path.resolve(session.cwd, given));
     let stat: fs.Stats;
     try { stat = fs.statSync(resolved); }

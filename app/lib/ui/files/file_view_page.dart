@@ -44,12 +44,14 @@ class _FileViewPageState extends State<FileViewPage> {
     super.dispose();
   }
 
+  String get _path => normalizeBridgePath(widget.path);
+
   Future<void> _load({int? maxBytes}) async {
     final client = AppScope.read(context).client!;
     try {
       final r =
           await client.request('_codeaw/fs/read', {
-                'path': widget.path,
+                'path': _path,
                 'maxBytes': ?maxBytes,
               })
               as Map<String, dynamic>;
@@ -74,7 +76,8 @@ class _FileViewPageState extends State<FileViewPage> {
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final f = _file;
-    final isMarkdown = widget.path.toLowerCase().endsWith('.md');
+    final path = _path;
+    final isMarkdown = path.toLowerCase().endsWith('.md');
     Widget body;
     if (_error != null) {
       body = Center(
@@ -93,7 +96,7 @@ class _FileViewPageState extends State<FileViewPage> {
           maxScale: 8,
           child: Center(
             child: Image.network(
-              client.httpUri('/api/fs/raw', {'path': widget.path}).toString(),
+              client.httpUri('/api/fs/raw', {'path': path}).toString(),
               headers: client.authHeaders,
               errorBuilder: (_, _, _) => const Text('無法載入圖片'),
             ),
@@ -114,7 +117,7 @@ class _FileViewPageState extends State<FileViewPage> {
                   color: scheme.primary,
                 ),
                 const SizedBox(height: 16),
-                Text(folderName(widget.path), textAlign: TextAlign.center),
+                Text(folderName(path), textAlign: TextAlign.center),
                 const SizedBox(height: 8),
                 Text(
                   '${formatBytes(f['size'] as num? ?? 0)} · 無法在 App 預覽',
@@ -127,15 +130,14 @@ class _FileViewPageState extends State<FileViewPage> {
                   alignment: WrapAlignment.center,
                   children: [
                     FilledButton.icon(
-                      onPressed: () =>
-                          showFileExport(context, path: widget.path),
+                      onPressed: () => showFileExport(context, path: path),
                       icon: const Icon(Icons.download_rounded),
                       label: const Text('下載檔案'),
                     ),
                     OutlinedButton.icon(
                       onPressed: () => showFileExport(
                         context,
-                        path: widget.path,
+                        path: path,
                         action: FileExportAction.share,
                       ),
                       icon: const Icon(Icons.ios_share_rounded),
@@ -183,17 +185,17 @@ class _FileViewPageState extends State<FileViewPage> {
                     text,
                     client: AppScope.of(context).client,
                     basePath:
-                        (RegExp(r'^[a-zA-Z]:[\\/]|^\\\\').hasMatch(widget.path)
+                        (RegExp(r'^[a-zA-Z]:[\\/]|^\\\\').hasMatch(path)
                                 ? p.windows
                                 : p.posix)
-                            .dirname(widget.path),
+                            .dirname(path),
                   ),
                 ),
               )
             else
               CodeBlock(
                 code: text,
-                language: languageForPath(widget.path),
+                language: languageForPath(path),
                 lineNumbers: true,
                 wrap: _wrap,
               ),
@@ -208,12 +210,12 @@ class _FileViewPageState extends State<FileViewPage> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(
-              folderName(widget.path),
+              folderName(path),
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
             ),
             Text(
-              widget.path,
+              path,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: TextStyle(fontSize: 11.5, color: scheme.outline),
@@ -224,14 +226,14 @@ class _FileViewPageState extends State<FileViewPage> {
           IconButton(
             tooltip: '下載檔案',
             icon: const Icon(Icons.download_rounded),
-            onPressed: () => showFileExport(context, path: widget.path),
+            onPressed: () => showFileExport(context, path: path),
           ),
           IconButton(
             tooltip: '分享檔案',
             icon: const Icon(Icons.ios_share_rounded),
             onPressed: () => showFileExport(
               context,
-              path: widget.path,
+              path: path,
               action: FileExportAction.share,
             ),
           ),

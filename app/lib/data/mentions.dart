@@ -1,10 +1,15 @@
 /// `@` file mentions: typed as `@relative/path`, sent as ACP `resource_link` blocks.
 library;
 
-bool isWindowsPath(String path) => RegExp(r'^[a-zA-Z]:[\\/]|^\\\\').hasMatch(path);
+import 'models.dart';
+
+bool isWindowsPath(String path) => RegExp(r'^[a-zA-Z]:[\\/]|^\\\\').hasMatch(normalizeBridgePath(path));
 
 /// A `file:` URI in the bridge's path conventions, not the phone's.
-String fileUriOf(String path) => Uri.file(path, windows: isWindowsPath(path)).toString();
+String fileUriOf(String path) {
+  final normalized = normalizeBridgePath(path);
+  return Uri.file(normalized, windows: isWindowsPath(normalized)).toString();
+}
 
 /// A file or folder offered after `@`.
 class FileSuggestion {

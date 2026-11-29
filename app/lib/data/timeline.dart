@@ -1,9 +1,26 @@
 import 'package:flutter/foundation.dart';
 
+import 'models.dart';
 import 'plan.dart';
 import 'subagent.dart';
 import 'tool_display.dart';
 import 'workflow.dart';
+
+List<Map<String, dynamic>> _normalizeLocations(List<Map<String, dynamic>> items) => [
+  for (final l in items)
+    if (l['path'] is String && normalizeBridgePath(l['path'] as String) != l['path'])
+      {...l, 'path': normalizeBridgePath(l['path'] as String)}
+    else
+      l,
+];
+
+List<Map<String, dynamic>> _normalizeDiffContent(List<Map<String, dynamic>> items) => [
+  for (final c in items)
+    if (c['type'] == 'diff' && c['path'] is String && normalizeBridgePath(c['path'] as String) != c['path'])
+      {...c, 'path': normalizeBridgePath(c['path'] as String)}
+    else
+      c,
+];
 
 /// Base of everything shown in a session's conversation. Items are mutable and notify
 /// their own listeners, so a streaming chunk only rebuilds the bubble it belongs to.
@@ -117,18 +134,18 @@ class ToolItem extends TimelineItem {
   WorkflowInfo? get workflow => WorkflowInfo.fromTool(name: name, title: title, input: rawInput, metadata: meta);
   PlanChecklist? get checklist => PlanChecklist.fromTool(name: name, title: title, input: rawInput, metadata: meta);
   McpToolRef? get mcp => mcpToolOf(title: title, name: name, rawInput: rawInput, metadata: meta);
-  String get displayTitle => toolTitle(title: title, name: name, rawInput: rawInput, metadata: meta);
+  String get displayTitle => toolTitle(title: title, name: name, kind: kind, rawInput: rawInput, metadata: meta);
 
   /// The adapter could only name the tool, so its arguments describe the call.
   bool get bareTitle => mcp != null || (name != null && (title == null || title == name));
 
   void merge(Map<String, dynamic> u) {
-    for (final key in const ['title', 'kind', 'status', 'name', 'rawInput', 'rawOutput']) {
+    for (final key in const ['kind', 'title', 'status', 'name', 'rawInput', 'rawOutput']) {
       final v = u[key];
       if (v == null) continue;
       switch (key) {
         case 'title':
-          title = '$v';
+          title = normalizeToolTitlePath('$v', kind: kind);
         case 'kind':
           kind = '$v';
         case 'status':
@@ -143,13 +160,13 @@ class ToolItem extends TimelineItem {
     }
     final c = u['content'];
     if (c is List) {
-      final incoming = c.whereType<Map<String, dynamic>>().toList();
+      final incoming = _normalizeDiffContent(c.whereType<Map<String, dynamic>>().toList());
       final oldDiffs = (content ?? const []).where((x) => x['type'] == 'diff').toList();
       final hasDiff = incoming.any((x) => x['type'] == 'diff');
       content = !hasDiff && oldDiffs.isNotEmpty ? [...oldDiffs, ...incoming] : incoming;
     }
     final l = u['locations'];
-    if (l is List) locations = l.whereType<Map<String, dynamic>>().toList();
+    if (l is List) locations = _normalizeLocations(l.whereType<Map<String, dynamic>>().toList());
     final m = u['_meta'];
     final deferred = m is Map ? ((m['codeaw'] as Map?)?['deferredTool']) : null;
     if (deferred is Map) {
@@ -201,7 +218,7 @@ class PermissionItem extends TimelineItem {
   String? by;
   bool get resolved => outcome != null;
   String get title => (toolCall?['title'] as String?) ?? '工具';
-  String get displayTitle => toolTitle(title: toolCall?['title'] as String?, name: toolCall?['name'] as String?, rawInput: toolCall?['rawInput'], metadata: toolCall?['_meta']);
+  String get displayTitle => toolTitle(title: toolCall?['title'] as String?, name: toolCall?['name'] as String?, kind: toolCall?['kind'] as String?, rawInput: toolCall?['rawInput'], metadata: toolCall?['_meta']);
 }
 
 class ElicitationItem extends TimelineItem {
@@ -862,13 +879,15 @@ class Timeline extends ChangeNotifier {
                 ..removed = j['removed'] == true
                 ..dequeued = j['dequeued'] as String?;
         case 'tool':
+          final kind = j['kind'] as String?;
+          final rawTitle = j['title'] as String?;
           item = ToolItem(key, j['id'] as String)
-            ..title = j['title'] as String?
-            ..kind = j['kind'] as String?
+            ..title = rawTitle == null ? null : normalizeToolTitlePath(rawTitle, kind: kind)
+            ..kind = kind
             ..status = j['status'] as String?
             ..name = j['name'] as String?
-            ..content = j['content'] == null ? null : maps(j['content'])
-            ..locations = j['locations'] == null ? null : maps(j['locations'])
+            ..content = j['content'] == null ? null : _normalizeDiffContent(maps(j['content']))
+            ..locations = j['locations'] == null ? null : _normalizeLocations(maps(j['locations']))
             ..rawInput = j['rawInput']
             ..rawOutput = j['rawOutput']
             ..terminalOutput = j['terminalOutput'] as String? ?? ''

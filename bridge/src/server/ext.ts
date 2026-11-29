@@ -3,7 +3,7 @@ import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import * as acp from "@agentclientprotocol/sdk";
-import { isInside, realPath } from "../util/paths.js";
+import { isInside, normalizeWindowsDrivePath, realPath } from "../util/paths.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -85,9 +85,12 @@ export class PathGuard {
     try {
       return this.check(p, [...this.roots().map((r) => r.path), ...this.readableRoots().map(realPath)]);
     } catch (error) {
-      if (typeof p === "string" && path.isAbsolute(p)) {
-        const real = realPath(p);
-        if (this.shared(real)) return real;
+      if (typeof p === "string") {
+        const normalized = normalizeWindowsDrivePath(p);
+        if (path.isAbsolute(normalized)) {
+          const real = realPath(normalized);
+          if (this.shared(real)) return real;
+        }
       }
       throw error;
     }
@@ -95,8 +98,9 @@ export class PathGuard {
 
   private check(p: unknown, roots: string[]): string {
     if (typeof p !== "string" || !p) throw acp.RequestError.invalidParams(undefined, "path is required");
-    if (!path.isAbsolute(p)) throw acp.RequestError.invalidParams(undefined, "path must be absolute");
-    const real = realPath(p);
+    const normalized = normalizeWindowsDrivePath(p);
+    if (!path.isAbsolute(normalized)) throw acp.RequestError.invalidParams(undefined, "path must be absolute");
+    const real = realPath(normalized);
     if (!this.allowAllPaths() && !roots.some((root) => isInside(root, real))) {
       throw acp.RequestError.invalidParams(undefined, "Path is outside the allowed workspaces");
     }

@@ -451,7 +451,7 @@ class _PendingBar extends StatelessWidget {
                   const SizedBox(width: 10),
                   Expanded(
                     child: Text(
-                      req.isPermission ? '需要批准：${toolTitle(title: req.title, name: req.toolCall['name'] as String?, rawInput: req.toolCall['rawInput'], metadata: req.toolCall['_meta'])}' : req.title,
+                      req.isPermission ? '需要批准：${toolTitle(title: req.title, name: req.toolCall['name'] as String?, kind: toolKind, rawInput: req.toolCall['rawInput'], metadata: req.toolCall['_meta'])}' : req.title,
                       maxLines: 3,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(fontWeight: FontWeight.w600, fontSize: 14, height: 1.35, color: scheme.onSurface),

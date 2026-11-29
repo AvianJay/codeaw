@@ -1,6 +1,43 @@
 /// Thin, tolerant views over the JSON the bridge sends. Unknown fields are ignored.
 library;
 
+import 'package:path/path.dart' as p;
+
+final _leadingSlashWindowsDrive = RegExp(r'^/([a-zA-Z]):([\\/].*)$');
+final _windowsAbsolutePath = RegExp(r'^[a-zA-Z]:[\\/]|^\\\\');
+final _leadingSlashToolTitle = RegExp(
+  r'^((?:File|Read|Edit|Write|Delete|View|Create|Update|List|Search|Find|Open|Directory|Folder)\s+)?(/[a-zA-Z]:[\\/].*)$',
+);
+
+/// Strips a URL-style leading slash before a Windows drive letter (such as
+/// `/D:/proj/codeaw` emitted by Antigravity ACP) into a native Windows path.
+String normalizeBridgePath(String path) {
+  final match = _leadingSlashWindowsDrive.firstMatch(path);
+  if (match == null) return path;
+  return p.windows.normalize('${match.group(1)!.toUpperCase()}:${match.group(2)!}');
+}
+
+/// Case- and separator-insensitive key for deduplicating bridge folder paths.
+String bridgePathKey(String path) {
+  final normalized = normalizeBridgePath(path);
+  if (_windowsAbsolutePath.hasMatch(normalized)) {
+    final win = p.windows.normalize(normalized);
+    final trimmed = win.length > 3 ? win.replaceAll(RegExp(r'\\+$'), '') : win;
+    return trimmed.toLowerCase();
+  }
+  return normalized.length > 1
+      ? normalized.replaceAll(RegExp(r'/+$'), '')
+      : normalized;
+}
+
+/// Normalizes a leading-slash Windows drive path inside a non-shell tool title.
+String normalizeToolTitlePath(String title, {String? kind}) {
+  if (kind == 'execute') return title;
+  final match = _leadingSlashToolTitle.firstMatch(title);
+  if (match == null) return title;
+  return '${match.group(1) ?? ''}${normalizeBridgePath(match.group(2)!)}';
+}
+
 class AgentInfo {
   AgentInfo({required this.id, required this.name, required this.status, this.error, this.steering = false, this.image = false, this.version});
 
@@ -61,7 +98,7 @@ class SessionSummary {
     return SessionSummary(
       id: id,
       agentId: m['agentId'] as String? ?? id.split(':').first,
-      cwd: j['cwd'] as String? ?? '',
+      cwd: normalizeBridgePath(j['cwd'] as String? ?? ''),
       title: j['title'] as String?,
       updatedAt: DateTime.tryParse(j['updatedAt'] as String? ?? ''),
       state: m['state'] as String? ?? 'idle',

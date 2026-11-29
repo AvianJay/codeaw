@@ -22,7 +22,8 @@ import type { McpServer } from "../mcp/server.js";
 import { DESKTOP_TURN_SERVER } from "../mcp/desktop-compat.js";
 import { transcriptPage } from "../mcp/conversations.js";
 import { ToolError, isOwnToolCall, type DelegatedPermissions, type McpHost, type NotifyDelivery } from "../mcp/tools.js";
-import { pathKey, samePath } from "../util/paths.js";
+import { normalizeSessionCwd, pathKey, samePath } from "../util/paths.js";
+import { normalizeToolCallPaths } from "./toolcall.js";
 import { newEpoch, type SessionStore } from "./store.js";
 import { autoAcceptOption, AutoAcceptStore, isAutoAcceptMode, type AutoAcceptMode, type AutoAcceptState } from "./auto-accept.js";
 import {
@@ -1181,7 +1182,7 @@ export class SessionManager implements AgentHandlers, McpHost {
     s.desktop = state;
     s.meta.connection = "desktop";
     if (state.title !== undefined) s.meta.title = state.title;
-    if (state.cwd) s.meta.cwd = state.cwd;
+    if (state.cwd) s.meta.cwd = normalizeSessionCwd(state.cwd);
     const completed = previous?.turnId && previous.startedAt !== undefined && state.state === "idle" && state.connected
       ? { promptId: previous.turnId, startedAt: previous.startedAt, endedAt: Date.now() } : undefined;
     this.emitState(s, completed ? state.stopReason : undefined, completed);
@@ -1206,6 +1207,9 @@ export class SessionManager implements AgentHandlers, McpHost {
 
   private ingest(s: BridgeSession, raw: acp.SessionUpdate): void {
     let update = raw as any;
+    if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
+      update = normalizeToolCallPaths(update);
+    }
     switch (update.sessionUpdate) {
       case "config_option_update":
         if (sameJson(update.configOptions, s.meta.configOptions)) return;
@@ -1284,8 +1288,8 @@ export class SessionManager implements AgentHandlers, McpHost {
       const allow = allowOnce ?? params.options.find(o => o.kind === "allow_always");
       if (allow) return { outcome: { outcome: "selected", optionId: allow.optionId } };
     }
-    const toolCall = { ...params.toolCall, title: params.toolCall.title ?? reported?.title,
-      kind: params.toolCall.kind ?? reported?.kind, locations: params.toolCall.locations ?? reported?.locations };
+    const toolCall = normalizeToolCallPaths({ ...params.toolCall, title: params.toolCall.title ?? reported?.title,
+      kind: params.toolCall.kind ?? reported?.kind, locations: params.toolCall.locations ?? reported?.locations });
     const toolTitle = toolCall.title ?? undefined;
     const reviewable = codeawMeta(params).async !== true;
     const delegatedAuto = reviewable && s.turn?.delegation?.permissions === "auto_approve" ? allowOnce : undefined;
@@ -1436,7 +1440,17 @@ export class SessionManager implements AgentHandlers, McpHost {
 
   private ensureEntries(s: BridgeSession): LogEntry[] {
     if (!s.entries) {
-      s.entries = this.store.readEntries(s.id);
+      s.entries = this.store.readEntries(s.id).map((entry) => {
+        if (entry.kind === "update" && (entry.update.sessionUpdate === "tool_call" || entry.update.sessionUpdate === "tool_call_update")) {
+          const update = normalizeToolCallPaths(entry.update as any);
+          return update === entry.update ? entry : { ...entry, update };
+        }
+        if (entry.kind === "event" && entry.event.type === "permission_request" && entry.event.toolCall) {
+          const toolCall = normalizeToolCallPaths(entry.event.toolCall as any);
+          return toolCall === entry.event.toolCall ? entry : { ...entry, event: { ...entry.event, toolCall } };
+        }
+        return entry;
+      });
       // Queue promises cannot survive a bridge restart. Older versions left the
       // saved user bubbles queued forever; settle them without redelivering them.
       const waiting = new Map<string, boolean>();
@@ -1868,7 +1882,8 @@ export class SessionManager implements AgentHandlers, McpHost {
     const agent = this.requireAgent(agentId);
     await agent.ensureStarted();
     const info = this.nativeInfo.get(id);
-    const sessionCwd = info?.cwd ?? cwd;
+    const rawCwd = info?.cwd ?? cwd;
+    const sessionCwd = rawCwd ? normalizeSessionCwd(rawCwd) : undefined;
     if (!sessionCwd) throw acp.RequestError.invalidParams(undefined, "cwd is required to open this session");
     const existing = this.sessions.get(id);
     // The agent opens a chat with its own defaults, not with the model and mode chosen for it here.
@@ -2138,8 +2153,9 @@ export class SessionManager implements AgentHandlers, McpHost {
           for (const info of r.sessions ?? []) {
             const id = extId(agent.id, info.sessionId);
             if (this.store.isDeleted(id) || this.deleting.has(id)) continue;
-            this.nativeInfo.set(id, info);
-            out.set(id, { ...info, sessionId: id });
+            const normalized = info.cwd ? { ...info, cwd: normalizeSessionCwd(info.cwd) } : info;
+            this.nativeInfo.set(id, normalized);
+            out.set(id, { ...normalized, sessionId: id });
           }
         } catch (err) {
           errors.push({ agentId: agent.id, message: errorMessage(err) });
@@ -2155,7 +2171,7 @@ export class SessionManager implements AgentHandlers, McpHost {
       for (const meta of metas.values()) {
         if (this.store.isDeleted(meta.id) || this.deleting.has(meta.id)) continue;
         if (out.has(meta.id) || (filter && meta.agentId !== filter) || !this.registry.has(meta.agentId)) continue;
-        if (params.cwd && meta.cwd !== params.cwd) continue;
+        if (params.cwd && !samePath(meta.cwd, params.cwd)) continue;
         out.set(meta.id, { sessionId: meta.id, cwd: meta.cwd, title: meta.title ?? null });
       }
     }

@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { readJson, safeName, writeFileAtomic } from "../util/paths.js";
+import { normalizeSessionCwd, readJson, safeName, writeFileAtomic } from "../util/paths.js";
 import { logger } from "../util/log.js";
 import { isActivity, type LogEntry, type SessionMeta } from "./types.js";
 
@@ -40,7 +40,9 @@ export class SessionStore {
 
   readMeta(id: string): SessionMeta | undefined {
     if (this.isDeleted(id)) return undefined;
-    return readJson<SessionMeta | undefined>(path.join(this.dir(id), "meta.json"), undefined);
+    const meta = readJson<SessionMeta | undefined>(path.join(this.dir(id), "meta.json"), undefined);
+    if (meta && typeof meta.cwd === "string") meta.cwd = normalizeSessionCwd(meta.cwd);
+    return meta;
   }
 
   writeMeta(meta: SessionMeta): void {
@@ -52,7 +54,10 @@ export class SessionStore {
     const out: SessionMeta[] = [];
     for (const name of fs.readdirSync(this.sessionsDir)) {
       const meta = readJson<SessionMeta | undefined>(path.join(this.sessionsDir, name, "meta.json"), undefined);
-      if (meta?.id && !this.isDeleted(meta.id)) out.push(meta);
+      if (meta?.id && !this.isDeleted(meta.id)) {
+        if (typeof meta.cwd === "string") meta.cwd = normalizeSessionCwd(meta.cwd);
+        out.push(meta);
+      }
     }
     return out;
   }

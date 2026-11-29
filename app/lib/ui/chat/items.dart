@@ -741,7 +741,7 @@ class _ToolDetails extends StatelessWidget {
     for (final c in t.content ?? const <Map<String, dynamic>>[]) {
       switch (c['type']) {
         case 'diff':
-          final path = '${c['path'] ?? ''}';
+          final path = normalizeBridgePath('${c['path'] ?? ''}');
           children.add(Row(children: [
             Expanded(child: Text(path, style: TextStyle(fontSize: 11.5, color: scheme.outline), overflow: TextOverflow.ellipsis)),
             if (c['oldText'] == null) Text('新檔案', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: scheme.success)),
@@ -778,12 +778,15 @@ class _ToolDetails extends StatelessWidget {
     if (locations.isNotEmpty) {
       children.add(Wrap(spacing: 6, runSpacing: 4, children: [
         for (final l in locations.take(8))
-          ActionChip(
-            visualDensity: VisualDensity.compact,
-            avatar: const Icon(Icons.open_in_new_rounded, size: 14),
-            label: Text('${folderName('${l['path']}')}${l['line'] != null ? ':${l['line']}' : ''}', style: const TextStyle(fontSize: 12)),
-            onPressed: () => context.push('/file?path=${Uri.encodeQueryComponent('${l['path']}')}${l['line'] != null ? '&line=${l['line']}' : ''}'),
-          ),
+          Builder(builder: (context) {
+            final path = normalizeBridgePath('${l['path']}');
+            return ActionChip(
+              visualDensity: VisualDensity.compact,
+              avatar: const Icon(Icons.open_in_new_rounded, size: 14),
+              label: Text('${folderName(path)}${l['line'] != null ? ':${l['line']}' : ''}', style: const TextStyle(fontSize: 12)),
+              onPressed: () => context.push('/file?path=${Uri.encodeQueryComponent(path)}${l['line'] != null ? '&line=${l['line']}' : ''}'),
+            );
+          }),
       ]));
     }
     if (children.isEmpty && !showEmpty) return const SizedBox.shrink();
