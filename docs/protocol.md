@@ -136,7 +136,7 @@ The response is a normal `InitializeResponse` with
     "default": "off",                 // "off" | "edits" | "tools" | "all"
     "agents": { "claude": "tools" }   // per-agent overrides only
   },
-  "agentTools": ["show_files", "suggest_replies", "notify"],  // may include opt-in conversation tools; absent when off
+  "agentTools": ["show_files", "suggest_replies", "notify", "get_cpa_quota"],  // may include opt-in conversation tools; absent when off
   "bridgeUpdate": {                   // automatic bridge update status
     "state": "idle" | "checking" | "available" | "current" | "downloading" | "ready" | "installing" | "error",
     "installedVersion": "0.1.0+1",
@@ -756,6 +756,7 @@ lists the tool names, and is absent when the server is off.
 | `show_files` | `files: [{path, caption?}]` (1–8; a bare path string is accepted), `title?` | a `files` card and its placement marker; paired devices may now read those files |
 | `suggest_replies` | `replies: string[]` (1–6, each at most 120 characters) | a `replies` card: buttons that send the reply as the next prompt |
 | `notify` | `message` (at most 500 characters), `title?`, `urgent?` | a `notice` card, and a notification on the user's devices |
+| `get_cpa_quota` | `provider?` (also `openai`, `chatgpt`, `anthropic`, `agy`, `xai`) | JSON text: the CPA accounts' remaining quota (no card) |
 
 ```jsonc
 // _codeaw/event
@@ -786,6 +787,19 @@ Clients match the file card's `turnPromptId` to the assistant chunk's
 below the turn's last assistant message. Cards without matching messages or
 turn IDs stay at their logged position, including on older bridges.
 
+
+`get_cpa_quota` reads through the CPA connection saved on the bridge by
+`_codeaw/cpa/configure`, with the same caching and rate-limit cooldowns as
+`_codeaw/cpa/quota`. Until one is saved it returns an error that points the
+user at the app's usage settings. The result is
+`{accountsCheckedAt, providers, accounts: [{account, provider, plan?, status,
+unavailable?, windows: [{id, label, remainingPercent, resetAt}],
+resetsRemaining?, subscriptionUntil?, checkedAt?, message?, retryAt?}]}`, where
+`account` is the account's e-mail or file name and `remainingPercent` is
+rounded to one decimal (`null` = unknown). It never includes the management
+key, tokens, `auth_index` or raw upstream bodies. Accounts the app hides with
+"忽略帳號" are still listed: that choice is stored on the device. A `provider`
+with no account is an error that lists the providers present.
 
 `notify` is limited to four calls a minute per chat. When a client that sent
 `notices: true` has the chat on screen (`foreground` with that
@@ -958,7 +972,8 @@ bridges before 2026-11-23 stored filed child work under
 `subagent:<child>:<launch call>`; the app places that work on the `subagent:<child>`
 card.
 
-**Permissions.** For the presentation tools (and `ccd_turn` tools), the bridge
+**Permissions.** For the presentation tools, `get_cpa_quota` (read-only) and
+the `ccd_turn` tools, the bridge
 answers an agent's `session/request_permission` itself (`allow_once`,
 else `allow_always`) and clients never see the request. A call counts as one of
 them when the agent names the tool (`_meta.claudeCode.toolName`, or

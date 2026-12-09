@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import type * as acp from "@agentclientprotocol/sdk";
+import type { CpaUsageService } from "../server/cpa.js";
 import { mimeFor } from "../server/ext.js";
 import type { Card, CardFile } from "../session/types.js";
 import { expandHome, normalizeWindowsDrivePath, realPath } from "../util/paths.js";
@@ -32,6 +33,8 @@ export interface McpHost {
   showPlan(sessionId: string, entries: acp.PlanEntry[]): void;
   /** The task list the chat shows now, if any. */
   plan(sessionId: string): acp.PlanEntry[] | undefined;
+  /** The CPA connection the app configured on this bridge; queries use its saved settings. */
+  readonly cpa?: Pick<CpaUsageService, "status" | "accounts" | "quota">;
 }
 
 /** A mistake in the call that the model can correct; returned as a tool error, not a protocol error. */
@@ -138,6 +141,53 @@ async function notify(args: Record<string, unknown>, sessionId: string, host: Mc
   }
 }
 
+/** Names a model may use for a provider; CPA itself reports `codex`, `claude`, `antigravity`, `gemini`, `grok`, … */
+const CPA_PROVIDER_ALIASES: Record<string, string> = {
+  openai: "codex", chatgpt: "codex", gpt: "codex", anthropic: "claude", agy: "antigravity", "gemini-cli": "gemini", xai: "grok",
+};
+
+/** Remaining quota per CPA account, read through the bridge's saved connection. Never the key or tokens. */
+async function cpaQuota(args: Record<string, unknown>, sessionId: string, host: McpHost): Promise<string> {
+  if (!host.mcpSession(sessionId)) throw new ToolError("This chat no longer exists in codeaw");
+  const wanted = text(args.provider, "provider", 40)?.toLowerCase();
+  const provider = wanted && (CPA_PROVIDER_ALIASES[wanted] ?? wanted);
+  const cpa = host.cpa;
+  if (!cpa?.status().configured) {
+    throw new ToolError("CPA (CLIProxyAPI) is not connected to this bridge. The user can connect it in the codeaw app under Settings → 用量與額度 with the CPA endpoint and Management Key.");
+  }
+  const failure = (error: unknown) => error instanceof Error ? error.message : "CPA 查詢失敗";
+  let list: Awaited<ReturnType<typeof cpa.accounts>>;
+  try { list = await cpa.accounts(); }
+  catch (error) { throw new ToolError(`Could not read the CPA accounts: ${failure(error)}`); }
+  const providers = [...new Set(list.accounts.map((account) => account.provider))];
+  const accounts = provider ? list.accounts.filter((account) => account.provider === provider) : list.accounts;
+  if (provider && !accounts.length) {
+    throw new ToolError(`CPA has no ${provider} account. Providers in CPA: ${providers.join(", ") || "none"}.`);
+  }
+  const round = (value: number | null) => value === null ? null : Math.round(value * 10) / 10;
+  const results = await Promise.all(accounts.map(async (account) => {
+    let quota: Awaited<ReturnType<typeof cpa.quota>> | undefined, message: string | undefined;
+    try { quota = await cpa.quota({ accountId: account.id }); } catch (error) { message = failure(error); }
+    const plan = quota?.plan ?? account.plan;
+    const subscriptionUntil = quota?.subscriptionUntil ?? account.subscriptionUntil;
+    const note = quota?.message ?? message;
+    return {
+      account: account.label, provider: account.provider,
+      ...(plan ? { plan } : {}),
+      status: quota?.status ?? "error",
+      // CPA has taken the account out of rotation, e.g. after upstream errors.
+      ...(account.unavailable ? { unavailable: true } : {}),
+      windows: (quota?.windows ?? []).map((window) => ({ id: window.id, label: window.label, remainingPercent: round(window.remainingPercent), resetAt: window.resetAt })),
+      ...(quota && quota.resetsRemaining !== null ? { resetsRemaining: quota.resetsRemaining } : {}),
+      ...(subscriptionUntil ? { subscriptionUntil } : {}),
+      ...(quota ? { checkedAt: quota.checkedAt } : {}),
+      ...(note ? { message: note } : {}),
+      ...(quota?.retryAt ? { retryAt: quota.retryAt } : {}),
+    };
+  }));
+  return JSON.stringify({ accountsCheckedAt: list.checkedAt, providers, accounts: results });
+}
+
 export const MCP_TOOLS: McpTool[] = [
   {
     name: "show_files",
@@ -211,9 +261,26 @@ export const MCP_TOOLS: McpTool[] = [
     },
     run: notify,
   },
+  {
+    name: "get_cpa_quota",
+    title: "Read CPA quota",
+    description:
+      "Read how much quota is left on the subscription accounts (Codex, Claude, Antigravity, Grok, …) behind the user's CLIProxyAPI (CPA), " +
+      "the same numbers codeaw's usage page shows: for each account its plan, the remaining percent and reset time of each window " +
+      "(5-hour, weekly, …), and Codex reset credits. Use it when the user asks about remaining quota or which account or provider still has room. " +
+      "Read-only: it never redeems resets or calls a model. remainingPercent null means unknown, not empty; status stale means the last good reading during a rate-limit cooldown.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        provider: { type: "string", maxLength: 40, description: "Only this provider's accounts, e.g. codex, claude, antigravity, grok. Omit for all." },
+      },
+      additionalProperties: false,
+    },
+    run: cpaQuota,
+  },
 ];
 
-// Only the presentation tools may bypass ACP permission prompts, never cross-chat tools.
+// Only the presentation tools and the read-only CPA quota may bypass ACP permission prompts, never cross-chat tools.
 const TOOL_NAMES = new Set(MCP_TOOLS.map((tool) => tool.name));
 /**
  * Every MCP server the bridge answers, with its tools. `ccd_turn` stands in for the Claude
@@ -230,7 +297,7 @@ const ownTool = (server: unknown, tool: unknown) =>
 
 /**
  * True when a tool call reported by an agent is one of this server's tools. They only
- * present something to the user, so the bridge answers their permission requests itself.
+ * present something to the user or read CPA quota, so the bridge answers their permission requests itself.
  * Several reports of the same call may be given (the request and the logged call).
  */
 export function isOwnToolCall(...toolCalls: unknown[]): boolean {

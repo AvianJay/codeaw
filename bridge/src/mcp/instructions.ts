@@ -20,6 +20,7 @@ export function mcpInstructions(hostName: string, extra?: string, conversations 
     "- show_files: put images and other files from this computer into the chat, instead of only naming a path. Put the returned <codeaw-files id=...> marker on its own line to position a file group; otherwise it appears below your reply.",
     "- suggest_replies: offer likely answers as tappable buttons when you end a turn with a question or clear next steps.",
     "- notify: notify their devices mid-turn when something is worth interrupting them for. Turn ends and permission requests already notify them.",
+    "- get_cpa_quota: read the remaining quota and reset times of the subscription accounts behind their CLIProxyAPI (CPA), when they ask about quota or which account still has room.",
   ];
   if (conversations) lines.push(
     "- list_conversations: find configured ACP agents and other Codeaw conversations in this working directory, or in another folder passed as cwd.",
