@@ -53,7 +53,7 @@ const callTool = (sessionId: string, name: string, args: unknown) => rpc(session
 it("gives each chat its own MCP server entry and repeats it when the chat is reopened", async () => {
   tb = await startTestBridge({ mcpHttp: true });
   const c = await connect();
-  expect(c.init._meta.codeaw.agentTools).toEqual(["show_files", "suggest_replies", "notify"]);
+  expect(c.init._meta.codeaw.agentTools).toEqual(["show_files", "suggest_replies", "notify", "get_cpa_quota"]);
   const a = await newFakeSession(c, tb.home), b = await newFakeSession(c, tb.home);
   const [created] = setups(a.sessionId);
   expect(created.method).toBe("session/new");
@@ -386,6 +386,60 @@ it("answers permission requests for its own tools without asking the user", asyn
   expect(isOwnToolCall({ title: "mcp__codeaw__notify" }, { title: "`mcp__codeaw__notify`", kind: "execute", rawInput: { command: "mcp__codeaw__notify" } })).toBe(false);
 });
 
+it("reads CPA quota through the bridge's saved connection, without credentials and without asking", async () => {
+  const usage = { plan_type: "team", rate_limit: {
+    primary_window: { used_percent: 25, reset_at: 1791284400, limit_window_seconds: 18000 },
+    secondary_window: { used_percent: 4, reset_at: 1791284400 + 604800, limit_window_seconds: 604800 },
+  } };
+  let denied = false;
+  const fetchImpl: typeof fetch = async (input, init) => {
+    if (denied) return new Response("secret: revoked-key", { status: 401 });
+    if (String(input).endsWith("/auth-files")) return Response.json({ files: [
+      { name: "codex-user.json", email: "user@example.com", type: "codex", auth_index: "7", access_token: "NEVER_RETURN" },
+      { name: "grok.json", email: "grok@example.com", type: "xai", auth_index: "8" },
+      { name: "claude-off.json", email: "off@example.com", type: "claude", auth_index: "9", disabled: true },
+    ] });
+    const body = JSON.parse(String(init?.body));
+    if (body.url.includes("grok.com")) return Response.json({ status_code: 200, body: { config: { creditUsagePercent: 33.333, currentPeriod: { type: "weekly", end: "2026-10-09T12:00:00Z" } } } });
+    return Response.json({ status_code: 200, body: body.url.includes("reset-credits") ? { available_count: 2 } : usage });
+  };
+  tb = await startTestBridge({ mcpHttp: true, fetchImpl });
+  const c = await connect(), s = await newFakeSession(c, tb.home);
+  // Until the app connects CPA, the agent learns where the user can do that.
+  expect((await callTool(s.sessionId, "get_cpa_quota", {})).result).toMatchObject({ isError: true, content: [{ text: expect.stringContaining("用量與額度") }] });
+
+  await c.request("_codeaw/cpa/configure", { endpoint: "https://cpa.example.com", managementKey: "test-management-secret" });
+  const all = (await callTool(s.sessionId, "get_cpa_quota", {})).result;
+  expect(all.isError).toBeUndefined();
+  expect(all.content[0].text).not.toMatch(/NEVER_RETURN|test-management-secret|auth_index|codex-user\.json/);
+  const data = JSON.parse(all.content[0].text);
+  expect(data.providers).toEqual(["codex", "grok", "claude"]);
+  expect(data.accounts).toMatchObject([
+    { account: "user@example.com", provider: "codex", plan: "team", status: "ok", resetsRemaining: 2, windows: [
+      { id: "five-hour", remainingPercent: 75, resetAt: "2026-10-06T11:00:00.000Z" }, { id: "weekly", remainingPercent: 96 }] },
+    { account: "grok@example.com", provider: "grok", status: "ok", windows: [{ id: "weekly", remainingPercent: 66.7, resetAt: "2026-10-09T12:00:00.000Z" }] },
+    { account: "off@example.com", provider: "claude", status: "disabled", windows: [], message: "帳號已停用" },
+  ]);
+
+  // Providers can be named the way people say them.
+  const codex = JSON.parse((await callTool(s.sessionId, "get_cpa_quota", { provider: "OpenAI" })).result.content[0].text);
+  expect(codex.accounts.map((account: any) => account.provider)).toEqual(["codex"]);
+  expect((await callTool(s.sessionId, "get_cpa_quota", { provider: "kimi" })).result).toMatchObject({ isError: true, content: [{ text: expect.stringContaining("codex, grok, claude") }] });
+
+  // Read-only, so the bridge answers its permission request like the presentation tools'.
+  await ask(c, s.sessionId, 'mcp-perm get_cpa_quota {"provider":"grok"}');
+  expect(c.text(s.sessionId)).toContain("tool-ok");
+  expect(c.received.some((r) => r.method === "session/request_permission")).toBe(false);
+  expect(isOwnToolCall({ title: "mcp__codeaw__get_cpa_quota" })).toBe(true);
+
+  // A CPA that refuses the key is reported to the agent, not as an internal error.
+  denied = true;
+  await c.request("_codeaw/cpa/configure", { endpoint: "https://cpa.example.com", managementKey: "revoked-key" });
+  const refused = (await callTool(s.sessionId, "get_cpa_quota", {})).result;
+  expect(refused).toMatchObject({ isError: true, content: [{ text: expect.stringContaining("認證失敗") }] });
+  expect(refused.content[0].text).not.toContain("revoked-key");
+});
+
 it("speaks MCP only to callers holding a chat's token", async () => {
   tb = await startTestBridge({ mcpHttp: true, mcp: { instructions: "Reply in Traditional Chinese." } });
   const c = await connect(), s = await newFakeSession(c, tb.home);
@@ -405,7 +459,7 @@ it("speaks MCP only to callers holding a chat's token", async () => {
   const init = await rpc(s.sessionId, "initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "1" } });
   expect(init.result).toMatchObject({ protocolVersion: "2025-06-18", capabilities: { tools: { listChanged: false } }, serverInfo: { name: "codeaw" } });
   expect(init.result.instructions).toContain("You are running through codeaw.");
-  for (const tool of ["show_files", "suggest_replies", "notify"]) expect(init.result.instructions).toContain(`- ${tool}:`);
+  for (const tool of ["show_files", "suggest_replies", "notify", "get_cpa_quota"]) expect(init.result.instructions).toContain(`- ${tool}:`);
   expect(init.result.instructions.endsWith("\n\nReply in Traditional Chinese.")).toBe(true);
   expect(mcp.clientOf(s.sessionId)).toBe("test");
   expect((await rpc(s.sessionId, "initialize", { protocolVersion: "1999-01-01" })).result.protocolVersion).toBe("2025-11-25");
@@ -414,7 +468,7 @@ it("speaks MCP only to callers holding a chat's token", async () => {
   expect([initialized.status, await initialized.text()]).toEqual([202, ""]);
   expect(await rpc(s.sessionId, "ping")).toEqual({ jsonrpc: "2.0", id: 1, result: {} });
   const { tools } = (await rpc(s.sessionId, "tools/list")).result;
-  expect(tools.map((tool: any) => tool.name)).toEqual(["show_files", "suggest_replies", "notify"]);
+  expect(tools.map((tool: any) => tool.name)).toEqual(["show_files", "suggest_replies", "notify", "get_cpa_quota"]);
   for (const tool of tools) {
     expect(tool.inputSchema).toMatchObject({ type: "object", additionalProperties: false });
     expect(tool.description.length).toBeGreaterThan(80);
@@ -495,7 +549,7 @@ it("leaves agents alone when the tools are turned off", async () => {
   // One agent can opt out while the others keep the tools.
   tb = await startTestBridge({ mcpHttp: true, agent: { mcp: false } });
   c = await connect();
-  expect(c.init._meta.codeaw.agentTools).toEqual(["show_files", "suggest_replies", "notify"]);
+  expect(c.init._meta.codeaw.agentTools).toEqual(["show_files", "suggest_replies", "notify", "get_cpa_quota"]);
   s = await newFakeSession(c, tb.home);
   expect(setups(s.sessionId)[0].servers).toEqual([]);
   expect(tb.bridge.manager.agentInstructions("fake")).toBeUndefined();
