@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import path from "node:path";
 import * as acp from "@agentclientprotocol/sdk";
 import type { AgentHandlers } from "../backend/agent-process.js";
 import type { AgentBackend } from "../backend/backend.js";
@@ -17,12 +18,13 @@ import { parentToolCallId } from "./subagent.js";
 import { WorkTracker } from "./work-status.js";
 import type { LiveActivityPush, ActivitySnapshot } from "../notify/live-activity.js";
 import type { CpaUsageService } from "../server/cpa.js";
+import type { PathGuard } from "../server/ext.js";
 import { endClaudeProcess, NativeActivity, type DesktopHolder, type ProcessEnd, type TranscriptTurn } from "./native-activity.js";
 import type { McpServer } from "../mcp/server.js";
 import { DESKTOP_TURN_SERVER } from "../mcp/desktop-compat.js";
 import { transcriptPage } from "../mcp/conversations.js";
 import { ToolError, isOwnToolCall, type DelegatedPermissions, type McpHost, type NotifyDelivery } from "../mcp/tools.js";
-import { normalizeSessionCwd, pathKey, samePath } from "../util/paths.js";
+import { isInside, normalizeSessionCwd, pathKey, samePath } from "../util/paths.js";
 import { normalizeToolCallPaths } from "./toolcall.js";
 import { newEpoch, type SessionStore } from "./store.js";
 import { autoAcceptOption, AutoAcceptStore, isAutoAcceptMode, type AutoAcceptMode, type AutoAcceptState } from "./auto-accept.js";
@@ -226,6 +228,8 @@ function toRequestError(err: unknown): acp.RequestError {
 const DEFAULT_PAGE_BYTES = 192 * 1024;
 /** Files one chat keeps readable for paired devices; the oldest grants lapse first. */
 const MAX_SHARED_FILES = 256;
+/** Other folders one chat's conversation tools may reach; the oldest grants lapse first. */
+const MAX_CONVERSATION_DIRS = 16;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function beforeOf(page: { before?: number }): { before?: number } {
@@ -293,6 +297,8 @@ export class SessionManager implements AgentHandlers, McpHost {
   cpa?: CpaUsageService;
   /** The bridge's own tools for agents; absent when disabled in the config. */
   mcp?: McpServer;
+  /** Checks folders agents name in conversation tools against the devices' workspace rules; unset refuses them. */
+  pathGuard?: Pick<PathGuard, "directory">;
   /** How long a device has to confirm a notice before the bridge pushes instead. */
   notifyAckMs = 5000;
   private readonly autoAccept: AutoAcceptStore;
@@ -791,9 +797,40 @@ export class SessionManager implements AgentHandlers, McpHost {
     return s;
   }
 
+  /** This chat's own folder, or one a device let its conversation tools reach. */
+  private reachableFolder(source: BridgeSession, cwd: string): boolean {
+    return samePath(cwd, source.meta.cwd) || !!source.meta.conversationDirs?.some(dir => samePath(dir, cwd));
+  }
+
   private eligibleConversation(source: BridgeSession, meta: SessionMeta): boolean {
     return meta.id !== source.id && meta.connection !== "desktop" && !this.deleting.has(meta.id) && !this.store.isDeleted(meta.id) &&
-      samePath(meta.cwd, source.meta.cwd) && this.registry.has(meta.agentId) && this.givesTools(this.registry.get(meta.agentId));
+      this.reachableFolder(source, meta.cwd) && this.registry.has(meta.agentId) && this.givesTools(this.registry.get(meta.agentId));
+  }
+
+  /**
+   * The folder a conversation tool call names, defaulting to this chat's. A folder it cannot
+   * reach yet must pass the devices' workspace rules and be confirmed on a device first.
+   */
+  private async conversationFolder(source: string, cwd: string | undefined, title: string, details: string): Promise<string> {
+    const s = this.conversationSource(source);
+    if (cwd === undefined) return s.meta.cwd;
+    let dir: string;
+    try {
+      if (!this.pathGuard) throw new Error("This bridge cannot open other folders");
+      dir = this.pathGuard.directory(cwd);
+    } catch (error) {
+      throw new ToolError(`cwd: ${(error as Error).message}`);
+    }
+    if (samePath(dir, s.meta.cwd)) return s.meta.cwd;
+    if (this.reachableFolder(s, dir)) return dir;
+    if (isInside(path.resolve(this.store.dataDir), dir)) throw new ToolError("cwd: Choose a project folder, not Codeaw's own data");
+    this.conversationSource(source, true);
+    await this.confirmMcpAction(s, title, `資料夾：${dir}\n${details}\n\n確認後，這個對話也能列出、查看並傳訊息給該資料夾裡的 Codeaw 對話。`);
+    if (this.conversationSource(source, true) !== s) throw new ToolError("This chat changed; try again");
+    const dirs = (s.meta.conversationDirs ?? []).filter(d => !samePath(d, dir));
+    s.meta.conversationDirs = [...dirs, dir].slice(-MAX_CONVERSATION_DIRS);
+    this.saveMeta(s);
+    return dir;
   }
 
   private conversationTarget(source: BridgeSession, id: string): BridgeSession {
@@ -803,26 +840,32 @@ export class SessionManager implements AgentHandlers, McpHost {
     return this.requireLoaded(id);
   }
 
-  mcpListConversations(source: string, offset: number) {
+  async mcpListConversations(source: string, offset: number, cwd?: string) {
+    const dir = await this.conversationFolder(source, cwd, "查看其他資料夾的對話", "要列出這個資料夾的對話。");
     const s = this.conversationSource(source);
     const agents = this.registry.all().filter(a => this.givesTools(a)).map(a => ({ agentId: a.id, name: a.config.name }));
     const metas = new Map(this.store.listMetas().map(meta => [meta.id, meta]));
     for (const [id, chat] of this.sessions) metas.set(id, chat.meta);
-    const chats = [...metas.values()].filter(meta => this.eligibleConversation(s, meta)).sort((a, b) =>
+    const chats = [...metas.values()].filter(meta => samePath(meta.cwd, dir) && this.eligibleConversation(s, meta)).sort((a, b) =>
       (b.activityAt ?? b.createdAt).localeCompare(a.activityAt ?? a.createdAt) || a.id.localeCompare(b.id));
-    return { currentAgentId: s.meta.agentId, agents, conversations: chats.slice(offset, offset + 50).map(meta => ({
+    return { currentAgentId: s.meta.agentId, cwd: dir, agents, conversations: chats.slice(offset, offset + 50).map(meta => ({
       sessionId: meta.id, agentId: meta.agentId, title: meta.title?.slice(0, 200), state: this.sessions.get(meta.id)?.state ?? "idle",
     })), nextOffset: offset + 50 < chats.length ? offset + 50 : null };
   }
 
-  async mcpCreateConversation(source: string, agentId?: string) {
-    const s = this.conversationSource(source, true);
+  async mcpCreateConversation(source: string, agentId?: string, cwd?: string) {
+    let s = this.conversationSource(source, true);
     agentId ??= s.meta.agentId;
-    if (!this.registry.has(agentId) || !this.givesTools(this.registry.get(agentId))) throw new ToolError("Choose an enabled ACP agent from list_conversations");
+    const usable = (id: string) => this.registry.has(id) && this.givesTools(this.registry.get(id));
+    if (!usable(agentId)) throw new ToolError("Choose an enabled ACP agent from list_conversations");
+    const dir = await this.conversationFolder(source, cwd, "在其他資料夾建立對話", `Agent：${this.registry.get(agentId).config.name}`);
+    s = this.conversationSource(source, true);
+    if (!usable(agentId)) throw new ToolError("Choose an enabled ACP agent from list_conversations");
     // Projectless sibling chats share the private directory, not a project root.
-    const { sessionId } = await this.newSession(undefined, { cwd: s.meta.cwd, mcpServers: [], _meta: { codeaw: { agentId } } }, s.meta.projectless === true);
+    const sibling = samePath(dir, s.meta.cwd) && s.meta.projectless === true;
+    const { sessionId } = await this.newSession(undefined, { cwd: dir, mcpServers: [], _meta: { codeaw: { agentId } } }, sibling);
     this.showCard(source, { kind: "conversation", sessionId, title: this.registry.get(agentId).config.name });
-    return { sessionId, agentId, state: this.requireLoaded(sessionId).state };
+    return { sessionId, agentId, cwd: dir, state: this.requireLoaded(sessionId).state };
   }
 
   async mcpContinueConversation(source: string, target: string, message: string, permissions: DelegatedPermissions = "user") {

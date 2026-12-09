@@ -86,6 +86,8 @@ export interface SessionMeta {
   shared?: string[];
   /** Per-chat bridge-side permission auto-accept override; omitted inherits agent/global default. */
   autoAccept?: AutoAcceptMode;
+  /** Other folders a device confirmed this chat's conversation tools may reach, oldest first. */
+  conversationDirs?: string[];
 }
 
 export function isChunk(u: acp.SessionUpdate): u is Extract<acp.SessionUpdate, { sessionUpdate: "user_message_chunk" | "agent_message_chunk" | "agent_thought_chunk" }> {

@@ -128,6 +128,7 @@ export async function startBridge(loaded: LoadedConfig, opts: BridgeOptions = {}
   const pruneUploads = setInterval(() => uploads.prune(), 12 * 60 * 60_000);
   pruneUploads.unref();
   const guard = new PathGuard(() => config.workspaces, () => manager.knownCwds(), () => config.filesystem.allowAllPaths, () => [uploads.dir], (file) => manager.isShared(file));
+  manager.pathGuard = guard;
   const terminals = new TerminalManager(guard);
   const desktop = new DesktopManager({ devices, enabled: () => config.remoteDesktop.enabled,
     backendFactory: opts.desktopBackendFactory, ...(opts.desktopBackendFactory ? { available: () => true } : {}) });

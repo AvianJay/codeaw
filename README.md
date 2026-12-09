@@ -172,12 +172,14 @@ mcp:
 
 #### 跨 ACP 對話（選用）
 
-在 `~/.codeaw/config.yaml` 的 `mcp:` 區塊加上 `conversations: true`，再重新啟動 bridge。啟用後，受信任的 agent 可以操作**同一工作目錄**內已由 Codeaw 管理的 ACP 對話；不會掃描其他專案或匯入任意原生聊天紀錄。
+在 `~/.codeaw/config.yaml` 的 `mcp:` 區塊加上 `conversations: true`，再重新啟動 bridge。啟用後，受信任的 agent 預設只能操作**同一工作目錄**內已由 Codeaw 管理的 ACP 對話；不會掃描其他專案或匯入任意原生聊天紀錄。
+
+`list_conversations` 和 `create_conversation` 可用 `cwd` 指定另一個資料夾（絕對路徑，必須已存在，且是手機本來就能開的資料夾：`workspaces`、已知對話的工作目錄，或已開啟 `filesystem.allowAllPaths`）。每個對話第一次碰到新資料夾時，Codeaw 會在原對話請你確認；確認後，這個對話之後就能列出、查看、建立並傳訊息給該資料夾的對話，其他對話不受影響。
 
 | 工具 | 用途 |
 |---|---|
-| `list_conversations` | 查詢可用的 ACP agent 和同工作目錄的其他對話 |
-| `create_conversation` | 在指定 agent 開一個空對話；未指定時沿用目前 agent |
+| `list_conversations` | 查詢可用的 ACP agent 和同工作目錄（或 `cwd` 指定資料夾）的其他對話 |
+| `create_conversation` | 在指定 agent 開一個空對話；未指定時沿用目前 agent。可用 `cwd` 開在另一個資料夾 |
 | `continue_conversation` | 對另一個空閒的對話送出一則訊息；在原對話放可點開的入口 |
 | `follow_conversation` | 用游標追蹤對話文字與狀態；已授權主 Agent 審查時，也會列出待審項目 |
 | `respond_conversation_permission` | 主 Agent 逐筆批准或拒絕已授權回合的工具請求 |

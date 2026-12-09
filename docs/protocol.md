@@ -803,15 +803,26 @@ configured. The tool result tells the agent which of these happened.
 
 **Conversation tools (opt-in).** Set `mcp.conversations: true` to expose these
 on the same per-chat endpoint. They only address existing Codeaw ACP sessions
-with the exact same working directory, or create one in that directory. Chats
-without Codeaw MCP, desktop-owned sessions, the source chat itself, and
-unknown sessions are not targets. Calls cannot specify a path, ACP executable,
-server address, credentials, or transport. No native history search is done.
+with the exact same working directory, or create one in that directory, unless
+a device has confirmed another folder for the source chat. Chats without
+Codeaw MCP, desktop-owned sessions, the source chat itself, and unknown
+sessions are not targets. Calls cannot specify an ACP executable, server
+address, credentials, or transport. No native history search is done.
+
+`list_conversations` and `create_conversation` take an optional absolute `cwd`.
+It must be an existing directory the devices may open (configured workspaces,
+a known session cwd, or any path with `filesystem.allowAllPaths`) and outside
+the bridge's data directory. The first time a chat names a folder other than
+its own, the bridge asks for a positive, bridge-generated permission response
+in the source chat (so the source needs an active, non-delegated turn). The
+folder is then saved in that chat's `conversationDirs` (the 16 most recent),
+and its conversations become eligible targets for that chat only. A chat
+created in another folder is a project chat there, never projectless.
 
 | tool | arguments | result |
 |---|---|---|
-| `list_conversations` | `offset?` | Configured eligible ACP agents and a page of up to 50 conversations; reuse `nextOffset` when non-null |
-| `create_conversation` | `agentId?` | Creates an empty chat (`agentId` defaults to the source agent) and returns its `sessionId` |
+| `list_conversations` | `offset?`, `cwd?` | Configured eligible ACP agents, the listed `cwd`, and a page of up to 50 conversations in that folder (default: the source chat's); reuse `nextOffset` when non-null |
+| `create_conversation` | `agentId?`, `cwd?` | Creates an empty chat (`agentId` defaults to the source agent, `cwd` to the source chat's) and returns its `sessionId` and `cwd` |
 | `continue_conversation` | `sessionId`, `message`, `permissions?` | Starts a turn in an idle chat and returns `promptId` and a cursor positioned after the sent prompt; run completion is asynchronous |
 | `follow_conversation` | `sessionId`, `cursor?` | Reads a bounded page of user/assistant text chunks with `state`, `nextCursor`, and `hasMore`. Chunks include `promptId` when known. The cursor is valid until the log is rebuilt. It excludes raw tool payloads, thoughts and image bytes. In `review` mode the source chat can see up to ten pending tool requests (title, kind, locations and available one-time decisions). |
 | `respond_conversation_permission` | `sessionId`, `promptId`, `requestId`, `decision` (`allow` or `reject`) | Resolves the exact still-pending, granted tool permission with an ACP one-time option. |

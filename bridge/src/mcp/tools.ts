@@ -19,8 +19,8 @@ export interface McpHost {
   mcpSession(sessionId: string): { cwd: string } | undefined;
   /** Adds a card to the chat. `share` lists files paired devices may now read. */
   showCard(sessionId: string, card: Card, share?: string[]): string;
-  mcpListConversations(source: string, offset: number): unknown;
-  mcpCreateConversation(source: string, agentId?: string): Promise<unknown>;
+  mcpListConversations(source: string, offset: number, cwd?: string): Promise<unknown>;
+  mcpCreateConversation(source: string, agentId?: string, cwd?: string): Promise<unknown>;
   mcpContinueConversation(source: string, target: string, message: string, permissions: DelegatedPermissions): Promise<unknown>;
   mcpRespondPermission(source: string, target: string, promptId: string, requestId: string, decision: "allow" | "reject"): unknown;
   mcpAskUser(source: string, question: string, choices?: string[]): Promise<unknown>;

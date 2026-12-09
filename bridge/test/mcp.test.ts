@@ -563,6 +563,59 @@ it("creates, follows and continues another ACP agent without crossing working di
   expect((await success("list_conversations", {})).conversations).toEqual([]);
 });
 
+it("reaches another folder's conversations only after a device confirms that folder for the chat", async () => {
+  tb = await startTestBridge({ mcpHttp: true, mcp: { conversations: true }, otherAgents: ["reviewer"] });
+  const c = await connect();
+  const source = (await newFakeSession(c, tb.home)).sessionId;
+  const stranger = (await newFakeSession(c, tb.home)).sessionId;
+  const other = path.join(tb.home, "other"), fresh = path.join(tb.home, "fresh");
+  fs.mkdirSync(other); fs.mkdirSync(fresh);
+  const existing = (await newFakeSession(c, other)).sessionId;
+  const failure = async (id: string, name: string, args: unknown) => {
+    const r = await callTool(id, name, args);
+    expect(r.result.isError).toBe(true);
+    return r.result.content[0].text as string;
+  };
+  const lastResult = () => JSON.parse(c.text(source).split("tool-ok: ").at(-1)!);
+  const confirmations = () => c.events(source, "permission_request").length;
+
+  // Only existing folders the devices may open; another folder is never reached silently.
+  expect(await failure(source, "list_conversations", { cwd: "relative" })).toContain("absolute");
+  expect(await failure(source, "list_conversations", { cwd: path.dirname(tb.home) })).toContain("outside the allowed workspaces");
+  expect(await failure(source, "create_conversation", { cwd: path.join(tb.home, "missing") })).toContain("does not exist");
+  expect(await failure(source, "list_conversations", { cwd: other })).toContain("active turn");
+  expect(await failure(source, "follow_conversation", { sessionId: existing })).toContain("list_conversations");
+
+  c.permissionAnswer = () => ({ outcome: { outcome: "selected", optionId: "reject" } });
+  await ask(c, source, `mcp list_conversations ${JSON.stringify({ cwd: other })}`);
+  expect(c.text(source)).toContain("did not confirm");
+  expect(await failure(source, "follow_conversation", { sessionId: existing })).toContain("list_conversations");
+
+  c.permissionAnswer = () => ({ outcome: { outcome: "selected", optionId: "confirm" } });
+  await ask(c, source, `mcp list_conversations ${JSON.stringify({ cwd: other })}`);
+  expect(lastResult()).toMatchObject({ conversations: [{ sessionId: existing, agentId: "fake", state: "idle" }], nextOffset: null });
+  expect(lastResult().cwd).toBe(fs.realpathSync.native(other));
+  expect(c.events(source, "permission_request").at(-1).event.toolCall.content[0].content.text).toContain(fs.realpathSync.native(other));
+  const seen = confirmations();
+  // The grant stays with this chat: no second confirmation, and other chats still cannot see it.
+  expect(JSON.parse((await callTool(source, "follow_conversation", { sessionId: existing })).result.content[0].text)).toMatchObject({ sessionId: existing });
+  expect(await failure(stranger, "follow_conversation", { sessionId: existing })).toContain("list_conversations");
+  const { sessionId: here } = JSON.parse((await callTool(source, "create_conversation", { cwd: other })).result.content[0].text);
+  expect(tb.bridge.manager.mcpSession(here)!.cwd).toBe(fs.realpathSync.native(other));
+  expect(JSON.parse((await callTool(source, "list_conversations", {})).result.content[0].text).conversations).toEqual([
+    expect.objectContaining({ sessionId: stranger }),
+  ]);
+  expect(confirmations()).toBe(seen);
+
+  await ask(c, source, `mcp create_conversation ${JSON.stringify({ agentId: "reviewer", cwd: fresh })}`);
+  expect(confirmations()).toBe(seen + 1);
+  const created = lastResult();
+  expect(created).toMatchObject({ sessionId: expect.stringMatching(/^reviewer:/), agentId: "reviewer", cwd: fs.realpathSync.native(fresh), state: "idle" });
+  expect(tb.bridge.manager.mcpSession(created.sessionId)!.cwd).toBe(fs.realpathSync.native(fresh));
+  expect(JSON.parse((await callTool(source, "continue_conversation", { sessionId: created.sessionId, message: "echo hi" })).result.content[0].text))
+    .toMatchObject({ sessionId: created.sessionId, state: "running" });
+});
+
 it("pages transcript text without dropping Unicode at the response boundary", () => {
   const value = "x".repeat(11999) + "🎉tail";
   const entries = [{ kind: "update", seq: 1, t: 0, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: value } } }] as const;

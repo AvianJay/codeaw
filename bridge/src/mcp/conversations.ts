@@ -3,6 +3,8 @@ import { parentToolCallId } from "../session/subagent.js";
 import { text, ToolError, type McpTool } from "./tools.js";
 
 const target = { type: "string", maxLength: 512, description: "Exact sessionId from create_conversation or list_conversations." };
+const folder = (purpose: string) => ({ type: "string", maxLength: 1024,
+  description: `Absolute path of an existing folder to ${purpose} instead of this chat's working directory. The user confirms each new folder in Codeaw once per chat.` });
 const sessionId = (args: Record<string, unknown>) => text(args.sessionId, "sessionId", 512, true)!;
 const schema = (properties: object, required: string[] = []) => ({ type: "object", properties, required, additionalProperties: false });
 
@@ -10,19 +12,21 @@ const schema = (properties: object, required: string[] = []) => ({ type: "object
 export const CONVERSATION_TOOLS: McpTool[] = [
   {
     name: "list_conversations", title: "List ACP conversations",
-    description: "List eligible ACP agents and saved Codeaw conversations in this chat's working directory. Use when the user wants to involve another conversation or agent.",
-    inputSchema: schema({ offset: { type: "integer", minimum: 0, description: "Use nextOffset to continue listing." } }),
-    run(args, source, host) {
+    description: "List eligible ACP agents and saved Codeaw conversations in this chat's working directory, or in another folder given as cwd. Use when the user wants to involve another conversation or agent.",
+    inputSchema: schema({ offset: { type: "integer", minimum: 0, description: "Use nextOffset to continue listing." }, cwd: folder("list") }),
+    async run(args, source, host) {
       const offset = args.offset ?? 0;
       if (typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0) throw new ToolError("offset must be a non-negative integer");
-      return JSON.stringify(host.mcpListConversations(source, offset));
+      return JSON.stringify(await host.mcpListConversations(source, offset, text(args.cwd, "cwd", 1024)));
     },
   },
   {
     name: "create_conversation", title: "Create an ACP conversation", mutates: true,
-    description: "Create an empty Codeaw chat in this working directory when the user requests it. Omit agentId to reuse the current agent, or choose an id from list_conversations. Send a task separately with continue_conversation.",
-    inputSchema: schema({ agentId: { type: "string", maxLength: 128 } }),
-    async run(args, source, host) { return JSON.stringify(await host.mcpCreateConversation(source, text(args.agentId, "agentId", 128))); },
+    description: "Create an empty Codeaw chat when the user requests it, in this working directory or in another folder given as cwd. Omit agentId to reuse the current agent, or choose an id from list_conversations. Send a task separately with continue_conversation.",
+    inputSchema: schema({ agentId: { type: "string", maxLength: 128 }, cwd: folder("create the chat in") }),
+    async run(args, source, host) {
+      return JSON.stringify(await host.mcpCreateConversation(source, text(args.agentId, "agentId", 128), text(args.cwd, "cwd", 1024)));
+    },
   },
   {
     name: "continue_conversation", title: "Send to an ACP conversation", mutates: true, mayRunTools: true,
