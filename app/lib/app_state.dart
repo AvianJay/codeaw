@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'data/app_updater.dart';
 import 'data/android_live_activity.dart';
 import 'data/bridge_client.dart';
+import 'data/companion.dart';
 import 'data/cpa_usage.dart';
 import 'data/host.dart';
 import 'data/history_cache.dart';
@@ -47,6 +48,16 @@ class AppState extends ChangeNotifier {
   TerminalHub? terminals;
   RemoteDesktopController? desktop;
   CpaController? cpa;
+
+  /// The bridge's built-in companion (settings, memory, schedules).
+  CompanionApi? companion;
+
+  /// The companion's main chat, which opens on the companion screen.
+  String? get companionHome => companion?.info?.homeSessionId ?? client?.companion?.homeSessionId;
+
+  /// Where a chat opens: the companion's main chat has its own screen.
+  String routeForSession(String id) =>
+      id.isNotEmpty && id == companionHome ? '/companion' : '/session?id=${Uri.encodeQueryComponent(id)}';
   StreamSubscription<void>? _cpaReconnect;
   bool loaded = false;
   ThemeMode themeMode = ThemeMode.system;
@@ -149,6 +160,7 @@ class AppState extends ChangeNotifier {
     liveActivity.bind(c);
     androidLiveActivity.bind(c, sessions!, hub!);
     terminals = TerminalHub(c);
+    companion = CompanionApi(c);
     desktop = RemoteDesktopController(h, store, dataSaver: () => dataSaver);
     final usage = CpaController(
       onQuotaRecovered: hub!.continueAfterQuota,
@@ -202,6 +214,8 @@ class AppState extends ChangeNotifier {
     terminals?.dispose();
     desktop?.dispose();
     desktop = null;
+    companion?.dispose();
+    companion = null;
     client?.dispose();
     hub = null;
     sessions = null;

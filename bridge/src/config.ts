@@ -13,8 +13,8 @@ const AgentConfigSchema = z.object({
   command: z.string(),
   args: z.array(z.string()).default([]),
   env: z.record(z.string(), z.string()).default({}),
-  /** AGY uses NDJSON rather than ACP; omitted for ordinary ACP adapters. */
-  transport: z.enum(["acp", "agy"]).optional(),
+  /** AGY uses NDJSON rather than ACP; `companion` runs inside the bridge. Omitted for ordinary ACP adapters. */
+  transport: z.enum(["acp", "agy", "companion"]).optional(),
   /** Opt in to CC Switch's Gemini provider file. Only Gemini variables are read. */
   geminiEnvFile: z.string().optional(),
   /** Working directory of the agent process itself (sessions carry their own cwd). */
@@ -63,6 +63,59 @@ const LiveActivitySchema = z.object({
 });
 export type LiveActivityConfig = z.infer<typeof LiveActivitySchema>;
 
+const McpServerSpecSchema = z.object({
+  type: z.enum(["stdio", "http"]).optional(),
+  command: z.string().optional(),
+  args: z.array(z.string()).default([]),
+  env: z.record(z.string(), z.string()).default({}),
+  url: z.string().optional(),
+  headers: z.record(z.string(), z.string()).default({}),
+});
+export type McpServerSpec = z.infer<typeof McpServerSpecSchema>;
+
+const ClockSchema = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/);
+
+/** The built-in assistant (see docs/protocol.md "Companion"). Off until it has an API key. */
+export const CompanionSchema = z.object({
+  enabled: z.boolean().default(true),
+  /** An OpenAI Responses-compatible endpoint, e.g. a CLIProxyAPI root or https://api.openai.com/v1. */
+  baseUrl: z.string().default("https://api.openai.com/v1"),
+  apiKey: z.string().optional(),
+  model: z.string().default("gpt-5.5"),
+  effort: z.enum(["default", "none", "minimal", "low", "medium", "high", "xhigh", "max"]).default("medium"),
+  /** Ask for priority processing (`service_tier: "priority"`). */
+  fast: z.boolean().default(false),
+  /** Cheaper model for memory extraction and compaction; the chat model when unset. */
+  utilityModel: z.string().optional(),
+  /** `full`: never ask. `ask`: shell, writes and PC-control tools go through the app's approval. */
+  mode: z.enum(["full", "ask"]).default("full"),
+  persona: z.object({
+    name: z.string().min(1).max(40).default("喵喵"),
+    personality: z.string().max(4000).default("一隻溫暖、貼心又有點愛撒嬌的貓咪助理。說話簡短自然，像朋友傳訊息，偶爾用「喵」結尾，但做事認真可靠。"),
+    language: z.string().max(40).default("繁體中文"),
+    /** A Codex pet under ~/.codex/pets (or CODEX_HOME) used as the animated avatar. */
+    petId: z.string().max(200).optional(),
+  }).default({ name: "喵喵", personality: "一隻溫暖、貼心又有點愛撒嬌的貓咪助理。說話簡短自然，像朋友傳訊息，偶爾用「喵」結尾，但做事認真可靠。", language: "繁體中文" }),
+  /** The chat that wake-ups and the app's companion screen use; created on first use. */
+  homeSessionId: z.string().optional(),
+  briefing: z.object({ enabled: z.boolean().default(true), time: ClockSchema.default("07:30") }).default({ enabled: true, time: "07:30" }),
+  checkins: z.object({
+    enabled: z.boolean().default(true),
+    everyHours: z.number().min(1).max(24).default(3),
+    from: ClockSchema.default("09:00"),
+    to: ClockSchema.default("22:00"),
+  }).default({ enabled: true, everyHours: 3, from: "09:00", to: "22:00" }),
+  /** No proactive messages in this window (reminders the user asked for still fire). */
+  quietHours: z.object({ from: ClockSchema, to: ClockSchema }).optional(),
+  /** Also use the MCP servers configured for Claude Code (~/.claude.json). */
+  importClaudeMcp: z.boolean().default(true),
+  mcpServers: z.record(z.string().regex(/^[A-Za-z0-9_-]+$/), McpServerSpecSchema).default({}),
+  /** MCP servers (by name) the companion must not use. */
+  disabledMcpServers: z.array(z.string()).default([]),
+  maxSteps: z.number().int().min(1).max(1000).default(150),
+});
+export type CompanionConfig = z.infer<typeof CompanionSchema>;
+
 export const ConfigSchema = z.object({
   listen: z
     .object({
@@ -98,6 +151,7 @@ export const ConfigSchema = z.object({
   idleAgentStopMinutes: z.number().min(1).default(60),
   /** Once a day, update Codeaw-installed ACP adapters (and so their model lists) from the ACP registry. */
   autoUpdateAgents: z.boolean().default(true),
+  companion: CompanionSchema.optional(),
   dataDir: z.string().optional(),
 });
 export type Config = z.infer<typeof ConfigSchema>;

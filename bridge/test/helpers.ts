@@ -53,6 +53,8 @@ export interface TestBridgeOptions {
   modelSettings?: boolean;
   /** `autoAccept` section of the bridge config. */
   autoAccept?: Record<string, unknown>;
+  /** `companion` section of the bridge config. */
+  companion?: Record<string, unknown>;
 }
 
 export interface TestBridge {
@@ -91,6 +93,7 @@ export async function startTestBridge(opts: TestBridgeOptions = {}): Promise<Tes
     })),
     ...(opts.mcp ? { mcp: opts.mcp } : {}),
     ...(opts.autoAccept ? { autoAccept: opts.autoAccept } : {}),
+    ...(opts.companion ? { companion: opts.companion } : {}),
     notifications: opts.ntfy ? { ntfy: opts.ntfy } : {},
   });
   const dataDir = path.join(home, opts.freshData ? `data-${Date.now()}` : "data");

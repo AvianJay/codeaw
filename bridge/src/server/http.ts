@@ -132,6 +132,15 @@ export function createHttpHandlers(deps: HttpDeps): HttpHandlers {
         if (!found) return sendJson(res, 404, { error: "Not found" });
         return sendFile(res, found.file, found.mimeType);
       }
+      const pet = url.pathname.match(/^\/api\/companion\/pet\/([A-Za-z0-9._-]{1,100})\/sprite$/);
+      if (req.method === "GET" && pet) {
+        const file = deps.companion?.petFile(pet[1]);
+        if (!file) return sendJson(res, 404, { error: "Not found" });
+        res.writeHead(200, { "Content-Type": file.toLowerCase().endsWith(".png") ? "image/png" : "image/webp", "Content-Length": fs.statSync(file).size,
+          "Cache-Control": "private, max-age=600", "X-Content-Type-Options": "nosniff" });
+        await pipeline(fs.createReadStream(file), res);
+        return;
+      }
       if (req.method === "GET" && url.pathname === "/api/fs/raw") {
         let file: string;
         try {

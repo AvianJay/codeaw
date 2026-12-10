@@ -76,6 +76,8 @@ interface Turn {
 interface QueuedPrompt {
   promptId: string;
   blocks: acp.ContentBlock[];
+  /** Extra `_meta.codeaw` for the agent, e.g. a companion wake-up. */
+  meta?: Record<string, unknown>;
   resolve: (r: acp.PromptResponse) => void;
   reject: (e: unknown) => void;
 }
@@ -247,6 +249,8 @@ function quotaError(message: string): boolean {
 }
 
 function cpaProvider(meta: SessionMeta): string | undefined {
+  // The companion talks to its own gateway; its limits say nothing about the user's agents.
+  if (meta.agentId === "companion") return undefined;
   switch (meta.agentId.toLowerCase()) {
     case "codex": case "codex-acp": return "codex";
     case "claude": case "claude-acp": case "claude-code": return "claude";
@@ -341,6 +345,44 @@ export class SessionManager implements AgentHandlers, McpHost {
       await operation;
     }
     if (!found) this.quotaAvailable.delete(provider);
+  }
+
+  /** Whether a chat exists in codeaw (and was not deleted). */
+  hasSession(id: string): boolean {
+    if (this.store.isDeleted(id) || this.deleting.has(id)) return false;
+    return this.sessions.has(id) || !!this.store.readMeta(id);
+  }
+
+  /**
+   * Starts a turn the bridge itself asks for, such as a companion wake-up, without any
+   * client. The chat shows `label` as the message; `meta` goes to the agent with the
+   * prompt and into the log (minus `wakeup.prompt`). When the chat is busy the turn is
+   * queued, or skipped when `queueIfBusy` is false.
+   */
+  async startBridgeTurn(sessionId: string, label: string, meta: Record<string, unknown>, opts: { queueIfBusy: boolean }):
+    Promise<{ outcome: "started" | "queued" | "busy"; promptId: string; done: Promise<acp.PromptResponse> }> {
+    if (this.shuttingDown) throw new Error("The bridge is stopping");
+    const s = this.requireLoaded(sessionId);
+    const busy = !!s.turn || s.queue.length > 0 || s.pending.size > 0 || s.mcpSettingInProgress || s.activating !== undefined || s.state !== "idle";
+    if (busy && !opts.queueIfBusy) return { outcome: "busy", promptId: "", done: Promise.resolve({ stopReason: "cancelled" }) };
+    const promptId = crypto.randomUUID();
+    const blocks = [{ type: "text", text: label }] as acp.ContentBlock[];
+    const wakeup = meta.wakeup && typeof meta.wakeup === "object" ? meta.wakeup as Record<string, unknown> : undefined;
+    const logged = wakeup ? { ...meta, wakeup: { scheduleId: wakeup.scheduleId, label: wakeup.label, silentAllowed: wakeup.silentAllowed === true } } : meta;
+    if (busy) {
+      this.logUserMessage(s, blocks, promptId, { ...logged, queued: true });
+      this.receipt(s, promptId, "received");
+      const done = new Promise<acp.PromptResponse>((resolve, reject) => {
+        s.queue.push({ promptId, blocks, meta, resolve, reject });
+        this.emitState(s);
+        this.startNext(s);
+      });
+      done.catch(() => undefined);
+      return { outcome: "queued", promptId, done };
+    }
+    this.logUserMessage(s, blocks, promptId, logged);
+    this.receipt(s, promptId, "received");
+    return { outcome: "started", promptId, done: this.runTurn(s, promptId, blocks, undefined, meta) };
   }
 
   private async autoContinue(s: BridgeSession): Promise<void> {
@@ -515,7 +557,8 @@ export class SessionManager implements AgentHandlers, McpHost {
    */
   private mcpToken(agent: AgentBackend, sessionId?: string): string | undefined {
     if (!this.mcp || !this.givesTools(agent)) return undefined;
-    return sessionId ? this.mcp.tokenFor(sessionId) : this.mcp.issue();
+    const opts = { conversations: agent.config.transport === "companion" };
+    return sessionId ? this.mcp.tokenFor(sessionId, opts) : this.mcp.issue(opts);
   }
 
   /** `fromDesktop`: the chat began in the Claude desktop app, whose turn tools it then also gets. */
@@ -758,6 +801,11 @@ export class SessionManager implements AgentHandlers, McpHost {
     return !!this.mcp && agent.config.mcp !== false && agent.config.transport !== "agy";
   }
 
+  /** Agents whose chats conversation tools may create or prompt; never the companion itself. */
+  private delegable(agent: AgentBackend): boolean {
+    return this.givesTools(agent) && agent.config.transport !== "companion";
+  }
+
   /** What this agent's model should be told about codeaw; undefined when its chats get no tools. */
   agentInstructions(agentId: string): string | undefined {
     return this.registry.has(agentId) && this.givesTools(this.registry.get(agentId)) ? this.mcp?.instructions : undefined;
@@ -804,7 +852,7 @@ export class SessionManager implements AgentHandlers, McpHost {
 
   private eligibleConversation(source: BridgeSession, meta: SessionMeta): boolean {
     return meta.id !== source.id && meta.connection !== "desktop" && !this.deleting.has(meta.id) && !this.store.isDeleted(meta.id) &&
-      this.reachableFolder(source, meta.cwd) && this.registry.has(meta.agentId) && this.givesTools(this.registry.get(meta.agentId));
+      this.reachableFolder(source, meta.cwd) && this.registry.has(meta.agentId) && this.delegable(this.registry.get(meta.agentId));
   }
 
   /**
@@ -843,7 +891,7 @@ export class SessionManager implements AgentHandlers, McpHost {
   async mcpListConversations(source: string, offset: number, cwd?: string) {
     const dir = await this.conversationFolder(source, cwd, "查看其他資料夾的對話", "要列出這個資料夾的對話。");
     const s = this.conversationSource(source);
-    const agents = this.registry.all().filter(a => this.givesTools(a)).map(a => ({ agentId: a.id, name: a.config.name }));
+    const agents = this.registry.all().filter(a => this.delegable(a)).map(a => ({ agentId: a.id, name: a.config.name }));
     const metas = new Map(this.store.listMetas().map(meta => [meta.id, meta]));
     for (const [id, chat] of this.sessions) metas.set(id, chat.meta);
     const chats = [...metas.values()].filter(meta => samePath(meta.cwd, dir) && this.eligibleConversation(s, meta)).sort((a, b) =>
@@ -856,7 +904,7 @@ export class SessionManager implements AgentHandlers, McpHost {
   async mcpCreateConversation(source: string, agentId?: string, cwd?: string) {
     let s = this.conversationSource(source, true);
     agentId ??= s.meta.agentId;
-    const usable = (id: string) => this.registry.has(id) && this.givesTools(this.registry.get(id));
+    const usable = (id: string) => this.registry.has(id) && this.delegable(this.registry.get(id));
     if (!usable(agentId)) throw new ToolError("Choose an enabled ACP agent from list_conversations");
     const dir = await this.conversationFolder(source, cwd, "在其他資料夾建立對話", `Agent：${this.registry.get(agentId).config.name}`);
     s = this.conversationSource(source, true);
@@ -1278,6 +1326,9 @@ export class SessionManager implements AgentHandlers, McpHost {
         seen.add(key);
         break;
       }
+    }
+    if ((update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") && Array.isArray((update as any).content)) {
+      update = { ...update, content: (update as any).content.map((c: any) => c?.type === "content" ? this.externalizeImages(c) : c) } as acp.SessionUpdate;
     }
     if (isChunk(update)) {
       update = this.externalizeImages(update);
@@ -2338,7 +2389,7 @@ export class SessionManager implements AgentHandlers, McpHost {
     return this.runTurn(s, promptId, blocks);
   }
 
-  private runTurn(s: BridgeSession, promptId: string, blocks: acp.ContentBlock[], delegation?: Turn["delegation"]): Promise<acp.PromptResponse> {
+  private runTurn(s: BridgeSession, promptId: string, blocks: acp.ContentBlock[], delegation?: Turn["delegation"], promptMeta?: Record<string, unknown>): Promise<acp.PromptResponse> {
     let resolveDone!: (r: acp.PromptResponse) => void;
     let rejectDone!: (e: unknown) => void;
     const done = new Promise<acp.PromptResponse>((res, rej) => {
@@ -2356,7 +2407,7 @@ export class SessionManager implements AgentHandlers, McpHost {
       let error: unknown;
       try {
         const agent = await this.activeForSend(s);
-        result = await agent.request<acp.PromptResponse>("session/prompt", { sessionId: s.meta.backendId, prompt: this.withImageData(blocks), _meta: { codeaw: { promptId } } });
+        result = await agent.request<acp.PromptResponse>("session/prompt", { sessionId: s.meta.backendId, prompt: this.withImageData(blocks), _meta: { codeaw: { ...promptMeta, promptId } } });
       } catch (err) {
         error = err;
       }
@@ -2367,8 +2418,11 @@ export class SessionManager implements AgentHandlers, McpHost {
       if (this.shuttingDown) { rejectDone(toRequestError(error ?? new Error("Bridge stopped"))); return; }
       if (result) {
         if (result.stopReason !== "cancelled") this.receipt(s, promptId, "read");
+        // A companion check-in that found nothing to say leaves no message and no push.
+        const silent = codeawMeta(result as any).silent === true;
+        if (silent) this.appendEvent(s, { type: "wakeup_silent", promptId });
         this.emitState(s, result.stopReason, completedTurn);
-        this.push(s, "turn_end", undefined, () => !s.turn);
+        if (!silent) this.push(s, "turn_end", undefined, () => !s.turn);
         resolveDone(result);
       } else {
         this.receipt(s, promptId, "failed");
@@ -2398,7 +2452,7 @@ export class SessionManager implements AgentHandlers, McpHost {
     const next = s.queue.shift();
     if (!next) return;
     this.appendEvent(s, { type: "dequeued", promptId: next.promptId });
-    this.runTurn(s, next.promptId, next.blocks).then(next.resolve, next.reject);
+    this.runTurn(s, next.promptId, next.blocks, undefined, next.meta).then(next.resolve, next.reject);
   }
 
   /** Remove one unsent prompt without interrupting a turn or opening the backend. */

@@ -186,6 +186,22 @@ class UserMessageView extends StatelessWidget {
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     if (m.removed) return const SizedBox.shrink();
+    if (m.wakeup case final wakeup?) {
+      // The companion woke itself up; the user did not type this.
+      return Padding(
+        padding: const EdgeInsets.fromLTRB(16, 14, 16, 4),
+        child: Center(
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+            decoration: BoxDecoration(color: scheme.surfaceContainerHigh, borderRadius: BorderRadius.circular(CodeawRadii.lg)),
+            child: Text(
+              '⏰ ${wakeup['label'] ?? '排程'}${m.queued && m.dequeued == null ? ' · 排隊中' : ''}',
+              style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant),
+            ),
+          ),
+        ),
+      );
+    }
     final badges = <String>[
       if (m.sourceSessionId != null) '來自 ${m.sourceSessionId!.split(':').first} 對話',
       if (m.steered) '插入回合中',

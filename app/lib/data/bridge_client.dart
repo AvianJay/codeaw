@@ -9,6 +9,7 @@ import 'package:web_socket_channel/web_socket_channel.dart';
 import '../acp/jsonrpc.dart';
 import 'bridge_socket.dart';
 import 'bridge_frame.dart';
+import 'companion.dart';
 import 'host.dart';
 import 'models.dart';
 import 'upload_progress.dart';
@@ -101,6 +102,9 @@ class BridgeClient extends ChangeNotifier {
   List<AgentInfo> agents = const [];
   String? bridgeHost;
   bool supportsProjectless = false;
+
+  /// The bridge's built-in companion, when the bridge has one.
+  CompanionBrief? companion;
 
   /// The bridge can branch a chat from an edited, already sent message.
   bool supportsPromptEditing = false;
@@ -254,6 +258,7 @@ class BridgeClient extends ChangeNotifier {
             .toList();
         bridgeHost = meta?['host'] as String?;
         supportsProjectless = meta?['projectless'] == true;
+        companion = CompanionBrief.fromJson(meta?['companion']);
         supportsPromptEditing = meta?['editPrompts'] == true;
         supportsFileArchives = meta?['fileArchives'] == true;
         final autoAcceptConfig = AutoAcceptConfig.fromJson(meta?['autoAccept']);

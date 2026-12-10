@@ -10,6 +10,7 @@ import { CpaUsageService } from "./cpa.js";
 import { codeawMeta } from "../session/types.js";
 import { agentAuthRequired } from "../backend/authentication.js";
 import { bridgeUpdateClientStatus, type BridgeUpdater } from "../updater.js";
+import type { CompanionService } from "../companion/service.js";
 
 const log = logger("client");
 
@@ -21,6 +22,7 @@ export interface FrontendDeps {
   terminals: TerminalManager;
   cpa?: CpaUsageService;
   bridgeUpdater?: BridgeUpdater;
+  companion?: CompanionService;
 }
 
 const passthrough = (params: unknown) => (params ?? {}) as Record<string, any>;
@@ -51,6 +53,11 @@ export class FrontendConnection implements ClientHandle {
       try { return await query; }
       catch (error) { throw acp.RequestError.invalidParams(undefined, error instanceof Error ? error.message : "CPA 查詢失敗"); }
     };
+    const companionCall = async <T>(run: (c: CompanionService) => T | Promise<T>): Promise<T> => {
+      if (!deps.companion) throw acp.RequestError.methodNotFound("_codeaw/companion");
+      try { return await run(deps.companion); }
+      catch (error) { throw acp.RequestError.invalidParams(undefined, error instanceof Error ? error.message : "Companion request failed"); }
+    };
     const bind = <T extends { client: acp.AgentContext }>(ctx: T): T => {
       this.ctx ??= ctx.client;
       return ctx;
@@ -79,6 +86,16 @@ export class FrontendConnection implements ClientHandle {
             ...codeaw,
             bridgeUpdate: bridgeUpdateClientStatus(deps.bridgeUpdater.getStatus()),
           } };
+        }
+        if (deps.companion) {
+          const meta = (response._meta ?? {}) as Record<string, unknown>;
+          const codeaw = (meta.codeaw ?? {}) as Record<string, unknown>;
+          const c = deps.companion;
+          response._meta = { ...meta, codeaw: { ...codeaw, companion: {
+            supported: true, enabled: c.enabled, configured: !!c.config.apiKey, agentId: "companion",
+            name: c.config.persona.name, ...(c.config.persona.petId ? { petId: c.config.persona.petId } : {}),
+            ...(c.homeSessionId() ? { homeSessionId: c.homeSessionId() } : {}),
+          } } };
         }
         return response;
       })
@@ -123,6 +140,37 @@ export class FrontendConnection implements ClientHandle {
       .onRequest("_codeaw/cpa/status", passthrough, () => cpa.status())
       .onRequest("_codeaw/cpa/configure", passthrough, (ctx) => cpaResult(Promise.resolve(cpa.configure(ctx.params))))
       .onRequest("_codeaw/cpa/forget", passthrough, () => cpa.forget())
+      .onRequest("_codeaw/companion/get", passthrough, () => companionCall((c) => ({ ...c.info(), pets: c.pets() })))
+      .onRequest("_codeaw/companion/configure", passthrough, (ctx) => companionCall((c) => ({ ...c.configure(ctx.params.settings ?? {}), pets: c.pets() })))
+      .onRequest("_codeaw/companion/home", passthrough, () => companionCall(async (c) => {
+        if (!c.enabled) throw new Error("Turn on the companion first");
+        return { sessionId: await c.ensureHome() };
+      }))
+      .onRequest("_codeaw/companion/pets", passthrough, () => companionCall((c) => ({ pets: c.pets() })))
+      .onRequest("_codeaw/companion/memory/list", passthrough, () => companionCall((c) => ({ profile: c.memory.profile(), memories: c.memory.list() })))
+      .onRequest("_codeaw/companion/memory/read", passthrough, (ctx) => companionCall((c) => {
+        const found = c.memory.read(String(ctx.params.name ?? ""));
+        if (!found) throw new Error("No such memory");
+        return found;
+      }))
+      .onRequest("_codeaw/companion/memory/write", passthrough, (ctx) => companionCall((c) => ({ entry: c.memory.write({
+        name: String(ctx.params.name ?? ""), description: String(ctx.params.description ?? ""), type: ctx.params.type, body: String(ctx.params.body ?? ""),
+        when: typeof ctx.params.when === "string" && ctx.params.when ? ctx.params.when : undefined, source: "app" }) })))
+      .onRequest("_codeaw/companion/memory/delete", passthrough, (ctx) => companionCall((c) => ({ deleted: c.memory.delete(String(ctx.params.name ?? "")) })))
+      .onRequest("_codeaw/companion/profile/set", passthrough, (ctx) => companionCall((c) => { c.memory.setProfile(String(ctx.params.text ?? "")); return {}; }))
+      .onRequest("_codeaw/companion/schedules/list", passthrough, () => companionCall((c) => ({ schedules: c.scheduler.list() })))
+      .onRequest("_codeaw/companion/schedules/upsert", passthrough, (ctx) => companionCall((c) => ({ schedule: c.upsertSchedule(ctx.params.schedule ?? {}) })))
+      .onRequest("_codeaw/companion/schedules/enable", passthrough, (ctx) => companionCall((c) => ({ schedule: c.scheduler.setEnabled(String(ctx.params.id ?? ""), ctx.params.enabled === true) })))
+      .onRequest("_codeaw/companion/schedules/delete", passthrough, (ctx) => companionCall((c) => {
+        const id = String(ctx.params.id ?? "");
+        if (c.scheduler.get(id)?.builtin) throw new Error("Turn the briefing or check-ins off in the companion settings");
+        return { deleted: c.scheduler.remove(id) };
+      }))
+      .onRequest("_codeaw/companion/schedules/run", passthrough, (ctx) => companionCall(async (c) => {
+        const r = await c.scheduler.runNow(String(ctx.params.id ?? ""));
+        return { outcome: r.outcome, sessionId: r.sessionId, ...(r.error ? { error: r.error } : {}) };
+      }))
+      .onRequest("_codeaw/companion/activity", passthrough, (ctx) => companionCall((c) => ({ activity: c.scheduler.activity(Math.min(500, Number(ctx.params.limit) || 100)) })))
       .onRequest("_codeaw/agents/restart", passthrough, async (ctx) => {
         const agent = deps.registry.get(String(ctx.params.agentId));
         await agent.stop("restart requested");

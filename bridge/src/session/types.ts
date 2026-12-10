@@ -24,7 +24,9 @@ export type Card =
   | { kind: "files"; turnPromptId?: string; title?: string; files: CardFile[] }
   | { kind: "conversation"; sessionId: string; title: string }
   | { kind: "replies"; replies: string[] }
-  | { kind: "notice"; title?: string; message: string; urgent?: boolean };
+  | { kind: "notice"; title?: string; message: string; urgent?: boolean }
+  /** The companion's long-term memory changed after a turn (see "Companion" in docs/protocol.md). */
+  | { kind: "memory"; saved: Array<{ name: string; description: string }>; removed: string[] };
 
 /** Bridge-synthesized events, sent to clients as `_codeaw/event` (see docs/protocol.md). */
 export type CodeawEvent =
@@ -35,6 +37,8 @@ export type CodeawEvent =
   | { type: "elicitation_request"; requestId: string; request: acp.CreateElicitationRequest }
   | { type: "elicitation_resolved"; requestId: string; action: string; by?: string }
   | { type: "dequeued"; promptId: string; cancelled?: boolean; removed?: boolean }
+  /** A companion check-in ended with nothing to say: clients hide its wake-up message. */
+  | { type: "wakeup_silent"; promptId: string }
   | { type: "prompt_receipt"; promptId: string; status: "received" | "read" | "failed" }
   | { type: "error"; message: string; code?: number };
 

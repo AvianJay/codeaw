@@ -26,9 +26,15 @@ import '../sessions/delete_chat.dart';
 const _chatContentWidth = 960.0;
 
 class ChatPage extends StatefulWidget {
-  const ChatPage({super.key, required this.sessionId, this.cwd});
+  const ChatPage({super.key, required this.sessionId, this.cwd, this.appBarBuilder, this.emptyBuilder});
   final String sessionId;
   final String? cwd;
+
+  /// Replaces the chat's app bar (the companion screen has its own header).
+  final PreferredSizeWidget Function(BuildContext context, SessionController controller)? appBarBuilder;
+
+  /// Shown instead of "開始對話吧" while the chat is empty.
+  final WidgetBuilder? emptyBuilder;
 
   @override
   State<ChatPage> createState() => _ChatPageState();
@@ -137,7 +143,7 @@ class _ChatPageState extends State<ChatPage> {
                         onClose: () => _scaffold.currentState?.closeEndDrawer(),
                       ),
                     ),
-              appBar: AppBar(
+              appBar: widget.appBarBuilder?.call(context, c) ?? AppBar(
                 toolbarHeight: MediaQuery.sizeOf(context).height < 500 ? 44 : 56,
                 automaticallyImplyLeading: false,
                 leading: useWideLayout(context) ? null : BackButton(onPressed: _backToChats),
@@ -273,7 +279,7 @@ class _ChatPageState extends State<ChatPage> {
                                       _scaffold.currentState?.openEndDrawer();
                                     }
                                   },
-                            child: _TimelineList(controller: c),
+                            child: _TimelineList(controller: c, emptyBuilder: widget.emptyBuilder),
                           ),
                         ),
                         if (c.pending.isNotEmpty)
@@ -314,8 +320,9 @@ class _ChatPageState extends State<ChatPage> {
 }
 
 class _TimelineList extends StatelessWidget {
-  const _TimelineList({required this.controller});
+  const _TimelineList({required this.controller, this.emptyBuilder});
   final SessionController controller;
+  final WidgetBuilder? emptyBuilder;
 
   @override
   Widget build(BuildContext context) {
@@ -328,7 +335,7 @@ class _TimelineList extends StatelessWidget {
       return Center(
         child: controller.loading
             ? const CircularProgressIndicator()
-            : Column(
+            : emptyBuilder?.call(context) ?? Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   Icon(Icons.chat_bubble_outline_rounded, size: 36, color: scheme.outline.withValues(alpha: .6)),

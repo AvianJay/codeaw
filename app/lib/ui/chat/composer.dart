@@ -17,6 +17,7 @@ import '../../data/timeline.dart';
 import '../../data/upload_progress.dart';
 import '../../main.dart';
 import '../../util/image_clipboard.dart';
+import '../../util/recent_photos.dart';
 import '../common/adaptive.dart';
 import '../common/app_theme.dart';
 import '../common/auto_accept_sheet.dart';
@@ -143,6 +144,10 @@ class _ComposerState extends State<Composer> with WidgetsBindingObserver {
   late final _text = _ComposerTextController(() => c.draftMentions.keys);
   final _focus = FocusNode();
   final _images = <ClipboardImage>[];
+
+  /// The recent-photos strip (long-press "+") and the photos picked from it, by gallery id.
+  bool _showRecentPhotos = false;
+  final _recentPicked = <String, ClipboardImage>{};
   final _uploads = <_Upload>[];
   final _attachMenu = MenuController();
   final _highlightKey = GlobalKey();
@@ -219,6 +224,8 @@ class _ComposerState extends State<Composer> with WidgetsBindingObserver {
       _fileUpload = null;
       _images.clear();
       _uploads.clear();
+      _showRecentPhotos = false;
+      _recentPicked.clear();
       _closeMention();
       if (_attachMenu.isOpen) _attachMenu.close();
       _text.text = c.draft;
@@ -237,6 +244,50 @@ class _ComposerState extends State<Composer> with WidgetsBindingObserver {
     _highlight = 0;
     _updateMention();
     setState(() {});
+  }
+
+  /// Long-press on "+": a strip of the newest gallery photos, or the gallery picker where
+  /// the photos cannot be listed (web, desktop).
+  void _toggleRecentPhotos() {
+    if (!_supportsImages) return;
+    if (_attachMenu.isOpen) _attachMenu.close();
+    HapticFeedback.selectionClick();
+    if (!recentPhotosSupported) {
+      unawaited(_pickImages(ImageSource.gallery));
+      return;
+    }
+    _dismissKeyboard();
+    setState(() => _showRecentPhotos = !_showRecentPhotos);
+  }
+
+  Future<void> _toggleRecentPhoto(RecentPhoto photo) async {
+    final existing = _recentPicked[photo.id];
+    if (existing != null && _images.contains(existing)) {
+      setState(() {
+        _images.remove(existing);
+        _recentPicked.remove(photo.id);
+      });
+      return;
+    }
+    final target = c;
+    setState(() => _readingImages++);
+    try {
+      final bytes = await photo.forSending();
+      if (!mounted || !identical(c, target)) return;
+      if (bytes == null) {
+        _message('無法讀取這張照片');
+        return;
+      }
+      final image = ClipboardImage(bytes, 'image/jpeg');
+      setState(() {
+        _images.add(image);
+        _recentPicked[photo.id] = image;
+      });
+    } catch (_) {
+      if (mounted) _message('無法讀取這張照片');
+    } finally {
+      if (mounted && identical(c, target)) setState(() => _readingImages--);
+    }
   }
 
   Future<void> _pickImages(ImageSource source) async {
@@ -469,6 +520,8 @@ class _ComposerState extends State<Composer> with WidgetsBindingObserver {
     setState(() {
       _images.clear();
       _uploads.clear();
+      _showRecentPhotos = false;
+      _recentPicked.clear();
     });
   }
 
@@ -992,6 +1045,19 @@ class _ComposerState extends State<Composer> with WidgetsBindingObserver {
                         ],
                       ),
                     ),
+                  if (_showRecentPhotos && _supportsImages)
+                    _RecentPhotosStrip(
+                      selected: {
+                        for (final e in _recentPicked.entries)
+                          if (_images.contains(e.value)) e.key,
+                      },
+                      onPick: _toggleRecentPhoto,
+                      onClose: () => setState(() => _showRecentPhotos = false),
+                      onMore: () {
+                        setState(() => _showRecentPhotos = false);
+                        unawaited(_pickImages(ImageSource.gallery));
+                      },
+                    ),
                   Padding(
                     padding: const EdgeInsets.fromLTRB(4, 4, 10, 10),
                     child: Row(
@@ -1001,6 +1067,9 @@ class _ComposerState extends State<Composer> with WidgetsBindingObserver {
                           _AttachButton(
                             controller: _attachMenu,
                             actions: attachments,
+                            stripOpen: _showRecentPhotos,
+                            onLongPress: _supportsImages ? _toggleRecentPhotos : null,
+                            onCloseStrip: () => setState(() => _showRecentPhotos = false),
                           )
                         else
                           const SizedBox(width: 8),
@@ -1314,11 +1383,16 @@ class _AttachAction {
 
 /// "+" opens its menu above itself, leaving the text field and keyboard uncovered.
 class _AttachButton extends StatelessWidget {
-  const _AttachButton({required this.controller, required this.actions});
+  const _AttachButton({required this.controller, required this.actions, this.onLongPress, this.stripOpen = false, this.onCloseStrip});
   final MenuController controller;
 
   /// `null` separates groups.
   final List<_AttachAction?> actions;
+
+  /// Long-press: the recent-photos strip. While it is open, a tap closes it.
+  final VoidCallback? onLongPress;
+  final bool stripOpen;
+  final VoidCallback? onCloseStrip;
 
   @override
   Widget build(BuildContext context) {
@@ -1326,13 +1400,23 @@ class _AttachButton extends StatelessWidget {
       controller: controller,
       overlayBuilder: (context, info) =>
           _AttachMenu(info: info, controller: controller, actions: actions),
-      builder: (context, controller, _) => IconButton(
-        tooltip: '附加',
-        isSelected: controller.isOpen,
-        icon: const Icon(Icons.add_rounded),
-        selectedIcon: const Icon(Icons.close_rounded),
-        onPressed: () =>
-            controller.isOpen ? controller.close() : controller.open(),
+      builder: (context, controller, _) => TooltipTheme(
+        // A long press opens the photo strip, not the tooltip.
+        data: const TooltipThemeData(triggerMode: TooltipTriggerMode.manual),
+        child: GestureDetector(
+          onLongPress: onLongPress,
+          child: IconButton(
+            tooltip: '附加',
+            isSelected: controller.isOpen || stripOpen,
+            icon: const Icon(Icons.add_rounded),
+            selectedIcon: const Icon(Icons.close_rounded),
+            onPressed: () => stripOpen
+                ? onCloseStrip?.call()
+                : controller.isOpen
+                ? controller.close()
+                : controller.open(),
+          ),
+        ),
       ),
     );
   }
@@ -2079,4 +2163,107 @@ class _CustomModelDialogState extends State<_CustomModelDialog> {
       ),
     ],
   );
+}
+
+/// The newest gallery photos above the composer (long-press "+"). A tap attaches a
+/// photo, another tap removes it again.
+class _RecentPhotosStrip extends StatefulWidget {
+  const _RecentPhotosStrip({required this.selected, required this.onPick, required this.onClose, required this.onMore});
+  final Set<String> selected;
+  final Future<void> Function(RecentPhoto photo) onPick;
+  final VoidCallback onClose;
+  final VoidCallback onMore;
+
+  @override
+  State<_RecentPhotosStrip> createState() => _RecentPhotosStripState();
+}
+
+class _RecentPhotosStripState extends State<_RecentPhotosStrip> {
+  late Future<(RecentPhotosAccess, List<RecentPhoto>)> _load = loadRecentPhotos();
+  final _thumbs = <String, Future<Uint8List?>>{};
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    const height = 104.0;
+    return SizedBox(
+      height: height + 12,
+      child: FutureBuilder(
+        future: _load,
+        builder: (context, snap) {
+          final (access, photos) = snap.data ?? (RecentPhotosAccess.granted, const <RecentPhoto>[]);
+          Widget tile({required Widget child, VoidCallback? onTap, String? label}) => Padding(
+                padding: const EdgeInsets.only(right: 8),
+                child: Semantics(
+                  button: true,
+                  label: label,
+                  child: Material(
+                    color: scheme.surfaceContainerHigh,
+                    borderRadius: BorderRadius.circular(CodeawRadii.lg),
+                    clipBehavior: Clip.antiAlias,
+                    child: InkWell(onTap: onTap, child: SizedBox(width: height, height: height, child: child)),
+                  ),
+                ),
+              );
+          final children = <Widget>[
+            tile(label: '關閉', onTap: widget.onClose, child: Icon(Icons.close_rounded, color: scheme.onSurfaceVariant)),
+            if (snap.connectionState != ConnectionState.done)
+              tile(child: const Center(child: SizedBox.square(dimension: 22, child: CircularProgressIndicator(strokeWidth: 2)))),
+            if (snap.hasError || access == RecentPhotosAccess.denied)
+              tile(
+                label: '允許存取相簿',
+                onTap: () async {
+                  await openPhotoSettings();
+                  if (mounted) setState(() => _load = loadRecentPhotos());
+                },
+                child: Padding(
+                  padding: const EdgeInsets.all(8),
+                  child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
+                    Icon(Icons.photo_library_outlined, color: scheme.primary),
+                    const SizedBox(height: 4),
+                    Text('允許存取相簿', textAlign: TextAlign.center, style: TextStyle(fontSize: 11.5, color: scheme.onSurfaceVariant)),
+                  ]),
+                ),
+              ),
+            for (final photo in photos)
+              tile(
+                label: widget.selected.contains(photo.id) ? '已選的照片' : '照片',
+                onTap: () => widget.onPick(photo),
+                child: Stack(fit: StackFit.expand, children: [
+                  FutureBuilder(
+                    future: _thumbs[photo.id] ??= photo.thumbnail(),
+                    builder: (context, thumb) => thumb.data == null
+                        ? const SizedBox.shrink()
+                        : Image.memory(thumb.data!, fit: BoxFit.cover, gaplessPlayback: true),
+                  ),
+                  if (widget.selected.contains(photo.id)) ...[
+                    ColoredBox(color: scheme.primary.withValues(alpha: .25)),
+                    Positioned(
+                      right: 6,
+                      top: 6,
+                      child: Icon(Icons.check_circle_rounded, color: scheme.primary, shadows: const [Shadow(blurRadius: 4, color: Colors.black38)]),
+                    ),
+                  ],
+                ]),
+              ),
+            if (snap.connectionState == ConnectionState.done)
+              tile(
+                label: '更多照片',
+                onTap: widget.onMore,
+                child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
+                  Icon(Icons.photo_library_outlined, color: scheme.onSurfaceVariant),
+                  const SizedBox(height: 4),
+                  Text(access == RecentPhotosAccess.limited ? '選更多' : '所有照片', style: TextStyle(fontSize: 11.5, color: scheme.onSurfaceVariant)),
+                ]),
+              ),
+          ];
+          return ListView(
+            scrollDirection: Axis.horizontal,
+            padding: const EdgeInsets.fromLTRB(12, 8, 4, 4),
+            children: children,
+          );
+        },
+      ),
+    );
+  }
 }

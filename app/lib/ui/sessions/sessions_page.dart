@@ -11,6 +11,7 @@ import '../../main.dart';
 import '../common/adaptive.dart';
 import '../common/app_theme.dart';
 import '../common/widgets.dart';
+import '../companion/companion_card.dart';
 import 'host_sheet.dart';
 import 'new_session_sheet.dart';
 import 'delete_chat.dart';
@@ -85,8 +86,10 @@ class _SessionsPageState extends State<SessionsPage> {
       listenable: Listenable.merge([client, model]),
       builder: (context, _) {
         final scheme = Theme.of(context).colorScheme;
+        final home = AppScope.of(context).companionHome;
+        // The companion's main chat is pinned above the list.
         final all = model.sessions.where(
-          (s) => !client.isOnline || client.agent(s.agentId) != null,
+          (s) => (!client.isOnline || client.agent(s.agentId) != null) && s.id != home,
         );
         final visible = all
             .where(
@@ -330,6 +333,12 @@ class _SessionsPageState extends State<SessionsPage> {
                   physics: const AlwaysScrollableScrollPhysics(),
                   padding: EdgeInsets.only(bottom: widget.sidebar ? 16 : 96),
                   children: [
+                    if (_query.isEmpty && (_agentFilter == null || _agentFilter == client.companion?.agentId))
+                      CompanionCard(
+                        compact: widget.sidebar,
+                        selected: home != null && widget.selectedSessionId == home,
+                        onOpen: () => _navigate('/companion'),
+                      ),
                     if (visible.isEmpty)
                       Padding(
                         padding: const EdgeInsets.symmetric(

@@ -986,6 +986,64 @@ on its permission settings.
 Config: `mcp.enabled: false` turns the server off; `agents.<id>.mcp: false`
 keeps it from one agent; `mcp.instructions` (at most 4000 characters) adds text.
 
+## Companion
+
+The bridge can run an agent of its own, `companion` (transport `companion`), when the
+config has a `companion` section that is `enabled`. It is not written to `agents`; the
+bridge adds it to the agent list at startup and when `_codeaw/companion/configure`
+enables it. It answers ACP like any agent: `session/new`, `session/resume` (required,
+so chats reopen after a restart or idle stop), `session/set_config_option`
+(`model` from the gateway's `/v1/models`, `effort`, boolean `fast`), `session/set_mode`
+(`full`, `ask`), `session/close`, `session/prompt` and `session/cancel`. Each turn calls
+`POST <baseUrl>/responses` (OpenAI Responses API, streamed, `store: false`) in a tool
+loop. In `ask` mode shell, file-changing and non-read-only MCP tools go through
+`session/request_permission`, so bridge-side auto-accept applies.
+
+Its chats get the codeaw MCP server with the conversation tools and `ask_user`, whatever
+`mcp.conversations` says; companion chats are never targets of conversation tools.
+It also connects to the MCP servers of Claude Code (`~/.claude.json`, user level and the
+project matching the chat's cwd) unless `importClaudeMcp: false`, and to
+`companion.mcpServers`, minus `disabledMcpServers`. Images in tool results go to the
+model and are stored in the log as `codeaw-blob:` references (for every agent).
+
+`initialize._meta.codeaw.companion` is `{supported: true, enabled, configured, agentId,
+name, petId?, homeSessionId?}`. The home chat is the companion's own projectless chat;
+scheduled wake-ups run there unless the schedule names another chat.
+
+**Wake-ups.** Schedules live in `<dataDir>/companion/schedules.json` and run in the
+bridge, not in the agent. When one fires, the bridge starts a turn without any client:
+the logged user message is `⏰ <label>` with `_meta.codeaw.wakeup = {scheduleId, label,
+silentAllowed}`; the agent gets the schedule's prompt in `session/prompt._meta.codeaw.wakeup`.
+A busy chat queues reminders and skips check-ins (`silentAllowed`). A check-in that finds
+nothing to say returns `_meta.codeaw.silent: true`: the agent sends none of that turn's
+updates, the bridge appends `{type: "wakeup_silent", promptId}` and sends no turn-end push;
+clients hide that wake-up message. Missed runs less than 12 hours late (30 minutes for
+check-ins) run once when the bridge starts.
+
+**Memory.** `<dataDir>/companion/memory/` holds one Markdown file per fact (YAML front
+matter: name, description, type `user|feedback|project|reference|event`, `when` for
+dated events), `profile.md` and `journal/`. After a turn with user text the bridge may
+update memory and logs a `memory` card: `{kind: "memory", saved: [{name, description}],
+removed: [name]}`.
+
+| method | params | result |
+|---|---|---|
+| `_codeaw/companion/get` | – | settings without the key (`configured` says whether one is set), `mcpServers`, `pets` |
+| `_codeaw/companion/configure` | `{settings}` (any of `enabled`, `baseUrl`, `apiKey`, `model`, `effort`, `fast`, `utilityModel`, `mode`, `persona`, `briefing`, `checkins`, `quietHours` (null clears), `importClaudeMcp`, `disabledMcpServers`) | like `get`; written to `config.yaml` keeping comments |
+| `_codeaw/companion/home` | – | `{sessionId}` of the home chat, created on first use |
+| `_codeaw/companion/pets` | – | `{pets: [{id, displayName, description, mimeType, size}]}` from `$CODEX_HOME/pets` |
+| `_codeaw/companion/memory/list` | – | `{profile, memories}` |
+| `_codeaw/companion/memory/read` / `write` / `delete` | `{name}` / `{name, description, type, body, when?}` / `{name}` | entry and body / `{entry}` / `{deleted}` |
+| `_codeaw/companion/profile/set` | `{text}` | `{}` |
+| `_codeaw/companion/schedules/list` | – | `{schedules}` |
+| `_codeaw/companion/schedules/upsert` | `{schedule: {id?, label, prompt, kind: once\|daily\|weekly\|interval\|cron, at?, inMinutes?, time?, days?, everyMinutes?, from?, to?, cron?, silentAllowed?}}` | `{schedule}`; built-in briefing and check-ins change through `configure` |
+| `_codeaw/companion/schedules/enable` / `delete` / `run` | `{id, enabled}` / `{id}` / `{id}` | `{schedule}` / `{deleted}` / `{outcome, sessionId}` |
+| `_codeaw/companion/activity` | `{limit?}` | `{activity: [{at, scheduleId, label, status, sessionId?, promptId?, note?}]}`, newest first |
+
+`GET /api/companion/pet/<id>/sprite` (device auth) returns the pet's spritesheet: 8
+columns of 192×208 cells, rows in Codex's order (idle, run right, run left, wave, jump,
+failed, waiting, running, review).
+
 ## Extension methods (client → bridge requests)
 
 | method | params | result |
