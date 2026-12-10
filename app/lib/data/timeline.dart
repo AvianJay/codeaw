@@ -54,6 +54,9 @@ class MessageItem extends TimelineItem {
   String? promptId;
   String? replyTurnId;
   String? sourceSessionId;
+
+  /// A companion wake-up (`{scheduleId, label, silentAllowed}`): the bridge sent this, not the user.
+  Map<String, dynamic>? wakeup;
   bool queued = false;
   bool steered = false;
   String? receipt;
@@ -750,6 +753,7 @@ class Timeline extends ChangeNotifier {
                 'promptId': m.promptId,
                 if (m.replyTurnId != null) 'replyTurnId': m.replyTurnId,
                 if (m.sourceSessionId != null) 'sourceSessionId': m.sourceSessionId,
+                if (m.wakeup != null) 'wakeup': m.wakeup,
                 'queued': m.queued,
                 'steered': m.steered,
                 'receipt': m.receipt,
@@ -872,6 +876,7 @@ class Timeline extends ChangeNotifier {
                 ..promptId = j['promptId'] as String?
                 ..replyTurnId = j['replyTurnId'] as String?
                 ..sourceSessionId = j['sourceSessionId'] as String?
+                ..wakeup = (j['wakeup'] as Map?)?.cast<String, dynamic>()
                 ..queued = j['queued'] == true
                 ..steered = j['steered'] == true
                 ..receipt = j['receipt'] as String?
@@ -1175,6 +1180,7 @@ class Timeline extends ChangeNotifier {
           item.promptId ??= codeaw['promptId'] as String?;
           item.replyTurnId ??= codeaw['turnPromptId'] as String?;
           item.sourceSessionId ??= codeaw['sourceSessionId'] as String?;
+          item.wakeup ??= (codeaw['wakeup'] as Map?)?.cast<String, dynamic>();
           if (codeaw['queued'] is bool) item.queued = codeaw['queued'] as bool;
           if (codeaw['steered'] is bool) item.steered = codeaw['steered'] as bool;
           if (codeaw['receipt'] == 'read') item.receipt = 'read';
@@ -1350,6 +1356,10 @@ class Timeline extends ChangeNotifier {
           (_detachedPromptEvents['${e['promptId']}'] ??= []).add(e);
           _snapshotChanged = true;
         }
+      case 'wakeup_silent':
+        // A companion check-in with nothing to say: its wake-up line is not shown either.
+        final item = _byKey['user_message_chunk:u-${e['promptId']}'];
+        if (item is MessageItem && items.remove(item)) _structureChanged = _snapshotChanged = true;
       case 'prompt_receipt':
         final mid = 'u-${e['promptId']}';
         final item = _byKey['user_message_chunk:$mid'];

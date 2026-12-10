@@ -51,6 +51,8 @@ interface TokenEntry {
   sessionId?: string;
   /** Who presented this token, as named in its `initialize`. */
   client?: string;
+  /** This chat also gets the conversation tools (and ask_user), whatever `mcp.conversations` says. */
+  conversations?: boolean;
 }
 
 /**
@@ -136,9 +138,9 @@ export class McpServer {
   }
 
   /** Credentials for a chat the agent has not named yet; `bind` them once it has. */
-  issue(): string {
+  issue(opts: { conversations?: boolean } = {}): string {
     const token = crypto.randomBytes(32).toString("hex");
-    this.tokens.set(token, {});
+    this.tokens.set(token, opts.conversations ? { conversations: true } : {});
     return token;
   }
 
@@ -152,10 +154,16 @@ export class McpServer {
   }
 
   /** The chat's token, the same one every time it is reopened while the bridge runs. */
-  tokenFor(sessionId: string): string {
+  tokenFor(sessionId: string, opts: { conversations?: boolean } = {}): string {
     let token = this.bySession.get(sessionId);
-    if (!token) this.bind(token = this.issue(), sessionId);
+    if (!token) this.bind(token = this.issue(opts), sessionId);
     return token;
+  }
+
+  /** The tools a token sees on a profile: the companion's chats also get the conversation tools. */
+  private toolsFor(entry: TokenEntry, profile: Profile): McpTool[] {
+    if (!entry.conversations || profile.name !== MCP_SERVER_NAME || this.opts.conversations) return profile.tools;
+    return [...profile.tools, ...CONVERSATION_TOOLS];
   }
 
   /** The MCP client that connected for a chat, e.g. `claude-code`; undefined while none has. */
@@ -275,7 +283,7 @@ export class McpServer {
         return {};
       case "tools/list":
         return {
-          tools: profile.tools.map((tool, index) => ({
+          tools: this.toolsFor(entry, profile).map((tool, index) => ({
             name: tool.name,
             title: tool.title,
             description: index === 0 && profile.noted ? this.withNote(tool.description, entry.client) : tool.description,
@@ -284,7 +292,7 @@ export class McpServer {
           })),
         };
       case "tools/call": {
-        const tool = profile.tools.find((candidate) => candidate.name === params?.name);
+        const tool = this.toolsFor(entry, profile).find((candidate) => candidate.name === params?.name);
         if (!tool) throw new RpcError(INVALID_PARAMS, `Unknown tool: ${String(params?.name)}`);
         const args = params.arguments ?? {};
         if (typeof args !== "object" || Array.isArray(args)) throw new RpcError(INVALID_PARAMS, "arguments must be an object");

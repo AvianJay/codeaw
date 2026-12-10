@@ -29,6 +29,8 @@ import { promisify } from "node:util";
 import { listenPrivateHttp, type PrivateHttpListener } from "./remote-desktop/private-http.js";
 import type { BridgeUpdater } from "./updater.js";
 import { McpServer } from "./mcp/server.js";
+import { CompanionService } from "./companion/service.js";
+import { COMPANION_AGENT_ID } from "./companion/backend.js";
 
 const log = logger("bridge");
 
@@ -60,6 +62,7 @@ export interface Bridge {
   webRoot?: string;
   manager: SessionManager;
   registry: AgentRegistry;
+  companion: CompanionService;
   devices: DeviceStore;
   notifier: PushNotifier;
   /** Addresses actually listening, e.g. ["127.0.0.1:7860", "100.64.0.10:7860"]. */
@@ -79,8 +82,13 @@ export async function startBridge(loaded: LoadedConfig, opts: BridgeOptions = {}
   const devices = new DeviceStore(home);
   // The registry and the manager reference each other through the handler interface.
   let manager!: SessionManager;
+  const companion = new CompanionService(loaded, os.hostname(), opts.fetchImpl);
+  // The companion runs inside the bridge; it is never written to `agents` in the config.
+  const agentConfigs = CompanionService.wanted(loaded) && !config.agents[COMPANION_AGENT_ID]
+    ? { ...config.agents, [COMPANION_AGENT_ID]: companion.agentConfig() }
+    : config.agents;
   const registry = new AgentRegistry(
-    config.agents,
+    agentConfigs,
     {
       onUpdate: (a, p) => manager.onUpdate(a, p),
       onPermission: (a, p, s) => manager.onPermission(a, p, s),
@@ -93,7 +101,9 @@ export async function startBridge(loaded: LoadedConfig, opts: BridgeOptions = {}
     },
     dataDir,
     opts.agentStartTimeoutMs,
+    { companion: (id, _cfg, handlers) => companion.createBackend(id, handlers) },
   );
+  companion.registry = registry;
   const autoAccept = new AutoAcceptStore(dataDir, baseAutoAcceptFromConfig(config));
   manager = new SessionManager(registry, store, {
     idleSessionCloseMs: config.idleSessionCloseMinutes * 60_000,
@@ -123,6 +133,8 @@ export async function startBridge(loaded: LoadedConfig, opts: BridgeOptions = {}
     catch (err) { log.warn(`agents will not get codeaw tools: ${(err as Error).message}`); mcp = undefined; }
   }
   manager.start();
+  companion.manager = manager;
+  if (CompanionService.wanted(loaded)) companion.start();
   const uploads = new UploadStore(dataDir);
   uploads.prune();
   const pruneUploads = setInterval(() => uploads.prune(), 12 * 60 * 60_000);
@@ -132,7 +144,7 @@ export async function startBridge(loaded: LoadedConfig, opts: BridgeOptions = {}
   const terminals = new TerminalManager(guard);
   const desktop = new DesktopManager({ devices, enabled: () => config.remoteDesktop.enabled,
     backendFactory: opts.desktopBackendFactory, ...(opts.desktopBackendFactory ? { available: () => true } : {}) });
-  const handlers = createHttpHandlers({ manager, registry, guard, notifier, terminals, cpa, devices, store, uploads, hostName: os.hostname(), webRoot, desktop, bridgeUpdater: opts.updater });
+  const handlers = createHttpHandlers({ manager, registry, guard, notifier, terminals, cpa, devices, store, uploads, hostName: os.hostname(), webRoot, desktop, bridgeUpdater: opts.updater, companion });
 
   const servers = new Map<string, PrivateHttpListener>();
   const draining = new Set<PrivateHttpListener>();
@@ -179,6 +191,7 @@ export async function startBridge(loaded: LoadedConfig, opts: BridgeOptions = {}
       server.closeAllConnections?.();
       server.close(() => resolve());
     })));
+    await companion.stop();
     await manager.shutdown();
     await registry.stopAll();
     await mcp?.stop();
@@ -260,6 +273,7 @@ export async function startBridge(loaded: LoadedConfig, opts: BridgeOptions = {}
     webRoot,
     manager,
     registry,
+    companion,
     devices,
     notifier,
     addresses: () => (gateway ? wanted() : [...servers.keys()]).map((h) => `${h}:${port}`),

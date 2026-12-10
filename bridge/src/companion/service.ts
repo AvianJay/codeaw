@@ -1,0 +1,338 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import YAML from "yaml";
+import type * as acp from "@agentclientprotocol/sdk";
+import { CompanionSchema, ConfigSchema, loadConfig, type AgentConfig, type CompanionConfig, type LoadedConfig } from "../config.js";
+import type { AgentHandlers } from "../backend/agent-process.js";
+import type { AgentRegistry } from "../backend/registry.js";
+import type { SessionManager } from "../session/manager.js";
+import { logger } from "../util/log.js";
+import { readJson, writeFileAtomic } from "../util/paths.js";
+import { COMPANION_AGENT_ID, CompanionBackend } from "./backend.js";
+import { ResponsesClient } from "./llm.js";
+import { McpHub } from "./mcp-client.js";
+import { MemoryStore, MEMORY_TYPES } from "./memory.js";
+import { memoryExtractionPrompt } from "./prompt.js";
+import { Scheduler, type FireResult, type Schedule, type ScheduleInput } from "./scheduler.js";
+import { localNow, stopAllJobs } from "./tools.js";
+
+const log = logger("companion");
+const MODELS_TTL_MS = 10 * 60_000;
+
+export const BRIEFING_PROMPT = `Daily briefing. Prepare the user's morning message:
+1. Check the "Coming up" list and memory_search for today's and this week's deadlines, exams and appointments.
+2. Check schedule_list for reminders due today, and whether any delegated coding chats (list_conversations / follow_conversation) finished or are waiting for the user.
+3. If you can search the web, add anything clearly relevant to the user's plans (weather for an outdoor plan, an announcement they follow). Skip news otherwise.
+Then send one short good-morning message: what is due today, what is coming soon, what needs their decision, and at most three suggestions. Leave out empty sections.`;
+
+export const CHECKIN_PROMPT = `Routine check-in. Look at the "Coming up" list, pending follow-ups you promised, your schedules, and any delegated chats that may have finished or are waiting.
+If something deserves the user's attention right now (a deadline within about a day they may not be ready for, a finished or failed task, something they asked you to watch), send a brief message about it.
+Otherwise stay silent.`;
+
+export interface CompanionPet { id: string; displayName: string; description: string; mimeType: string; size: number }
+
+/** What the app may see of the companion's settings; the API key itself never leaves the PC. */
+export interface CompanionInfo {
+  enabled: boolean;
+  configured: boolean;
+  agentId: string;
+  homeSessionId?: string;
+  baseUrl: string;
+  model: string;
+  effort: string;
+  fast: boolean;
+  utilityModel?: string;
+  mode: "full" | "ask";
+  persona: CompanionConfig["persona"];
+  briefing: CompanionConfig["briefing"];
+  checkins: CompanionConfig["checkins"];
+  quietHours?: { from: string; to: string };
+  importClaudeMcp: boolean;
+  disabledMcpServers: string[];
+  mcpServers: Array<{ name: string; source: string }>;
+}
+
+function codexHome(): string {
+  return process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
+}
+
+function today(d = new Date()): string {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+/**
+ * The built-in companion: its settings, memory, schedules and MCP connections, shared by
+ * every companion chat. The chat loop itself is `CompanionBackend`.
+ */
+export class CompanionService {
+  readonly root: string;
+  readonly memory: MemoryStore;
+  readonly scheduler: Scheduler;
+  readonly hub: McpHub;
+  readonly fetchImpl: typeof fetch;
+  manager?: SessionManager;
+  registry?: AgentRegistry;
+  backend?: CompanionBackend;
+  private modelCache?: { at: number; key: string; models: string[] };
+  private clientCache?: { key: string; client: ResponsesClient };
+  private readonly stateFile: string;
+  private creatingHome?: Promise<string>;
+
+  constructor(private loaded: LoadedConfig, readonly hostName = os.hostname(), fetchImpl?: typeof fetch) {
+    this.fetchImpl = fetchImpl ?? fetch;
+    this.root = path.join(loaded.dataDir, "companion");
+    this.stateFile = path.join(this.root, "state.json");
+    this.memory = new MemoryStore(this.root);
+    // MCP servers are local or the user's own; the model gateway's fetch (faked in tests) is not for them.
+    this.hub = new McpHub();
+    this.scheduler = new Scheduler({ dir: this.root, fire: (s) => this.fire(s), quietHours: () => this.config.quietHours });
+  }
+
+  /** Whether the config has a companion section (the agent then appears in the app). */
+  static wanted(loaded: LoadedConfig): boolean {
+    return !!loaded.config.companion && loaded.config.companion.enabled;
+  }
+
+  get config(): CompanionConfig {
+    return this.loaded.config.companion ?? CompanionSchema.parse({});
+  }
+
+  agentConfig(): AgentConfig {
+    return { name: this.config.persona.name, command: "builtin:companion", args: [], env: {}, enabled: true, transport: "companion" };
+  }
+
+  createBackend(id: string, handlers: AgentHandlers): CompanionBackend {
+    this.backend = new CompanionBackend(id, this.agentConfig(), handlers, this);
+    return this.backend;
+  }
+
+  client(): ResponsesClient {
+    const cfg = this.config;
+    if (!cfg.apiKey) throw new Error("The companion has no API key");
+    const key = `${cfg.baseUrl}\u0000${cfg.apiKey}`;
+    if (this.clientCache?.key !== key) this.clientCache = { key, client: new ResponsesClient({ baseUrl: cfg.baseUrl, apiKey: cfg.apiKey, fetchImpl: this.fetchImpl }) };
+    return this.clientCache.client;
+  }
+
+  async models(): Promise<string[]> {
+    const key = `${this.config.baseUrl}\u0000${this.config.apiKey ?? ""}`;
+    if (this.modelCache && this.modelCache.key === key && Date.now() - this.modelCache.at < MODELS_TTL_MS) return this.modelCache.models;
+    try {
+      const models = await this.client().models(AbortSignal.timeout(15_000));
+      this.modelCache = { at: Date.now(), key, models };
+      return models;
+    } catch (error) {
+      if (this.modelCache?.key === key) return this.modelCache.models;
+      throw error;
+    }
+  }
+
+  // ───────────────────────────── home chat ─────────────────────────────
+
+  private state(): { homeSessionId?: string } {
+    return readJson<{ homeSessionId?: string }>(this.stateFile, {});
+  }
+
+  homeSessionId(): string | undefined {
+    const id = this.config.homeSessionId ?? this.state().homeSessionId;
+    return id && this.backend?.hasChat(id.slice(COMPANION_AGENT_ID.length + 1)) ? id : undefined;
+  }
+
+  homeBackendId(): string | undefined {
+    return this.homeSessionId()?.slice(COMPANION_AGENT_ID.length + 1);
+  }
+
+  /** The companion's main chat, created on first use. */
+  ensureHome(): Promise<string> {
+    const existing = this.homeSessionId();
+    if (existing && this.manager?.hasSession(existing)) return Promise.resolve(existing);
+    this.creatingHome ??= (async () => {
+      if (!this.manager) throw new Error("The bridge is still starting");
+      const created = await this.manager.newSession(undefined, { cwd: "", mcpServers: [], _meta: { codeaw: { agentId: COMPANION_AGENT_ID, projectless: true } } } as acp.NewSessionRequest);
+      const id = created.sessionId;
+      fs.mkdirSync(this.root, { recursive: true });
+      writeFileAtomic(this.stateFile, JSON.stringify({ ...this.state(), homeSessionId: id }));
+      return id;
+    })().finally(() => { this.creatingHome = undefined; });
+    return this.creatingHome;
+  }
+
+  // ───────────────────────────── schedules ─────────────────────────────
+
+  syncBuiltins(): void {
+    const cfg = this.config;
+    this.scheduler.syncBuiltin("briefing", cfg.briefing.enabled ? { label: "每日簡報", prompt: BRIEFING_PROMPT, kind: "daily", time: cfg.briefing.time } : undefined);
+    this.scheduler.syncBuiltin("checkin", cfg.checkins.enabled ? {
+      label: "例行關心", prompt: CHECKIN_PROMPT, kind: "interval", everyMinutes: Math.round(cfg.checkins.everyHours * 60),
+      from: cfg.checkins.from, to: cfg.checkins.to, silentAllowed: true,
+    } : undefined);
+  }
+
+  /** Called by the scheduler: starts (or queues) a wake-up turn in the target chat. */
+  private async fire(s: Schedule): Promise<FireResult> {
+    if (!this.config.apiKey || !this.manager) return { outcome: "failed", error: "The companion is not configured" };
+    const sessionId = s.sessionId ?? await this.ensureHome();
+    const started = await this.manager.startBridgeTurn(sessionId, `⏰ ${s.label}`, {
+      wakeup: { scheduleId: s.id, label: s.label, prompt: s.prompt, silentAllowed: s.silentAllowed },
+    }, { queueIfBusy: !s.silentAllowed });
+    if (started.outcome === "busy") return { outcome: "busy", sessionId };
+    const done = started.done.then((r) => {
+      if (r.stopReason === "cancelled") return "cancelled" as const;
+      return (r._meta as any)?.codeaw?.silent ? "silent" as const : "ok" as const;
+    }, () => "failed" as const);
+    return { outcome: started.outcome, sessionId, promptId: started.promptId, done };
+  }
+
+  schedulesChanged(): void { /* clients re-read schedules when they show them */ }
+
+  upcomingText(): string {
+    const lines = this.memory.upcoming(today()).map((e) => `- ${e.when}: ${e.description} (${e.name})`);
+    const now = Date.now();
+    const soon = this.scheduler.list().filter((s) => s.enabled && !s.builtin && s.nextRun && new Date(s.nextRun).getTime() - now < 7 * 86_400_000)
+      .sort((a, b) => (a.nextRun ?? "").localeCompare(b.nextRun ?? "")).slice(0, 15)
+      .map((s) => `- ${s.nextRun}: your wake-up "${s.label}" (${s.id})`);
+    return [...lines, ...soon].join("\n");
+  }
+
+  // ───────────────────────────── memory after a turn ─────────────────────────────
+
+  async afterTurn(backendId: string, userText: string, answer: string, written: Set<string>, model: string): Promise<void> {
+    if (!userText.trim() || !this.backend) return;
+    const sessionId = `${COMPANION_AGENT_ID}:${backendId}`;
+    try {
+      const raw = await this.backend.utility(model, memoryExtractionPrompt(this.memory.index(), localNow()),
+        `User:\n${userText.slice(0, 6000)}\n\nAssistant:\n${answer.slice(0, 6000)}\n\nMemories the assistant already saved this turn: ${[...written].join(", ") || "none"}`);
+      const json = raw.slice(raw.indexOf("{"), raw.lastIndexOf("}") + 1);
+      if (!json) return;
+      const ops = (JSON.parse(json)?.ops ?? []) as any[];
+      const saved: Array<{ name: string; description: string }> = [];
+      const removed: string[] = [];
+      for (const op of ops.slice(0, 6)) {
+        if (op?.op === "write" && typeof op.name === "string" && typeof op.body === "string" && !written.has(op.name)) {
+          const entry = this.memory.write({ name: op.name, description: String(op.description ?? ""), type: MEMORY_TYPES.includes(op.type) ? op.type : "user",
+            body: op.body, when: typeof op.when === "string" && op.when ? op.when : undefined, source: sessionId });
+          saved.push({ name: entry.name, description: entry.description });
+        } else if (op?.op === "delete" && typeof op.name === "string" && this.memory.delete(op.name)) removed.push(op.name);
+      }
+      for (const name of written) {
+        const m = this.memory.read(name);
+        if (m && !saved.some((s) => s.name === name)) saved.push({ name, description: m.entry.description });
+      }
+      if ((saved.length || removed.length) && this.manager?.hasSession(sessionId)) this.manager.showCard(sessionId, { kind: "memory", saved, removed });
+    } catch (error) {
+      log.warn(`memory update failed: ${(error as Error).message}`);
+    }
+  }
+
+  // ───────────────────────────── settings for the app ─────────────────────────────
+
+  mcpServerNames(): Array<{ name: string; source: string }> {
+    const out = new Map<string, string>();
+    if (this.config.importClaudeMcp) {
+      try {
+        const data = JSON.parse(fs.readFileSync(path.join(process.env.CLAUDE_CONFIG_DIR ?? os.homedir(), ".claude.json"), "utf8"));
+        for (const name of Object.keys(data?.mcpServers ?? {})) out.set(name, "claude");
+      } catch { /* no Claude config */ }
+    }
+    for (const name of Object.keys(this.config.mcpServers)) out.set(name, "config");
+    return [...out.entries()].map(([name, source]) => ({ name, source }));
+  }
+
+  info(): CompanionInfo {
+    const c = this.config;
+    return {
+      enabled: !!this.loaded.config.companion?.enabled, configured: !!c.apiKey, agentId: COMPANION_AGENT_ID, homeSessionId: this.homeSessionId(),
+      baseUrl: c.baseUrl, model: c.model, effort: c.effort, fast: c.fast, ...(c.utilityModel ? { utilityModel: c.utilityModel } : {}), mode: c.mode,
+      persona: c.persona, briefing: c.briefing, checkins: c.checkins, ...(c.quietHours ? { quietHours: c.quietHours } : {}),
+      importClaudeMcp: c.importClaudeMcp, disabledMcpServers: c.disabledMcpServers, mcpServers: this.mcpServerNames(),
+    };
+  }
+
+  /** Writes the given settings into the config file (keeping its comments) and applies them. */
+  configure(patch: Record<string, any>): CompanionInfo {
+    const allowed = ["enabled", "baseUrl", "apiKey", "model", "effort", "fast", "utilityModel", "mode", "persona", "briefing", "checkins", "quietHours", "importClaudeMcp", "disabledMcpServers"];
+    const original = fs.readFileSync(this.loaded.file, "utf8");
+    const doc = YAML.parseDocument(original);
+    if (doc.errors.length) throw new Error("The bridge config contains invalid YAML");
+    if (!doc.has("companion")) doc.set("companion", doc.createNode({ enabled: true }));
+    for (const [key, value] of Object.entries(patch ?? {})) {
+      if (!allowed.includes(key)) throw new Error(`Unknown companion setting ${key}`);
+      if (key === "apiKey" && (value === "" || value === undefined)) continue;
+      if (value === null) { doc.deleteIn(["companion", key]); continue; }
+      if (key === "persona" || key === "briefing" || key === "checkins") {
+        for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+          if (v === null) doc.deleteIn(["companion", key, k]);
+          else doc.setIn(["companion", key, k], v);
+        }
+      } else doc.setIn(["companion", key], value);
+    }
+    const parsed = ConfigSchema.safeParse(doc.toJSON());
+    if (!parsed.success) {
+      const issue = parsed.error.issues[0];
+      throw new Error(`Invalid companion setting ${issue.path.join(".")}: ${issue.message}`);
+    }
+    writeFileAtomic(this.loaded.file, doc.toString());
+    const previousModelKey = `${this.config.baseUrl}${this.config.apiKey}`;
+    this.loaded = loadConfig(this.loaded.file);
+    if (`${this.config.baseUrl}${this.config.apiKey}` !== previousModelKey) this.modelCache = undefined;
+    if (this.loaded.config.companion?.enabled) {
+      this.registry?.ensure(COMPANION_AGENT_ID, (handlers) => this.createBackend(COMPANION_AGENT_ID, handlers));
+      this.start();
+    } else this.scheduler.stop();
+    this.syncBuiltins();
+    return this.info();
+  }
+
+  /** Keeps `loaded` current when the bridge reloads its config elsewhere. */
+  setLoaded(loaded: LoadedConfig): void { this.loaded = loaded; }
+
+  pets(): CompanionPet[] {
+    const dir = path.join(codexHome(), "pets");
+    let names: string[] = [];
+    try { names = fs.readdirSync(dir); } catch { return []; }
+    const pets: CompanionPet[] = [];
+    for (const name of names) {
+      const file = this.petFile(name);
+      if (!file) continue;
+      const manifest = readJson<any>(path.join(dir, name, "pet.json"), {});
+      pets.push({ id: name, displayName: String(manifest.displayName || manifest.id || name).slice(0, 80), description: String(manifest.description ?? "").slice(0, 300),
+        mimeType: file.endsWith(".png") ? "image/png" : "image/webp", size: fs.statSync(file).size });
+    }
+    return pets;
+  }
+
+  /** The spritesheet of a Codex pet, only from inside that pet's folder. */
+  petFile(id: string): string | undefined {
+    if (!/^[A-Za-z0-9._-]{1,100}$/.test(id) || id.startsWith(".")) return undefined;
+    const dir = path.join(codexHome(), "pets", id);
+    const manifest = readJson<any>(path.join(dir, "pet.json"), undefined);
+    if (!manifest) return undefined;
+    const rel = typeof manifest.spritesheetPath === "string" && manifest.spritesheetPath.trim() ? manifest.spritesheetPath.trim() : "spritesheet.webp";
+    const file = path.resolve(dir, rel);
+    if (!file.startsWith(path.resolve(dir) + path.sep) || !/\.(webp|png)$/i.test(file)) return undefined;
+    try { return fs.statSync(file).isFile() ? file : undefined; } catch { return undefined; }
+  }
+
+  start(): void {
+    fs.mkdirSync(this.root, { recursive: true });
+    this.syncBuiltins();
+    this.scheduler.start();
+  }
+
+  /** Whether the companion is turned on in the config. */
+  get enabled(): boolean { return !!this.loaded.config.companion?.enabled; }
+
+  async stop(): Promise<void> {
+    this.scheduler.stop();
+    stopAllJobs();
+    await this.hub.closeAll();
+  }
+
+  // Schedule helpers for the app.
+  upsertSchedule(input: ScheduleInput): Schedule {
+    const existing = input.id ? this.scheduler.get(input.id) : undefined;
+    if (existing?.builtin) throw new Error("Change the briefing and check-ins in the companion settings");
+    return this.scheduler.upsert(input, "user");
+  }
+}

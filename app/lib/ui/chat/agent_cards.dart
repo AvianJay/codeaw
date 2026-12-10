@@ -25,6 +25,7 @@ class AgentCardView extends StatelessWidget {
           onTap: () => context.push(Uri(path: '/session', queryParameters: {'id': item.card['sessionId'] as String}).toString()),
         ),
         'notice' => _NoticeCard(item),
+        'memory' => _MemoryCard(item),
         // Quick replies sit above the composer; other kinds come from a newer bridge.
         _ => const SizedBox.shrink(),
       };
@@ -246,6 +247,36 @@ class SuggestedReplies extends StatelessWidget {
               ),
           ]),
         ),
+      ),
+    );
+  }
+}
+
+/// The companion's long-term memory changed after a turn.
+class _MemoryCard extends StatelessWidget {
+  const _MemoryCard(this.item);
+  final CardItem item;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final saved = ((item.card['saved'] as List?) ?? const []).whereType<Map>().map((m) => '${m['description'] ?? m['name']}').where((t) => t.isNotEmpty).toList();
+    final removed = ((item.card['removed'] as List?) ?? const []).length;
+    if (saved.isEmpty && removed == 0) return const SizedBox.shrink();
+    final text = [
+      if (saved.isNotEmpty) '已記住：${saved.join('、')}',
+      if (removed > 0) '忘記了 $removed 件事',
+    ].join(' · ');
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 2, 16, 6),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(CodeawRadii.sm),
+        onTap: () => context.push('/companion/manage?tab=memory'),
+        child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Icon(Icons.psychology_alt_outlined, size: 16, color: scheme.outline),
+          const SizedBox(width: 6),
+          Expanded(child: Text(text, maxLines: 3, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 12.5, color: scheme.outline))),
+        ]),
       ),
     );
   }

@@ -261,6 +261,24 @@ class _SettingsPageState extends State<SettingsPage> {
                           ),
                       ]),
                     ],
+                    if (client.companion case final companion?) ...[
+                      const _Section('夥伴'),
+                      _Group([
+                        ListTile(
+                          leading: const Icon(Icons.pets_outlined),
+                          title: Text(companion.enabled ? companion.name : '開啟夥伴'),
+                          subtitle: Text(
+                            !companion.enabled
+                                ? '住在電腦上的 AI 夥伴：記得你的事、主動提醒、操作電腦'
+                                : companion.configured
+                                ? '角色、模型、主動提醒、MCP 工具'
+                                : '還需要 API key',
+                          ),
+                          trailing: const Icon(Icons.chevron_right_rounded),
+                          onTap: () => context.push(companion.enabled && companion.configured ? '/companion/manage?tab=settings' : '/companion'),
+                        ),
+                      ]),
+                    ],
                     if (client.supportsAutoAccept) ...[
                       const _Section('自動接受（Bridge）'),
                       _Group([

@@ -242,6 +242,8 @@ class AgentAvatar extends StatelessWidget {
           ? Text(
               id == 'omp'
                   ? 'π'
+                  : id == 'companion'
+                  ? '🐱'
                   : text.isEmpty
                   ? '?'
                   : text.characters.first.toUpperCase(),

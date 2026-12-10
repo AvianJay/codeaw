@@ -8,6 +8,8 @@ import 'package:go_router/go_router.dart';
 import 'app_state.dart';
 import 'data/host.dart';
 import 'ui/chat/chat_page.dart';
+import 'ui/companion/companion_manage.dart';
+import 'ui/companion/companion_page.dart';
 import 'ui/common/app_theme.dart';
 import 'ui/common/launch_splash.dart';
 import 'ui/files/file_view_page.dart';
@@ -30,9 +32,10 @@ void main() {
   final launchPairing = kIsWeb ? PairingLink.fromBrowserUri(Uri.base) : null;
   if (launchPairing != null) clearBrowserPairing();
   late final GoRouter router;
-  final state = AppState(
+  late final AppState state;
+  state = AppState(
     HostStore(),
-    openSession: (id) => router.go(sessionRoute(id)),
+    openSession: (id) => router.go(state.routeForSession(id)),
   )..pendingPairing = launchPairing;
   router = createAppRouter(state, autoPair: launchPairing != null);
   unawaited(state.load());
@@ -98,6 +101,11 @@ GoRouter createAppRouter(
             key: ValueKey(s.uri.queryParameters['cwd']),
             cwd: s.uri.queryParameters['cwd'] ?? '',
           ),
+        ),
+        GoRoute(path: '/companion', builder: (_, _) => const CompanionPage()),
+        GoRoute(
+          path: '/companion/manage',
+          builder: (_, s) => CompanionManagePage(key: ValueKey(s.uri.toString()), tab: s.uri.queryParameters['tab']),
         ),
         GoRoute(path: '/settings', builder: (_, _) => const SettingsPage()),
         GoRoute(path: '/usage', builder: (_, _) => const CpaUsagePage()),
@@ -165,7 +173,11 @@ class _CodeawAppState extends State<CodeawApp> {
     final uri = router.routerDelegate.currentConfiguration.isEmpty
         ? null
         : router.state.uri;
-    final viewing = uri?.path == '/session' ? uri!.queryParameters['id'] : null;
+    final viewing = uri?.path == '/session'
+        ? uri!.queryParameters['id']
+        : uri?.path == '/companion'
+        ? widget.state.companionHome
+        : null;
     widget.state.androidLiveActivity.viewing = viewing;
     if (viewing == _viewing) return;
     // The bridge skips an agent's notification for the chat that is on screen.
@@ -190,7 +202,7 @@ class _CodeawAppState extends State<CodeawApp> {
         ),
         action: SnackBarAction(
           label: '查看',
-          onPressed: () => widget.router.go(sessionRoute(sessionId)),
+          onPressed: () => widget.router.go(widget.state.routeForSession(sessionId)),
         ),
       ),
     );
@@ -201,7 +213,7 @@ class _CodeawAppState extends State<CodeawApp> {
     if (uri.host == 'session') {
       final id = Uri.decodeComponent(uri.path.replaceFirst('/', ''));
       if (id.isNotEmpty && widget.state.paired) {
-        widget.router.go(sessionRoute(id));
+        widget.router.go(widget.state.routeForSession(id));
       }
     } else if (uri.host == 'pair') {
       final link = PairingLink.parse(uri.toString());

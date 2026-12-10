@@ -147,6 +147,8 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
                           ? 2
                           : widget.location.path == '/desktop'
                           ? 4
+                          : widget.location.path.startsWith('/companion') && state.client?.companion?.enabled == true
+                          ? 5
                           : 0,
                       leading: Column(
                         children: [
@@ -180,30 +182,37 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
                         if (index == 2) context.go('/terminal');
                         if (index == 3) context.go('/settings');
                         if (index == 4) context.go('/desktop');
+                        if (index == 5) context.go('/companion');
                       },
-                      destinations: const [
-                        NavigationRailDestination(
+                      destinations: [
+                        const NavigationRailDestination(
                           icon: Icon(Icons.chat_bubble_outline_rounded),
                           selectedIcon: Icon(Icons.chat_bubble_rounded),
                           label: Text('對話'),
                         ),
-                        NavigationRailDestination(
+                        const NavigationRailDestination(
                           icon: Icon(Icons.donut_large_rounded),
                           label: Text('用量'),
                         ),
-                        NavigationRailDestination(
+                        const NavigationRailDestination(
                           icon: Icon(Icons.terminal_rounded),
                           label: Text('終端機'),
                         ),
-                        NavigationRailDestination(
+                        const NavigationRailDestination(
                           icon: Icon(Icons.settings_outlined),
                           selectedIcon: Icon(Icons.settings_rounded),
                           label: Text('設定'),
                         ),
-                        NavigationRailDestination(
+                        const NavigationRailDestination(
                           icon: Icon(Icons.desktop_windows_outlined),
                           label: Text('桌面'),
                         ),
+                        if (state.client?.companion?.enabled == true)
+                          NavigationRailDestination(
+                            icon: const Icon(Icons.pets_outlined),
+                            selectedIcon: const Icon(Icons.pets_rounded),
+                            label: Text(state.client?.companion?.name ?? '夥伴'),
+                          ),
                       ],
                     ),
                   ),

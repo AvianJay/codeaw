@@ -1,0 +1,235 @@
+import 'dart:async';
+
+import 'package:flutter/foundation.dart';
+
+import 'bridge_client.dart';
+
+/// What `initialize` says about the bridge's built-in companion.
+class CompanionBrief {
+  const CompanionBrief({
+    required this.enabled,
+    required this.configured,
+    required this.agentId,
+    required this.name,
+    this.petId,
+    this.homeSessionId,
+  });
+
+  final bool enabled;
+  final bool configured;
+  final String agentId;
+  final String name;
+  final String? petId;
+  final String? homeSessionId;
+
+  static CompanionBrief? fromJson(Object? json) {
+    if (json is! Map || json['supported'] != true) return null;
+    return CompanionBrief(
+      enabled: json['enabled'] == true,
+      configured: json['configured'] == true,
+      agentId: json['agentId'] as String? ?? 'companion',
+      name: json['name'] as String? ?? '喵喵',
+      petId: json['petId'] as String?,
+      homeSessionId: json['homeSessionId'] as String?,
+    );
+  }
+}
+
+class CompanionPet {
+  const CompanionPet(this.id, this.displayName, this.description);
+  final String id;
+  final String displayName;
+  final String description;
+
+  factory CompanionPet.fromJson(Map<String, dynamic> j) => CompanionPet(
+        '${j['id']}',
+        j['displayName'] as String? ?? '${j['id']}',
+        j['description'] as String? ?? '',
+      );
+}
+
+class CompanionInfo {
+  CompanionInfo(this.json);
+  final Map<String, dynamic> json;
+
+  bool get enabled => json['enabled'] == true;
+  bool get configured => json['configured'] == true;
+  String get agentId => json['agentId'] as String? ?? 'companion';
+  String? get homeSessionId => json['homeSessionId'] as String?;
+  String get baseUrl => json['baseUrl'] as String? ?? '';
+  String get model => json['model'] as String? ?? '';
+  String get effort => json['effort'] as String? ?? 'medium';
+  bool get fast => json['fast'] == true;
+  String get mode => json['mode'] as String? ?? 'full';
+  Map<String, dynamic> get persona => (json['persona'] as Map?)?.cast<String, dynamic>() ?? const {};
+  String get name => persona['name'] as String? ?? '喵喵';
+  String get personality => persona['personality'] as String? ?? '';
+  String get language => persona['language'] as String? ?? '繁體中文';
+  String? get petId => persona['petId'] as String?;
+  Map<String, dynamic> get briefing => (json['briefing'] as Map?)?.cast<String, dynamic>() ?? const {};
+  Map<String, dynamic> get checkins => (json['checkins'] as Map?)?.cast<String, dynamic>() ?? const {};
+  Map<String, dynamic>? get quietHours => (json['quietHours'] as Map?)?.cast<String, dynamic>();
+  bool get importClaudeMcp => json['importClaudeMcp'] != false;
+  List<String> get disabledMcpServers => ((json['disabledMcpServers'] as List?) ?? const []).map((e) => '$e').toList();
+  List<({String name, String source})> get mcpServers => ((json['mcpServers'] as List?) ?? const [])
+      .whereType<Map>()
+      .map((e) => (name: '${e['name']}', source: '${e['source'] ?? ''}'))
+      .toList();
+  List<CompanionPet> get pets => ((json['pets'] as List?) ?? const [])
+      .whereType<Map<String, dynamic>>()
+      .map(CompanionPet.fromJson)
+      .toList();
+}
+
+class CompanionMemory {
+  CompanionMemory(this.json);
+  final Map<String, dynamic> json;
+  String get name => '${json['name']}';
+  String get description => json['description'] as String? ?? '';
+  String get type => json['type'] as String? ?? 'user';
+  String? get when => json['when'] as String?;
+  String get updated => json['updated'] as String? ?? '';
+}
+
+class CompanionSchedule {
+  CompanionSchedule(this.json);
+  final Map<String, dynamic> json;
+  String get id => '${json['id']}';
+  String get label => json['label'] as String? ?? '';
+  String get prompt => json['prompt'] as String? ?? '';
+  String get kind => json['kind'] as String? ?? 'once';
+  bool get enabled => json['enabled'] == true;
+  bool get silentAllowed => json['silentAllowed'] == true;
+  String? get builtin => json['builtin'] as String?;
+  String? get createdBy => json['createdBy'] as String?;
+  DateTime? get nextRun => DateTime.tryParse(json['nextRun'] as String? ?? '')?.toLocal();
+  DateTime? get lastRun => DateTime.tryParse(json['lastRun'] as String? ?? '')?.toLocal();
+  String? get lastStatus => json['lastStatus'] as String?;
+
+  /// A short description of when it runs, e.g. "每天 07:30".
+  String get when {
+    const days = ['日', '一', '二', '三', '四', '五', '六'];
+    switch (kind) {
+      case 'once':
+        final at = DateTime.tryParse(json['at'] as String? ?? '')?.toLocal();
+        return at == null ? '一次' : '一次 · ${_date(at)}';
+      case 'daily':
+        return '每天 ${json['time']}';
+      case 'weekly':
+        final list = ((json['days'] as List?) ?? const []).map((d) => days[(d as num).toInt() % 7]).join('、');
+        return '每週$list ${json['time']}';
+      case 'interval':
+        final every = (json['everyMinutes'] as num?)?.toInt() ?? 0;
+        final span = every % 60 == 0 ? '${every ~/ 60} 小時' : '$every 分鐘';
+        return '每 $span${json['from'] != null ? '（${json['from']}–${json['to']}）' : ''}';
+      default:
+        return 'cron ${json['cron']}';
+    }
+  }
+
+  static String _date(DateTime d) =>
+      '${d.month}/${d.day} ${d.hour.toString().padLeft(2, '0')}:${d.minute.toString().padLeft(2, '0')}';
+}
+
+class CompanionActivity {
+  CompanionActivity(this.json);
+  final Map<String, dynamic> json;
+  DateTime? get at => DateTime.tryParse(json['at'] as String? ?? '')?.toLocal();
+  String get label => json['label'] as String? ?? '';
+  String get status => json['status'] as String? ?? '';
+  String? get note => json['note'] as String?;
+  String? get sessionId => json['sessionId'] as String?;
+}
+
+/// The companion's settings, memory and schedules, read and changed through the bridge.
+class CompanionApi extends ChangeNotifier {
+  CompanionApi(this.client) {
+    // Keeps settings (and the main chat's id) current across reconnects.
+    _connected = client.connected.listen((_) {
+      if (client.companion?.enabled == true) refresh();
+    });
+  }
+  final BridgeClient client;
+  StreamSubscription<void>? _connected;
+
+  @override
+  void dispose() {
+    _connected?.cancel();
+    super.dispose();
+  }
+
+  CompanionInfo? info;
+  Object? error;
+  bool loading = false;
+
+  Future<Map<String, dynamic>> _call(String method, [Map<String, dynamic> params = const {}]) async {
+    final r = await client.request('_codeaw/companion/$method', params);
+    return (r as Map?)?.cast<String, dynamic>() ?? const {};
+  }
+
+  Future<CompanionInfo?> refresh() async {
+    loading = true;
+    notifyListeners();
+    try {
+      info = CompanionInfo(await _call('get'));
+      error = null;
+    } catch (e) {
+      error = e;
+    } finally {
+      loading = false;
+      notifyListeners();
+    }
+    return info;
+  }
+
+  Future<CompanionInfo> configure(Map<String, dynamic> settings) async {
+    info = CompanionInfo(await _call('configure', {'settings': settings}));
+    notifyListeners();
+    return info!;
+  }
+
+  Future<String> home() async => '${(await _call('home'))['sessionId']}';
+
+  Future<({String profile, List<CompanionMemory> memories})> memories() async {
+    final r = await _call('memory/list');
+    return (
+      profile: r['profile'] as String? ?? '',
+      memories: ((r['memories'] as List?) ?? const []).whereType<Map<String, dynamic>>().map(CompanionMemory.new).toList(),
+    );
+  }
+
+  Future<({CompanionMemory entry, String body})> readMemory(String name) async {
+    final r = await _call('memory/read', {'name': name});
+    return (entry: CompanionMemory((r['entry'] as Map).cast<String, dynamic>()), body: r['body'] as String? ?? '');
+  }
+
+  Future<void> writeMemory({required String name, required String description, required String type, required String body, String? when}) =>
+      _call('memory/write', {'name': name, 'description': description, 'type': type, 'body': body, 'when': ?when});
+
+  Future<void> deleteMemory(String name) => _call('memory/delete', {'name': name});
+
+  Future<void> setProfile(String text) => _call('profile/set', {'text': text});
+
+  Future<List<CompanionSchedule>> schedules() async =>
+      ((await _call('schedules/list'))['schedules'] as List? ?? const [])
+          .whereType<Map<String, dynamic>>()
+          .map(CompanionSchedule.new)
+          .toList();
+
+  Future<void> upsertSchedule(Map<String, dynamic> schedule) => _call('schedules/upsert', {'schedule': schedule});
+
+  Future<void> enableSchedule(String id, bool enabled) => _call('schedules/enable', {'id': id, 'enabled': enabled});
+
+  Future<void> deleteSchedule(String id) => _call('schedules/delete', {'id': id});
+
+  Future<void> runSchedule(String id) => _call('schedules/run', {'id': id});
+
+  Future<List<CompanionActivity>> activity() async =>
+      ((await _call('activity', {'limit': 100}))['activity'] as List? ?? const [])
+          .whereType<Map<String, dynamic>>()
+          .map(CompanionActivity.new)
+          .toList();
+
+  /// Bridge URL of a Codex pet's spritesheet.
+  Uri petUri(String id) => client.httpUri('/api/companion/pet/${Uri.encodeComponent(id)}/sprite');
+}
