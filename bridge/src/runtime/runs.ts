@@ -1,0 +1,220 @@
+import { logger } from "../util/log.js";
+import type { SessionMeta } from "../session/types.js";
+import { migrate, openDatabase, transaction, type Database } from "./sqlite.js";
+
+const log = logger("runs");
+type Kind = "interactive" | "scheduled" | "background" | "delegated" | "observed";
+type State = "queued" | "running" | "waiting" | "paused" | "cancelling" | "completed" | "failed" | "cancelled" | "interrupted";
+type Reason = "approval" | "input" | "quota" | "blocked" | "superseded" | "shutdown" | "restart" | "disconnected";
+type Session = Pick<SessionMeta, "id" | "agentId" | "backendId">;
+interface Links {
+  parentRunId?: string;
+  originRunId?: string;
+  scheduleId?: string;
+  nativeTurnId?: string;
+}
+export interface Run extends Links {
+  schemaVersion: 1;
+  ownerRuntimeId: string;
+  runId: string;
+  rootRunId: string;
+  kind: Kind;
+  sessionId: string;
+  agentId: string;
+  backendId: string;
+  promptId: string;
+  turnId?: string;
+  attempt: number;
+  state: State;
+  reason?: Reason;
+  revision: number;
+  delivery?: "silent";
+  createdAt: number;
+  startedAt?: number;
+  updatedAt: number;
+  endedAt?: number;
+}
+export interface RunEvent {
+  v: 1;
+  eventId: string;
+  type: `run.${Exclude<State, "queued" | "running"> | "created" | "started" | "resumed" | "steered"}`;
+  ownerRuntimeId: string;
+  runId: string;
+  rootRunId: string;
+  parentRunId?: string;
+  sessionId: string;
+  turnId?: string;
+  seq: number;
+  revision: number;
+  occurredAt: number;
+  visibility: "local";
+  payload: Pick<Run, "kind" | "state" | "reason" | "delivery" | "promptId" | "attempt">;
+}
+
+const transitions: Record<State, State[]> = {
+  queued: ["running", "cancelled", "failed", "interrupted"],
+  running: ["waiting", "paused", "cancelling", "completed", "cancelled", "failed", "interrupted"],
+  waiting: ["running", "paused", "cancelling", "completed", "cancelled", "failed", "interrupted"],
+  paused: ["running", "cancelled"],
+  cancelling: ["completed", "cancelled", "failed", "interrupted"],
+  completed: [], failed: [], cancelled: [], interrupted: [],
+};
+
+/** Shadow ledger only. Never schedules, authorizes, retries or drives a provider. */
+export class RunLedger {
+  private db?: Database;
+  private owner = "";
+  get available(): boolean { return !!this.db; }
+
+  constructor(dataDir: string) {
+    try {
+      const db = this.db = openDatabase(dataDir);
+      migrate(db);
+      const owner = db.prepare("SELECT owner FROM runtime").get()?.owner;
+      if (typeof owner !== "string" || !owner) throw new Error("Missing runtime identity");
+      this.owner = owner;
+      this.interrupt("restart");
+    } catch (error) { this.disable(error); }
+  }
+
+  private disable(error: unknown): void {
+    log.warn(`Run recording unavailable: ${error instanceof Error ? error.message : "storage error"}`);
+    this.close();
+  }
+
+  private access<T>(fn: (db: Database) => T): T | undefined {
+    if (!this.db) return;
+    try { return fn(this.db); }
+    catch (error) { this.disable(error); }
+  }
+
+  private interrupt(reason: "restart" | "shutdown"): void {
+    this.access(db => transaction(db, () => {
+      const active = db.prepare("SELECT snapshot FROM runs WHERE state IN ('queued','running','waiting','cancelling')").all();
+      for (const row of active) {
+        const run: Run = JSON.parse(String(row.snapshot));
+        this.change(db, run, "interrupted", reason);
+      }
+    }));
+  }
+
+  close(): void {
+    const db = this.db;
+    this.db = undefined;
+    try { db?.close(); } catch { log.warn("Could not close runtime storage"); }
+  }
+
+  shutdown(): void { this.interrupt("shutdown"); this.close(); }
+
+  private read(db: Database, id: string): Run | undefined {
+    const row = db.prepare("SELECT snapshot FROM runs WHERE id=?").get(id);
+    return row ? JSON.parse(String(row.snapshot)) : undefined;
+  }
+
+  private input(db: Database, session: string, prompt: string): Run | undefined {
+    const row = db.prepare("SELECT run FROM inputs WHERE session=? AND prompt=?").get(session, prompt);
+    return row ? this.read(db, String(row.run)) : undefined;
+  }
+
+  find(session: string, prompt: string): Run | undefined {
+    return this.access(db => this.input(db, session, prompt));
+  }
+
+  private write(db: Database, run: Run, type: RunEvent["type"], input?: string): void {
+    run.revision++;
+    db.prepare(`INSERT INTO runs(id,session,state,snapshot) VALUES (?,?,?,?)
+      ON CONFLICT(id) DO UPDATE SET state=excluded.state,snapshot=excluded.snapshot`)
+      .run(run.runId, run.sessionId, run.state, JSON.stringify(run));
+    if (input) db.prepare("INSERT INTO inputs VALUES (?,?,?)").run(run.sessionId, input, run.runId);
+    const { ownerRuntimeId, runId, rootRunId, parentRunId, sessionId, turnId, revision, kind, state, reason, delivery, attempt } = run;
+    const event: RunEvent = {
+      v: 1, eventId: crypto.randomUUID(), type, ownerRuntimeId, runId, rootRunId, parentRunId, sessionId, turnId,
+      seq: revision, revision, occurredAt: run.updatedAt, visibility: "local",
+      payload: { kind, state, reason, delivery, attempt, promptId: input ?? run.promptId },
+    };
+    db.prepare("INSERT INTO events VALUES (?,?,?)").run(runId, revision, JSON.stringify(event));
+  }
+
+  create(session: Session, promptId: string, kind: Kind, links: Links = {}): string | undefined {
+    return this.access(db => transaction(db, () => {
+      const existing = this.input(db, session.id, promptId);
+      if (existing) return existing.runId;
+      const parent = links.parentRunId ? this.read(db, links.parentRunId) : undefined;
+      const runId = crypto.randomUUID(), now = Date.now();
+      this.write(db, {
+        ...links, schemaVersion: 1, ownerRuntimeId: this.owner, runId, rootRunId: parent?.rootRunId ?? runId,
+        sessionId: session.id, agentId: session.agentId, backendId: session.backendId, promptId, kind,
+        attempt: 0, revision: 0, state: "queued", createdAt: now, updatedAt: now,
+      }, "run.created", promptId);
+      return runId;
+    }));
+  }
+
+  private change(db: Database, run: Run, state: Exclude<State, "queued">, reason?: Reason, silent?: boolean, retry?: string): void {
+    const previous = run.state;
+    if (!transitions[previous].includes(state)) return;
+    const now = Date.now();
+    if (state === "running" && previous !== "waiting") {
+      run.turnId = crypto.randomUUID();
+      run.startedAt ??= now;
+      run.attempt++;
+      if (retry) run.promptId = retry;
+    }
+    run.state = state;
+    run.reason = reason;
+    run.updatedAt = now;
+    if (!transitions[state].length) run.endedAt = now;
+    if (silent) run.delivery = "silent";
+    this.write(db, run, state === "running" ? previous === "queued" ? "run.started" : "run.resumed" : `run.${state}`, retry);
+  }
+
+  transition(id: string | undefined, state: Exclude<State, "queued">, reason?: Reason, silent?: boolean): void {
+    if (!id) return;
+    this.access(db => transaction(db, () => {
+      const run = this.read(db, id);
+      if (state === "running" && run?.state !== "waiting") return;
+      if (run) this.change(db, run, state, reason, silent);
+    }));
+  }
+
+  start(id: string, prompt: string, retryOf?: string): string | undefined {
+    return this.access(db => transaction(db, () => {
+      const run = this.read(db, id);
+      if (run?.state !== (retryOf ? "paused" : "queued") || run.promptId !== (retryOf ?? prompt)) return;
+      this.change(db, run, "running", undefined, false, retryOf ? prompt : undefined);
+      return run.runId;
+    }));
+  }
+
+  steer(id: string | undefined, prompt: string): void {
+    if (!id) return;
+    this.access(db => transaction(db, () => {
+      const run = this.read(db, id);
+      if (!run || this.input(db, run.sessionId, prompt)) return;
+      // A provider may acknowledge injection after the turn already settled.
+      run.updatedAt = Date.now();
+      this.write(db, run, "run.steered", prompt);
+    }));
+  }
+
+  forget(session: string): void {
+    this.access(db => db.prepare("DELETE FROM runs WHERE session=?").run(session));
+  }
+
+  list(session: string, before = Number.MAX_SAFE_INTEGER) {
+    return this.access(db => {
+      const rows = db.prepare("SELECT ordinal,snapshot FROM runs WHERE session=? AND ordinal<? ORDER BY ordinal DESC LIMIT 51").all(session, before);
+      return { runs: rows.slice(0, 50).map((row): Run => JSON.parse(String(row.snapshot))),
+        nextBefore: rows.length > 50 ? Number(rows[49].ordinal) : null };
+    });
+  }
+
+  events(session: string, id: string, after = 0) {
+    return this.access(db => {
+      const rows = db.prepare(`SELECT envelope FROM events JOIN runs ON runs.id=events.run
+        WHERE session=? AND run=? AND seq>? ORDER BY seq LIMIT 101`).all(session, id, after);
+      const events = rows.slice(0, 100).map((row): RunEvent => JSON.parse(String(row.envelope)));
+      return { events, nextAfter: rows.length > 100 ? events[99].seq : null };
+    });
+  }
+}

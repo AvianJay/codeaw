@@ -298,6 +298,12 @@ jobs:
         run: |
           node --test ../scripts/macos-icon.test.mjs ../scripts/macos-dmg.test.mjs ../scripts/desktop-toolchain.test.mjs
           npm run build:bin -- --target=${{ matrix.target }}
+      - name: Verify runtime storage on Node and a native compiled Bun executable
+        if: matrix.platform == 'windows-x64' || matrix.platform == 'linux-x64' || startsWith(matrix.platform, 'macos-')
+        run: |
+          node --import tsx scripts/runtime-smoke.ts
+          bun build scripts/runtime-smoke.ts --compile --minify --outfile dist/runtime-smoke
+          ./dist/runtime-smoke
       - name: Verify native desktop image and H.264 pipeline
         if: matrix.platform == 'windows-x64'
         run: npm run smoke:remote-desktop -- --synthetic-only

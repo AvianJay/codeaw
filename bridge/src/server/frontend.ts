@@ -115,6 +115,8 @@ export class FrontendConnection implements ClientHandle {
       .onNotification("session/cancel", (ctx) => manager.cancel(this, bind(ctx).params))
       .onNotification("_codeaw/client/state", passthrough, (ctx) => manager.setClientState(this, ctx.params))
       .onNotification("_codeaw/session/detach", passthrough, (ctx) => manager.detach(this, ctx.params.sessionId))
+      .onRequest("_codeaw/runs/list", passthrough, (ctx) => manager.listRuns(ctx.params))
+      .onRequest("_codeaw/runs/events", passthrough, (ctx) => manager.runEvents(ctx.params))
       .onRequest("_codeaw/agents/list", passthrough, () => ({ agents: deps.registry.describe() }))
       .onRequest("_codeaw/agents/authenticate", passthrough, async (ctx) => {
         const { agentId, methodId } = ctx.params;

@@ -376,6 +376,9 @@ describe("companion agent", () => {
     const started = await c.request("_codeaw/companion/schedules/run", { id: s.id });
     expect(started.sessionId).toBe(sessionId);
     await c.waitFor(() => tb!.bridge.companion.scheduler.get(s.id)?.lastStatus === "failed");
+    expect(tb!.bridge.manager.listRuns({ sessionId }).runs[0]).toMatchObject({
+      kind: "scheduled", scheduleId: s.id, state: "failed", reason: "blocked",
+    });
     const last = gateway.turns().at(-1);
     expect(last.tools.map((t: any) => t.name).sort()).toEqual(["memory_read", "memory_search", "now", "schedule_list"]);
     await c.waitFor(() => c.text(sessionId).includes("已阻擋"));
@@ -517,6 +520,12 @@ describe("companion agent", () => {
     await c.request("_codeaw/companion/schedules/run", { id: quiet.id });
     await c.waitFor(() => c.events(sessionId, "wakeup_silent").length === 1);
     expect(c.text(sessionId)).toBe(before);
+    const { runs } = await c.request("_codeaw/runs/list", { sessionId });
+    expect(runs.slice(0, 2)).toMatchObject([
+      { kind: "scheduled", scheduleId: quiet.id, state: "completed", delivery: "silent" },
+      { kind: "scheduled", scheduleId: schedule.id, state: "completed" },
+    ]);
+    expect(JSON.stringify(runs)).not.toContain("Anything new?");
     // Nothing of the silent turn reached the app, not even its tool calls.
     expect(c.updates(sessionId).some((u) => u.update.sessionUpdate === "tool_call" && u.update.title?.startsWith("Recall"))).toBe(false);
     let activity: any[] = [];

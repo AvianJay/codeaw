@@ -6,6 +6,7 @@ import type * as acp from "@agentclientprotocol/sdk";
 import { CompanionSchema, ConfigSchema, loadConfig, type AgentConfig, type CompanionConfig, type LoadedConfig } from "../config.js";
 import type { AgentHandlers } from "../backend/agent-process.js";
 import type { AgentRegistry } from "../backend/registry.js";
+import { extId, parseExtId } from "../session/identity.js";
 import type { SessionManager } from "../session/manager.js";
 import { logger } from "../util/log.js";
 import { readJson, writeFileAtomic } from "../util/paths.js";
@@ -137,11 +138,15 @@ export class CompanionService {
 
   homeSessionId(): string | undefined {
     const id = this.config.homeSessionId ?? this.state().homeSessionId;
-    return id && this.backend?.hasChat(id.slice(COMPANION_AGENT_ID.length + 1)) ? id : undefined;
+    if (!id) return;
+    const sessionId = id.includes(":") ? id : extId(COMPANION_AGENT_ID, id);
+    if (!sessionId.startsWith(`${COMPANION_AGENT_ID}:`)) return;
+    return this.backend?.hasChat(parseExtId(sessionId).backendId) ? sessionId : undefined;
   }
 
   homeBackendId(): string | undefined {
-    return this.homeSessionId()?.slice(COMPANION_AGENT_ID.length + 1);
+    const id = this.homeSessionId();
+    return id ? parseExtId(id).backendId : undefined;
   }
 
   /** The companion's main chat, created on first use. */
@@ -175,7 +180,7 @@ export class CompanionService {
     if (!this.enabled || !this.config.apiKey || !this.manager) return { outcome: "failed", error: "The companion is not configured" };
     // Older schedules stored the backend UUID without the public agent prefix.
     const target = s.sessionId ?? await this.ensureHome();
-    const sessionId = target.includes(":") ? target : `${COMPANION_AGENT_ID}:${target}`;
+    const sessionId = target.includes(":") ? target : extId(COMPANION_AGENT_ID, target);
     if (!sessionId.startsWith(`${COMPANION_AGENT_ID}:`) || !this.manager.hasSession(sessionId)) {
       return { outcome: "failed", error: "A wake-up needs an existing companion chat" };
     }
@@ -206,7 +211,7 @@ export class CompanionService {
 
   async afterTurn(backendId: string, userText: string, answer: string, written: Set<string>, model: string): Promise<void> {
     if (!userText.trim() || !this.backend || !this.config.utilityModel?.trim()) return;
-    const sessionId = `${COMPANION_AGENT_ID}:${backendId}`;
+    const sessionId = extId(COMPANION_AGENT_ID, backendId);
     try {
       const raw = await this.backend.utility(model, memoryExtractionPrompt(this.memory.index(), localNow()),
         `User:\n${userText.slice(0, 6000)}\n\nAssistant:\n${answer.slice(0, 6000)}\n\nMemories the assistant already proposed this turn: ${[...written].join(", ") || "none"}`);

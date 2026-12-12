@@ -35,7 +35,7 @@ Android App ══ WebSocket（ACP + codeaw 擴充）══▶ bridge（電腦�
 
 ## 1. 電腦端（bridge）
 
-需求：[Tailscale](https://tailscale.com/download)，以及要用的 agent 的 ACP adapter。下列 npm 安裝方式與從原始碼執行 bridge 需要 Node ≥ 22.12；預先編譯的 bridge 安裝包內含 runtime：
+需求：[Tailscale](https://tailscale.com/download)，以及要用的 agent 的 ACP adapter。下列 npm 安裝方式與從原始碼執行 bridge 需要 Node ≥ 22.12（22.12 版需設定 `NODE_OPTIONS=--experimental-sqlite`，建議使用 22.13 以上）；預先編譯的 bridge 安裝包內含 runtime：
 
 ```powershell
 npm i -g @agentclientprotocol/claude-agent-acp    # Claude Code

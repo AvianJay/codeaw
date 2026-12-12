@@ -40,6 +40,8 @@ it("branches before an edited message, restores settings and keeps the original 
   const params = { sessionId: id, messageId: `u-${second}`, prompt: [{ type: "text", text: "history" }], clientPromptId: promptId };
   const branch = await a.request("_codeaw/session/fork", params);
   expect(branch.sessionId).not.toBe(id);
+  const source = bridge.bridge.manager.listRuns({ sessionId: id }).runs.find(r => r.promptId === second)!;
+  expect(bridge.bridge.manager.listRuns({ sessionId: branch.sessionId }).runs).toMatchObject([{ originRunId: source.runId, promptId }]);
   expect(branch.configOptions.find((o: any) => o.id === "mode").currentValue).toBe("code");
 
   const b = await connect("tablet");
@@ -158,7 +160,7 @@ describe("planFork", () => {
   });
 
   it("starts a new session for the first prompt and rejects messages that cannot branch", () => {
-    expect(planFork([prompt("a", "A"), state("running", "a")], "u-a")).toEqual({ entries: [] });
+    expect(planFork([prompt("a", "A"), state("running", "a")], "u-a")).toEqual({ originPromptId: "a", entries: [] });
     expect(() => planFork([prompt("a", "A"), state("running", "a"), prompt("b", "B", { queued: true, steered: true }), receipt("b", "read")], "u-b"))
       .toThrow(/inserted into a running turn/);
     expect(() => planFork([prompt("a", "A"), state("running", "a"), prompt("b", "B", { queued: true })], "u-b")).toThrow(/not started/);

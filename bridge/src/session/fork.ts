@@ -4,6 +4,7 @@ import { codeawMeta, type LogEntry } from "./types.js";
 
 /** Where an edited prompt branches off its chat. */
 export interface ForkPlan {
+  originPromptId?: string;
   /**
    * Main-thread agent message id the agent keeps (inclusive) through `session/fork`.
    * Absent when the edited prompt was the first one: the branch is a new session.
@@ -88,7 +89,7 @@ export function planFork(entries: LogEntry[], mid: string): ForkPlan {
     if (boundaries.some((b) => b < cut)) {
       throw acp.RequestError.invalidRequest(undefined, "The agent reported no message ids before this message, so the chat cannot branch here");
     }
-    return { entries: [] };
+    return { originPromptId: promptId, entries: [] };
   }
 
   const end = Math.min(cut, boundaries.find((b) => b > forkIndex) ?? cut);
@@ -103,5 +104,5 @@ export function planFork(entries: LogEntry[], mid: string): ForkPlan {
     const id = promptIdOf(e);
     return id === undefined || kept.has(id);
   });
-  return { messageId: agentMessageId(entries[forkIndex]), entries: copied };
+  return { originPromptId: promptId, messageId: agentMessageId(entries[forkIndex]), entries: copied };
 }

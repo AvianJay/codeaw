@@ -51,6 +51,9 @@ describe("Claude autonomous turns", () => {
     await c.waitFor(() => c.events(id, "state").at(-1)?.event.state === "idle");
     expect(c.events(id, "state").map((e) => e.event.state)).toEqual(["running", "idle"]);
     expect(c.events(id, "state")[1].event.completedTurn.endedAt).toBeGreaterThanOrEqual(running.turnStartedAt!);
+    expect(tb!.bridge.manager.listRuns({ sessionId: id }).runs).toMatchObject([
+      { kind: "observed", state: "completed", promptId: running.turnPromptId },
+    ]);
     const log = rawLog(tb!, id);
     expect(log.some((e) => e.params.update?.sessionUpdate === "user_message_chunk")).toBe(false);
     expect(log.filter((e) => e.params.event?.type === "prompt_receipt")).toHaveLength(receipts);

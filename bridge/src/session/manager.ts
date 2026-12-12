@@ -1,3 +1,6 @@
+import { RunLedger } from "../runtime/runs.js";
+import { extId, parseExtId } from "./identity.js";
+export { extId, parseExtId } from "./identity.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -61,6 +64,7 @@ export interface ClientHandle {
 }
 
 interface Turn {
+  runId?: string;
   cancelled?: boolean;
   delegation?: { source: string; permissions: DelegatedPermissions };
   promptId: string;
@@ -74,6 +78,7 @@ interface Turn {
 }
 
 interface QueuedPrompt {
+  runId: string;
   promptId: string;
   blocks: acp.ContentBlock[];
   /** Extra `_meta.codeaw` for the agent, e.g. a companion wake-up. */
@@ -109,6 +114,7 @@ class BridgeSession {
   readonly subscribers = new Set<ClientHandle>();
   turn?: Turn;
   desktop?: DesktopState;
+  observedDesktopRun?: string;
   queue: QueuedPrompt[] = [];
   readonly steering = new Set<string>();
   dequeues?: Map<string, Extract<CodeawEvent, { type: "dequeued" }>>;
@@ -173,16 +179,6 @@ const MOVED_SLACK_MS = 1000;
 /** A transcript that stopped mid-turn this long ago is not being written any more. */
 const ABANDONED_TURN_MS = 2 * 60_000;
 const FOLLOW_RETRY_MS = 60_000;
-
-export function extId(agentId: string, backendId: string): string {
-  return `${agentId}:${backendId}`;
-}
-
-export function parseExtId(id: string): { agentId: string; backendId: string } {
-  const i = id.indexOf(":");
-  if (i <= 0) throw acp.RequestError.invalidParams(undefined, `Malformed session id "${id}"`);
-  return { agentId: id.slice(0, i), backendId: id.slice(i + 1) };
-}
 
 function sameJson(a: unknown, b: unknown): boolean {
   return JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
@@ -306,12 +302,14 @@ export class SessionManager implements AgentHandlers, McpHost {
   /** How long a device has to confirm a notice before the bridge pushes instead. */
   notifyAckMs = 5000;
   private readonly autoAccept: AutoAcceptStore;
+  private readonly runs: RunLedger;
 
   constructor(
     private readonly registry: AgentRegistry,
     private readonly store: SessionStore,
     private readonly opts: ManagerOptions,
   ) {
+    this.runs = new RunLedger(store.dataDir);
     this.autoAccept = opts.autoAccept ?? new AutoAcceptStore();
   }
 
@@ -323,6 +321,42 @@ export class SessionManager implements AgentHandlers, McpHost {
       this.followTimer = setInterval(() => void this.follow(), followMs);
       this.followTimer.unref();
     }
+  }
+
+  private requireRuntime(): void {
+    if (!this.runs.available || this.shuttingDown) {
+      throw acp.RequestError.internalError(undefined, "Runtime storage unavailable or bridge stopping; check the bridge log before retrying");
+    }
+  }
+
+  private recorded<T>(value: T | undefined): T {
+    this.requireRuntime();
+    if (value === undefined) throw acp.RequestError.invalidRequest(undefined, "Run is not eligible for dispatch");
+    return value;
+  }
+
+  listRuns({ sessionId, before }: { sessionId?: unknown; before?: unknown }) {
+    if (before !== undefined && (typeof before !== "number" || !Number.isSafeInteger(before) || before < 1)) {
+      throw acp.RequestError.invalidParams(undefined, "Invalid before cursor");
+    }
+    return this.recorded(this.runs.list(this.requireLoaded(sessionId).id, before));
+  }
+
+  runEvents({ sessionId, runId, after }: { sessionId?: unknown; runId?: unknown; after?: unknown }) {
+    if (typeof runId !== "string" || !UUID.test(runId) ||
+        (after !== undefined && (typeof after !== "number" || !Number.isSafeInteger(after) || after < 0))) {
+      throw acp.RequestError.invalidParams(undefined, "Invalid runId or after cursor");
+    }
+    return this.recorded(this.runs.events(this.requireLoaded(sessionId).id, runId, after));
+  }
+
+  private supersedeQuota(s: BridgeSession): void {
+    const blocked = s.meta.quotaBlocked;
+    if (!blocked) return;
+    const previous = this.runs.find(s.id, blocked.promptId);
+    if (previous?.state === "paused") this.runs.transition(previous.runId, "cancelled", "superseded");
+    s.meta.quotaBlocked = undefined;
+    this.saveMeta(s);
   }
 
   /** Called by the bridge-owned CPA watcher whenever a provider recovers. */
@@ -368,12 +402,14 @@ export class SessionManager implements AgentHandlers, McpHost {
     const promptId = crypto.randomUUID();
     const blocks = [{ type: "text", text: label }] as acp.ContentBlock[];
     const wakeup = meta.wakeup && typeof meta.wakeup === "object" ? meta.wakeup as Record<string, unknown> : undefined;
+    const runId = this.recorded(this.runs.create(s.meta, promptId, wakeup ? "scheduled" : "background",
+      { scheduleId: typeof wakeup?.scheduleId === "string" ? wakeup.scheduleId : undefined }));
     const logged = wakeup ? { ...meta, wakeup: { scheduleId: wakeup.scheduleId, label: wakeup.label, silentAllowed: wakeup.silentAllowed === true } } : meta;
     if (busy) {
       this.logUserMessage(s, blocks, promptId, { ...logged, queued: true });
       this.receipt(s, promptId, "received");
       const done = new Promise<acp.PromptResponse>((resolve, reject) => {
-        s.queue.push({ promptId, blocks, meta, resolve, reject });
+        s.queue.push({ runId, promptId, blocks, meta, resolve, reject });
         this.emitState(s);
         this.startNext(s);
       });
@@ -382,7 +418,7 @@ export class SessionManager implements AgentHandlers, McpHost {
     }
     this.logUserMessage(s, blocks, promptId, logged);
     this.receipt(s, promptId, "received");
-    return { outcome: "started", promptId, done: this.runTurn(s, promptId, blocks, undefined, meta) };
+    return { outcome: "started", promptId, done: this.runTurn(s, runId, promptId, blocks, undefined, meta) };
   }
 
   private async autoContinue(s: BridgeSession): Promise<void> {
@@ -390,12 +426,22 @@ export class SessionManager implements AgentHandlers, McpHost {
     if (!blocked || s.turn || s.pending.size > 0 || s.queue.length > 0 || s.desktop?.connected) return;
     const promptId = crypto.randomUUID();
     const blocks = [{ type: "text", text: "繼續" }] as acp.ContentBlock[];
+    const previous = this.runs.find(s.id, blocked.promptId);
+    // Pre-ledger quota markers have no original run. A stale marker for an
+    // already resumed or interrupted run must never trigger another dispatch.
+    if (previous && (previous.state !== "paused" || previous.promptId !== blocked.promptId)) {
+      s.meta.quotaBlocked = undefined;
+      this.saveMeta(s, true);
+      return;
+    }
+    const runId = previous?.runId ?? this.runs.create(s.meta, promptId, "background");
+    if (!runId) return;
     s.meta.quotaBlocked = undefined;
     this.saveMeta(s, true);
     this.logUserMessage(s, blocks, promptId, { autoContinue: true });
     this.receipt(s, promptId, "received");
     try {
-      await this.runTurn(s, promptId, blocks);
+      await this.runTurn(s, runId, promptId, blocks, undefined, undefined, previous?.promptId);
     } catch {
       // runTurn records the error and re-arms quotaBlocked when it is another quota failure.
     }
@@ -412,11 +458,13 @@ export class SessionManager implements AgentHandlers, McpHost {
         s.turn = undefined;
       }
       for (const q of s.queue.splice(0)) {
+        this.runs.transition(q.runId, "cancelled");
         this.appendEvent(s, { type: "dequeued", promptId: q.promptId, cancelled: true });
         q.resolve({ stopReason: "cancelled" });
       }
       this.saveMeta(s, true);
     }
+    this.runs.shutdown();
     this.store.closeAll();
   }
 
@@ -483,6 +531,7 @@ export class SessionManager implements AgentHandlers, McpHost {
       agentInfo: { name: "codeaw-bridge", title: "codeaw", version: VERSION },
       authMethods: [],
       _meta: { codeaw: { version: 1, host: this.opts.hostName, agents: this.registry.describe(), projectless: true, editPrompts: true, fileArchives: true,
+        runEvents: this.runs.available ? 1 : false,
         autoAccept: this.autoAcceptState(),
         ...(this.mcp ? { agentTools: this.mcp.toolNames } : {}) } },
     };
@@ -934,15 +983,13 @@ export class SessionManager implements AgentHandlers, McpHost {
     if (check() !== chat || (permissions !== "user" && (parent.turn !== parentTurn || parentTurn?.cancelled))) throw new ToolError("The authorized turn is no longer active");
     const blocks: acp.ContentBlock[] = [{ type: "text", text: message }];
     const promptId = crypto.randomUUID();
-    if (chat.meta.quotaBlocked) {
-      chat.meta.quotaBlocked = undefined;
-      this.saveMeta(chat);
-    }
+    const runId = this.recorded(this.runs.create(chat.meta, promptId, "delegated", { parentRunId: parentTurn?.runId }));
+    this.supersedeQuota(chat);
     this.logUserMessage(chat, blocks, promptId, { sourceSessionId: source, delegatedPermissions: permissions });
     this.receipt(chat, promptId, "received");
     const cursor = `${chat.meta.epoch}:${this.ensureEntries(chat).length}:0`;
     // runTurn owns the work, broadcasts real approvals and logs the result even if the caller disconnects.
-    void this.runTurn(chat, promptId, blocks, { source, permissions }).catch(() => undefined);
+    void this.runTurn(chat, runId, promptId, blocks, { source, permissions }).catch(() => undefined);
     this.showCard(source, { kind: "conversation", sessionId: chat.id, title: chat.meta.title ?? chat.meta.agentId });
     return { sessionId: chat.id, promptId, cursor, permissions, state: chat.state };
   }
@@ -1180,7 +1227,7 @@ export class SessionManager implements AgentHandlers, McpHost {
   }
 
   private observeAutonomousTurn(s: BridgeSession, update: acp.SessionUpdate): void {
-    if (s.turn || s.meta.connection === "desktop" || parentToolCallId(update) || !this.registry.has(s.meta.agentId)) return;
+    if (s.replaying || s.turn || s.meta.connection === "desktop" || parentToolCallId(update) || !this.registry.has(s.meta.agentId)) return;
     const agent = this.requireAgent(s.meta.agentId);
     const info = agent.describe().agentInfo as { name?: string } | undefined;
     // Import/load replays arrive before the session is active in this process.
@@ -1193,7 +1240,10 @@ export class SessionManager implements AgentHandlers, McpHost {
     let reject!: (error: Error) => void;
     const done = new Promise<acp.PromptResponse>((res, rej) => { resolve = res; reject = rej; });
     done.catch(() => undefined);
-    s.turn = { promptId: crypto.randomUUID(), startedAt: Date.now(), done, autonomous: { resolve, reject } };
+    const promptId = crypto.randomUUID();
+    const runId = this.runs.create(s.meta, promptId, "observed");
+    if (runId) this.runs.start(runId, promptId);
+    s.turn = { runId, promptId, startedAt: Date.now(), done, autonomous: { resolve, reject } };
     s.work.reset();
     s.completedTurn = undefined;
     s.stopReason = undefined;
@@ -1203,6 +1253,7 @@ export class SessionManager implements AgentHandlers, McpHost {
   private finishAutonomousTurn(s: BridgeSession, stopReason: "end_turn" | "cancelled" | "error"): void {
     const turn = s.turn;
     if (!turn?.autonomous) return;
+    this.runs.transition(turn.runId, stopReason === "error" ? "failed" : stopReason === "cancelled" ? "cancelled" : "completed");
     s.turn = undefined;
     const completedTurn = { promptId: turn.promptId, startedAt: turn.startedAt, endedAt: Date.now() };
     this.emitState(s, stopReason, completedTurn);
@@ -1270,6 +1321,19 @@ export class SessionManager implements AgentHandlers, McpHost {
     const s = this.sessions.get(extId(agentId, backendId)) ?? this.fromDisk(extId(agentId, backendId));
     if (!s) return;
     const previous = s.desktop;
+    // Only live owner state, never transcript updates, can start an observed
+    // desktop run. A bridge prompt already has its own run.
+    if (s.observedDesktopRun && (!state.connected || state.state === "idle" || state.turnId !== previous?.turnId)) {
+      if (state.connected && state.state === "idle" && state.completedTurnId === previous?.turnId) {
+        this.runs.transition(s.observedDesktopRun, state.stopReason === "cancelled" ? "cancelled" : "completed");
+      } else this.runs.transition(s.observedDesktopRun, "interrupted", "disconnected");
+      s.observedDesktopRun = undefined;
+    }
+    if (!s.turn && state.connected && state.state !== "idle" && state.turnId && !s.observedDesktopRun) {
+      const key = `desktop:${state.turnId}`;
+      const id = this.runs.create(s.meta, key, "observed", { nativeTurnId: state.turnId });
+      if (id) s.observedDesktopRun = this.runs.start(id, key);
+    }
     s.desktop = state;
     s.meta.connection = "desktop";
     if (state.title !== undefined) s.meta.title = state.title;
@@ -1286,7 +1350,7 @@ export class SessionManager implements AgentHandlers, McpHost {
     const s = this.sessions.get(extId(agentId, backendId));
     if (s) {
       const provider = cpaProvider(s.meta);
-      if (provider && quotaError(message)) {
+      if (!s.turn?.cancelled && provider && quotaError(message)) {
         this.quotaAvailable.delete(provider);
         s.meta.quotaBlocked = { provider, promptId: s.turn?.promptId ?? crypto.randomUUID(), at: Date.now() };
         this.cpa?.markProviderUnavailable(provider);
@@ -1432,6 +1496,7 @@ export class SessionManager implements AgentHandlers, McpHost {
       for (const pr of [...s.pending.values()]) this.settle(s, pr, pr.cancelValue, undefined);
       const queued = s.queue.splice(0);
       for (const q of queued) {
+        this.runs.transition(q.runId, "cancelled");
         this.appendEvent(s, { type: "dequeued", promptId: q.promptId, cancelled: true });
         q.reject(acp.RequestError.internalError(undefined, `Agent ${detail}`));
       }
@@ -1676,6 +1741,12 @@ export class SessionManager implements AgentHandlers, McpHost {
 
   private emitState(s: BridgeSession, stopReason?: string, completedTurn?: CompletedTurn): void {
     const state = s.state;
+    const runId = s.turn?.runId ?? s.observedDesktopRun;
+    if (runId && state !== s.emitted?.state) {
+      const blocking = [...s.pending.values()].find(p => codeawMeta(p.params).async !== true);
+      if (state === "requires_action") this.runs.transition(runId, "waiting", blocking?.kind === "elicitation" ? "input" : "approval");
+      else if (state === "running" && s.emitted?.state === "requires_action") this.runs.transition(runId, "running");
+    }
     const queued = s.queue.length;
     const desktopConnected = s.desktop?.connected;
     const nativeTurnId = s.desktop?.turnId;
@@ -2322,6 +2393,13 @@ export class SessionManager implements AgentHandlers, McpHost {
     };
   }
 
+  private duplicatePrompt(s: BridgeSession, promptId: string): acp.PromptResponse | Promise<acp.PromptResponse> | undefined {
+    const cancelled = this.dequeueStates(s).get(promptId)?.cancelled;
+    if (!cancelled && !this.receiptStates(s).has(promptId) && !this.runs.find(s.id, promptId)) return;
+    if (!cancelled && s.turn?.promptId === promptId) return s.turn.done;
+    return { stopReason: cancelled ? "cancelled" : "end_turn", _meta: { codeaw: { duplicate: true, promptId } } };
+  }
+
   async prompt(c: ClientHandle, params: acp.PromptRequest): Promise<acp.PromptResponse> {
     const s = this.requireLoaded(params.sessionId);
     if (!s.subscribers.has(c)) await this.attach(c, s);
@@ -2331,36 +2409,34 @@ export class SessionManager implements AgentHandlers, McpHost {
       throw acp.RequestError.invalidParams(undefined, "Invalid clientPromptId");
     }
     const promptId = clientPromptId ?? crypto.randomUUID();
-    if (this.dequeueStates(s).get(promptId)?.cancelled) return { stopReason: "cancelled", _meta: { codeaw: { duplicate: true, promptId } } };
-    if (this.receiptStates(s).has(promptId)) {
-      if (s.turn && s.turn.promptId === promptId) return s.turn.done;
-      return { stopReason: "end_turn", _meta: { codeaw: { duplicate: true, promptId } } };
-    }
+    const duplicate = this.duplicatePrompt(s, promptId);
+    if (duplicate) return duplicate;
+    this.requireRuntime();
     if (!s.turn && s.queue.length === 0 && this.desktopHolder(s)?.busy) {
       throw acp.RequestError.invalidRequest(undefined, "Claude Desktop is working on this chat right now. Send this after its turn there ends, or stop that turn first.");
     }
     await this.catchUpForSend(s);
     const agent = await this.activeForSend(s);
     // A removal request can race the asynchronous owner/agent connection.
-    if (this.dequeueStates(s).get(promptId)?.cancelled) return { stopReason: "cancelled", _meta: { codeaw: { duplicate: true, promptId } } };
-    if (this.receiptStates(s).has(promptId)) {
-      if (s.turn && s.turn.promptId === promptId) return s.turn.done;
-      return { stopReason: "end_turn", _meta: { codeaw: { duplicate: true, promptId } } };
-    }
+    const raced = this.duplicatePrompt(s, promptId);
+    if (raced) return raced;
     if (s.mcpSettingInProgress) throw acp.RequestError.invalidRequest(undefined, "A chat setting is being applied; try sending again in a moment");
     const blocks = params.prompt;
     // A deliberate user prompt replaces a pending automatic continuation.
-    if (s.meta.quotaBlocked) {
-      s.meta.quotaBlocked = undefined;
-      this.saveMeta(s);
-    }
+    this.requireRuntime();
+    this.supersedeQuota(s);
 
     const busy = s.turn !== undefined || (s.desktop?.connected && s.desktop.state !== "idle");
     // An unrelated prompt must not inherit an elevated delegated turn's authorization.
-    const canSteer = !s.turn?.delegation && delivery !== "queue" && agent.supportsSteering;
-    this.logUserMessage(s, blocks, promptId, { queued: busy, steered: busy && canSteer });
+    const steerTarget = s.turn?.runId ?? s.observedDesktopRun;
+    const steering = busy && steerTarget && !s.turn?.delegation && delivery !== "queue" && agent.supportsSteering &&
+      (s.meta.connection === "desktop" || s.backendGen === agent.generation);
+    const create = () => this.recorded(this.runs.create(s.meta, promptId, "interactive"));
+    const initialRun = steering ? undefined : create();
+    this.logUserMessage(s, blocks, promptId, { queued: busy, steered: !!steering });
     this.receipt(s, promptId, "received");
-    if (busy && canSteer && (s.meta.connection === "desktop" || s.backendGen === agent.generation)) {
+    if (steering) {
+      const targetTurn = s.turn;
       s.steering.add(promptId);
       try {
         const r = await agent.request<any>("_session/steering", {
@@ -2368,31 +2444,35 @@ export class SessionManager implements AgentHandlers, McpHost {
           prompt: this.withImageData(blocks),
           _meta: { steering: { idleBehavior: "promptRequired" }, codeaw: { promptId } },
         });
-        if (r?.outcome === "injected") {
+        if (r?.outcome !== "injected" && r?.outcome !== "promptRequired") throw new Error("Agent did not confirm steering");
+        if (r.outcome === "injected") {
+          this.runs.steer(steerTarget, promptId);
           this.logUserMessage(s, [{ type: "text", text: "" }], promptId, { queued: false, steered: true });
           this.receipt(s, promptId, "read");
-          return s.turn ? s.turn.done : { stopReason: "end_turn" };
+          return targetTurn ? targetTurn.done : { stopReason: "end_turn" };
         }
       } catch (err) {
-        if (s.meta.connection === "desktop") { this.receipt(s, promptId, "failed"); throw err; }
-        log.warn(`steering failed for ${s.id}, queueing instead: ${errorMessage(err)}`);
+        // No acknowledgement is not a rejection. Resending could execute twice.
+        this.receipt(s, promptId, "failed");
+        throw err;
       } finally {
         s.steering.delete(promptId);
       }
       this.logUserMessage(s, [{ type: "text", text: "" }], promptId, { queued: true, steered: false });
     }
+    const runId = initialRun ?? create();
     if (busy) {
       return new Promise<acp.PromptResponse>((resolve, reject) => {
-        s.queue.push({ promptId, blocks, resolve, reject });
+        s.queue.push({ runId, promptId, blocks, resolve, reject });
         this.emitState(s);
         // Steering can decline after the previous turn has already finished.
         this.startNext(s);
       });
     }
-    return this.runTurn(s, promptId, blocks);
+    return this.runTurn(s, runId, promptId, blocks);
   }
 
-  private runTurn(s: BridgeSession, promptId: string, blocks: acp.ContentBlock[], delegation?: Turn["delegation"], promptMeta?: Record<string, unknown>): Promise<acp.PromptResponse> {
+  private runTurn(s: BridgeSession, runId: string, promptId: string, blocks: acp.ContentBlock[], delegation?: Turn["delegation"], promptMeta?: Record<string, unknown>, retryOf?: string): Promise<acp.PromptResponse> {
     let resolveDone!: (r: acp.PromptResponse) => void;
     let rejectDone!: (e: unknown) => void;
     const done = new Promise<acp.PromptResponse>((res, rej) => {
@@ -2400,7 +2480,8 @@ export class SessionManager implements AgentHandlers, McpHost {
       rejectDone = rej;
     });
     done.catch(() => undefined);
-    s.turn = { promptId, startedAt: Date.now(), done, delegation };
+    const turn: Turn = { runId, promptId, startedAt: Date.now(), done, delegation };
+    s.turn = turn;
     s.work.reset();
     s.completedTurn = undefined;
     s.stopReason = undefined;
@@ -2409,13 +2490,15 @@ export class SessionManager implements AgentHandlers, McpHost {
       let result: acp.PromptResponse | undefined;
       let error: unknown;
       try {
+        this.recorded(this.runs.start(runId, promptId, retryOf));
         const agent = await this.activeForSend(s);
-        result = await agent.request<acp.PromptResponse>("session/prompt", { sessionId: s.meta.backendId, prompt: this.withImageData(blocks), _meta: { codeaw: { ...promptMeta, promptId } } });
+        this.requireRuntime();
+        if (turn.cancelled) result = { stopReason: "cancelled" };
+        else result = await agent.request<acp.PromptResponse>("session/prompt", { sessionId: s.meta.backendId, prompt: this.withImageData(blocks), _meta: { codeaw: { ...promptMeta, promptId } } });
       } catch (err) {
         error = err;
       }
-      const turn = s.turn;
-      const completedTurn = turn && { promptId: turn.promptId, startedAt: turn.startedAt, endedAt: Date.now() };
+      const completedTurn = { promptId: turn.promptId, startedAt: turn.startedAt, endedAt: Date.now() };
       for (const pr of [...s.pending.values()]) if (pr.turn === turn && pr.interaction) this.settle(s, pr, pr.cancelValue, undefined);
       s.turn = undefined;
       if (this.shuttingDown) { rejectDone(toRequestError(error ?? new Error("Bridge stopped"))); return; }
@@ -2423,6 +2506,9 @@ export class SessionManager implements AgentHandlers, McpHost {
         if (result.stopReason !== "cancelled") this.receipt(s, promptId, "read");
         // A companion check-in that found nothing to say leaves no message and no push.
         const silent = codeawMeta(result as any).silent === true;
+        const blocked = codeawMeta(result as any).blocked === true;
+        const state = result.stopReason === "cancelled" ? "cancelled" : blocked ? "failed" : "completed";
+        this.runs.transition(runId, state, blocked ? "blocked" : undefined, silent && state === "completed");
         if (silent) this.appendEvent(s, { type: "wakeup_silent", promptId });
         this.emitState(s, result.stopReason, completedTurn);
         if (!silent) this.push(s, "turn_end", undefined, () => !s.turn);
@@ -2432,12 +2518,15 @@ export class SessionManager implements AgentHandlers, McpHost {
         const e = toRequestError(error);
         const message = errorMessage(error);
         const provider = cpaProvider(s.meta);
-        if (provider && quotaError(message)) {
+        if (!turn.cancelled && provider && quotaError(message)) {
           this.quotaAvailable.delete(provider);
+          this.supersedeQuota(s);
           s.meta.quotaBlocked = { provider, promptId, at: Date.now() };
           this.cpa?.markProviderUnavailable(provider);
           this.saveMeta(s, true);
         }
+        if (s.meta.quotaBlocked?.promptId === promptId) this.runs.transition(runId, "paused", "quota");
+        else this.runs.transition(runId, "failed");
         this.appendEvent(s, { type: "error", message, code: e.code });
         this.emitState(s, "error", completedTurn);
         this.push(s, "error", message, () => true);
@@ -2451,11 +2540,11 @@ export class SessionManager implements AgentHandlers, McpHost {
   }
 
   private startNext(s: BridgeSession): void {
-    if (s.turn || (s.desktop?.connected && s.desktop.state !== "idle") || (s.meta.connection === "desktop" && !s.desktop?.connected)) return;
+    if (this.shuttingDown || s.turn || (s.desktop?.connected && s.desktop.state !== "idle") || (s.meta.connection === "desktop" && !s.desktop?.connected)) return;
     const next = s.queue.shift();
     if (!next) return;
     this.appendEvent(s, { type: "dequeued", promptId: next.promptId });
-    this.runTurn(s, next.promptId, next.blocks, undefined, next.meta).then(next.resolve, next.reject);
+    this.runTurn(s, next.runId, next.promptId, next.blocks, undefined, next.meta).then(next.resolve, next.reject);
   }
 
   /** Remove one unsent prompt without interrupting a turn or opening the backend. */
@@ -2476,6 +2565,7 @@ export class SessionManager implements AgentHandlers, McpHost {
     const queued = index < 0 ? undefined : s.queue.splice(index, 1)[0];
     // Persist even an unknown id: a late in-flight request must not resurrect it.
     this.appendEvent(s, { type: "dequeued", promptId, cancelled: true, removed: true });
+    this.runs.transition(queued?.runId, "cancelled");
     queued?.resolve({ stopReason: "cancelled" });
     this.emitState(s);
     return { removed: true };
@@ -2535,6 +2625,7 @@ export class SessionManager implements AgentHandlers, McpHost {
   }
 
   private async fork(s: BridgeSession, messageId: string, prompt: acp.ContentBlock[], promptId: string, replace: boolean): Promise<Record<string, unknown>> {
+    this.requireRuntime();
     const { plan, agent } = await this.checkFork(s, messageId);
     const token = this.mcpToken(agent);
     // A fork copies the transcript, desktop instructions included.
@@ -2580,9 +2671,11 @@ export class SessionManager implements AgentHandlers, McpHost {
       await this.removeChat(fork.id, fork, { native: true });
       throw err;
     }
+    const originRunId = plan.originPromptId ? this.runs.find(s.id, plan.originPromptId)?.runId : undefined;
+    const runId = this.recorded(this.runs.create(fork.meta, promptId, "interactive", { originRunId }));
     this.logUserMessage(fork, prompt, promptId, { queued: false, steered: false });
     this.receipt(fork, promptId, "received");
-    void this.runTurn(fork, promptId, prompt);
+    void this.runTurn(fork, runId, promptId, prompt);
     this.activity(fork);
     if (replace) {
       if (this.isBusy(s)) log.info(`kept ${s.id}: it became busy while its edited branch was created`);
@@ -2667,8 +2760,10 @@ export class SessionManager implements AgentHandlers, McpHost {
     if (!s) return;
     const turn = s.turn;
     if (turn) turn.cancelled = true;
+    this.runs.transition(turn?.runId ?? s.observedDesktopRun, "cancelling");
     for (const pr of [...s.pending.values()]) this.settle(s, pr, pr.cancelValue, undefined);
     for (const q of s.queue.splice(0)) {
+      this.runs.transition(q.runId, "cancelled");
       this.appendEvent(s, { type: "dequeued", promptId: q.promptId, cancelled: true });
       q.resolve({ stopReason: "cancelled" });
     }
@@ -2726,6 +2821,7 @@ export class SessionManager implements AgentHandlers, McpHost {
     if (s.meta.connection !== "desktop") await this.cancel(c, { sessionId: s.id });
     else {
       for (const queued of s.queue.splice(0)) {
+        this.runs.transition(queued.runId, "cancelled");
         this.appendEvent(s, { type: "dequeued", promptId: queued.promptId, cancelled: true });
         queued.resolve({ stopReason: "cancelled" });
       }
@@ -2794,6 +2890,7 @@ export class SessionManager implements AgentHandlers, McpHost {
         for (const sub of s.subscribers) this.attachedTo.get(sub)?.delete(s);
       }
       this.store.delete(id);
+      this.runs.forget(id);
       this.sessions.delete(id);
       this.nativeInfo.delete(id);
       this.orphans.delete(id);

@@ -248,6 +248,12 @@ describe("sessions", () => {
     await c.notify("session/cancel", { sessionId: s.sessionId });
     expect((await long).stopReason).toBe("cancelled");
     expect((await dropped).stopReason).toBe("cancelled");
+    const { runs } = tb.bridge.manager.listRuns({ sessionId: s.sessionId });
+    expect(runs.map(r => [r.state, r.attempt])).toEqual([
+      ["cancelled", 0], ["cancelled", 1], ["completed", 1], ["completed", 1],
+    ]);
+    expect(tb.bridge.manager.runEvents({ sessionId: s.sessionId, runId: runs[1].runId }).events.slice(-2).map(e => e.type))
+      .toEqual(["run.cancelling", "run.cancelled"]);
     expect(c.text(s.sessionId)).not.toContain("never");
   });
 
@@ -286,6 +292,10 @@ describe("sessions", () => {
     expect(c.text(s.sessionId)).toContain("[steer:look here]");
     const steered = c.updates(s.sessionId).find((u) => u.update._meta?.codeaw?.steered);
     expect(steered.update.content.text).toBe("look here");
+    const { runs } = await c.request("_codeaw/runs/list", { sessionId: s.sessionId });
+    expect(runs).toHaveLength(1);
+    const { events } = await c.request("_codeaw/runs/events", { sessionId: s.sessionId, runId: runs[0].runId });
+    expect(events.find((e: any) => e.type === "run.steered").payload.promptId).toBe(steered.update._meta.codeaw.promptId);
   });
 
   it("survives an agent crash and restores the mode after resume", async () => {
@@ -299,6 +309,7 @@ describe("sessions", () => {
     const r = await c.request("session/prompt", promptText(s.sessionId, "echo back again"));
     expect(r.stopReason).toBe("end_turn");
     expect(c.text(s.sessionId)).toContain("back again");
+    expect(tb.bridge.manager.listRuns({ sessionId: s.sessionId }).runs.map(r => r.state)).toEqual(["completed", "failed"]);
     const cfg = c.updates(s.sessionId).filter((u) => u.update.sessionUpdate === "config_option_update").pop();
     expect(cfg.update.configOptions[0].currentValue).toBe("code");
   });

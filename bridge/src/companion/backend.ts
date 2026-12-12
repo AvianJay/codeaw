@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { extId } from "../session/identity.js";
 import fs from "node:fs";
 import path from "node:path";
 import * as acp from "@agentclientprotocol/sdk";
@@ -456,7 +457,7 @@ export class CompanionBackend implements AgentBackend {
     try {
       if (entry.source === "builtin") {
         const ctx: ToolContext = {
-          cwd: chat.cwd, filePath: this.service.filePaths(chat.cwd), sessionId: `${this.id}:${chat.id}`, signal, memory: this.service.memory, scheduler: this.service.scheduler,
+          cwd: chat.cwd, filePath: this.service.filePaths(chat.cwd), sessionId: extId(this.id, chat.id), signal, memory: this.service.memory, scheduler: this.service.scheduler,
           homeSessionId: this.service.homeSessionId(),
           progress: (text) => this.emit(chat, { sessionUpdate: "tool_call_update", toolCallId, content: [{ type: "content", content: { type: "text", text: "```\n" + clip(text.trim(), 8000) + "\n```" } }] }),
         };

@@ -246,6 +246,7 @@ const app = acp
     const arg = rest.join(" ");
     try {
       switch (cmd) {
+        case "quota-failure": throw acp.RequestError.internalError(undefined, "quota exceeded");
         case "native-subagents": {
           s.nativeHistory = [{ sessionId, update: s.history.at(-1)! }];
           const native = async (owner: string, update: any) => {

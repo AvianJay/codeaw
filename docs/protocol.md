@@ -130,6 +130,7 @@ The response is a normal `InitializeResponse` with
   "version": 1,
   "host": "my-pc",
   "projectless": true,                // supports managed no-project conversations
+  "runEvents": 1,                     // local Run API v1; false if storage is unavailable
   "editPrompts": true,                // supports _codeaw/session/fork (editing sent messages)
   "fileArchives": true,               // supports authenticated POST /api/fs/archive
   "autoAccept": {                     // bridge-side permission auto-accept defaults (absent on older bridges)
@@ -580,6 +581,64 @@ on its own (a reload from the computer, a chat continued in another app) gets no
 part of the import as live updates. It gets a `full` replay of the new log and
 then `_codeaw/replay {mode: "complete", epoch, lastSeq, before?}`, which ends that
 replay as a load response would.
+
+## Local Run ledger (v1)
+
+`initialize._meta.codeaw.runEvents === 1` advertises two read-only requests on
+an authenticated connection. Older clients need not make either request. There
+are no new unsolicited messages or changes to session replay, history epochs,
+`session/prompt` responses, or the provider's session namespace.
+
+- `_codeaw/runs/list` takes `{sessionId, before?}` and returns `{runs, nextBefore}`.
+  Up to 50 runs in reverse creation order. Pass back `nextBefore` unchanged;
+  `null` means the end. Only the requested, non-deleted chat is queried.
+- `_codeaw/runs/events` takes `{sessionId, runId, after?}` and returns
+  `{events, nextAfter}`. Up to 100 events in increasing per-run sequence order.
+  `after` is exclusive (default 0); `nextAfter` is null at the current end.
+  Use the last `seq` to check for new revisions. Unknown or mismatched run IDs
+  return no events. Neither request needs to open the provider.
+
+A `Run` snapshot has `schemaVersion: 1`, a stable `ownerRuntimeId` scoped to the
+runtime database, `runId`, `rootRunId`, optional `parentRunId` (delegation with a
+known parent) or `originRunId` (edited message), `sessionId`, `agentId`,
+`backendId`, `promptId`, `kind`, `state`, `attempt`, `revision`, `createdAt`,
+`updatedAt`, and, when applicable, `startedAt`, `endedAt`, `turnId`, `reason`,
+`scheduleId`, `nativeTurnId`, `delivery`. Times are Unix milliseconds. `turnId`
+identifies an execution attempt, not the client input, native provider turn or
+session. A queued input has attempt 0. A quota continuation increments the
+attempt and replaces `turnId` and `promptId`, retaining earlier input mappings.
+A pre-ledger continuation starts a background run. A silent wake-up is a
+completed scheduled run with `delivery: "silent"`, not a separate state.
+
+Events carry `{v: 1, eventId, type, ownerRuntimeId, runId, rootRunId,
+parentRunId?, sessionId, turnId?, seq, revision, occurredAt, visibility: "local",
+payload: {kind, state, reason?, delivery?, promptId, attempt}}`. In v1 there is
+one event per revision, starting at 1. `run.created` records `queued`, followed
+by `run.started` when dispatched. `run.waiting` (approval/input) and `run.paused`
+(quota) can return to running via `run.resumed`. `run.cancelling` is a request,
+not confirmation. Terminal events are `run.completed`, `run.failed`,
+`run.cancelled` and `run.interrupted`. `run.steered` records another input ID on
+the original run. Only an explicit `promptRequired` queues a declined steer;
+a lost acknowledgement fails the receipt rather than sending the message twice.
+Observed runs use live Claude cycles or active Desktop owner state, not history
+chunks or completed snapshots. A lost owner is not proof of cancellation.
+
+`<dataDir>/runtime.sqlite` is separate from session JSONL. No history backfill.
+A single writer holds an exclusive SQLite lock; schema upgrades use
+`PRAGMA user_version` and a transaction. Snapshot, input ID and event commit
+together. The ledger contains identifiers and lifecycle data, not message text,
+tool arguments, results or raw errors. Deleting a chat also removes its ledger
+rows when storage is available. Stop the bridge before copying the database
+for backup; keep the data directory together. Node 22.12 requires
+`--experimental-sqlite`; Node 22.13+ and packaged Bun use built-in SQLite.
+
+The session manager still owns scheduling and execution. Startup marks abandoned
+queued, running, waiting and cancelling runs interrupted; it never dispatches from
+this ledger. Existing quota recovery still uses the session's `quotaBlocked`
+marker. If storage is locked, unsupported, corrupt or fails, recording is disabled,
+the bridge logs a warning and refuses new managed dispatches until restart.
+Already dispatched or externally owned provider work may continue. A run is not
+a side-effect receipt or a durable approval; neither is replayed from these events.
 
 ## Prompts
 
