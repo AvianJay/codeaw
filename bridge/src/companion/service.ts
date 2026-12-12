@@ -17,7 +17,8 @@ import { McpHub } from "./mcp-client.js";
 import { MemoryStore, MEMORY_TYPES } from "./memory.js";
 import { memoryExtractionPrompt } from "./prompt.js";
 import { Scheduler, type FireResult, type Schedule, type ScheduleInput } from "./scheduler.js";
-import { companionPaths, localNow, stopAllJobs } from "./tools.js";
+import { toolCatalog } from "./registry.js";
+import { builtinTools, companionPaths, localNow, stopAllJobs } from "./tools.js";
 
 const log = logger("companion");
 const MODELS_TTL_MS = 10 * 60_000;
@@ -93,6 +94,12 @@ export class CompanionService {
   /** Whether the config has a companion section (the agent then appears in the app). */
   static wanted(loaded: LoadedConfig): boolean {
     return !!loaded.config.companion && loaded.config.companion.enabled;
+  }
+
+  catalog() {
+    const home = this.backend?.homeTools();
+    return { tools: toolCatalog(builtinTools(this.fetchImpl), home?.model ?? this.config.model,
+      this.enabled && !!this.config.apiKey, home?.observed), discovered: !!home?.observed };
   }
 
   filePaths(cwd: string) { return companionPaths(this.loaded, cwd); }

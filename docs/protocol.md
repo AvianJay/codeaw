@@ -1138,9 +1138,12 @@ loop. New chats default to `ask`. Saved modes survive upgrades. In `ask`, shell,
 file changes, external MCP tools (including those with `readOnlyHint`) and privileged
 Codeaw MCP tools require `session/request_permission`. Generic auto-accept and
 delegated approval never answer companion requests. Background shell starts,
-`schedule_cancel` and `fetch_url` require `allow_once` even in `full`. Requests expire
+`move_file`, bridge `show_files`, `schedule_cancel` and `fetch_url` require `allow_once` even in `full`. Requests expire
 after two minutes. URL fetch rejects redirects and limits responses to 8 MiB.
-Shell jobs belong to their originating chat. Both foreground and background jobs
+Successful fetch results include source metadata in `rawOutput.source` (URL minus
+query/fragment, `fetchedAt`, HTTP `status`, and SHA-256 of the downloaded bytes).
+Original tool inputs may still contain full URLs. Shell jobs belong to their
+originating chat and include their initiating Run ID in status reports. Both foreground and background jobs
 have a default 120-second timeout, capped at 1800 seconds. Timeout requests a process
 tree stop. Native file tools check resolved paths against chat and workspace roots,
 protect bridge state and allow read-only access to device uploads. Shell and external
@@ -1156,6 +1159,29 @@ model and are stored in the log as `codeaw-blob:` references (for every agent).
 `initialize._meta.codeaw.companion` is `{supported: true, enabled, configured, agentId,
 name, petId?, homeSessionId?}`. The home chat is the companion's own projectless chat;
 scheduled wake-ups run there unless the schedule names another companion chat.
+
+**Tool catalog.** Paired clients can inspect tool `id`, `version`, model-facing
+`name`, `source` (native, bridge, mcp, provider), `capability`, `effects`, `risk`,
+`approval` (none, ask, always, unavailable), `scheduled`, `available` and optional
+`reason`/`server`. `ask` follows chat mode; background shell always asks. MCP
+entries are a snapshot from the home chat's last foreground discovery in memory
+(`discovered`); listing never starts processes or connects to servers. Hosted
+search reflects model-family support, not a provider health check. Runtime
+presence is a PATH check, not proof of usable isolation. No general Python or
+Node sandbox is provided. An attempted unavailable runtime call blocks its batch;
+the separate, privileged `shell` tool is not a substitute for isolation.
+
+**Native files.** `copy_file` (up to 64 MiB) and `move_file` (same filesystem
+with hard-link support) take `source` and `destination` and never overwrite.
+`data_script` v1 takes these plus `columns` and ordered `steps` (`filter` on
+`field` and `equals`, `sort` on `field` with optional `descending`, `count_by`
+on `field` producing that key and `count`, or `limit` to `rows`). It interprets
+only these operations: UTF-8 JSON array of up to 5,000 flat rows / 1 MiB, 12 steps,
+32 output columns, new CSV, Markdown table or JSON up to 2 MiB. No general code,
+network, or subprocess. Source and destination metadata, including all files in
+`show_files`, are checked again before dispatch. Cards share local files with
+paired devices; they are not immutable copies. New receipts identify the tool by
+namespaced ID in `capability`; older unqualified receipts remain readable.
 
 **Schedule review.** `schedule_create` can only create disabled drafts. A paired
 client reviews the entire prompt, timing, target and silent flag. Send the current
@@ -1193,6 +1219,7 @@ files. Restoration by opaque ID never replaces an existing fact.
 
 | method | params | result |
 |---|---|---|
+| `_codeaw/companion/tools/list` | – | `{tools, discovered}` (see Tool catalog) |
 | `_codeaw/companion/get` | – | settings without the key (`configured` says whether one is set), `mcpServers`, `pets` |
 | `_codeaw/companion/configure` | `{settings}` (any of `enabled`, `baseUrl`, `apiKey`, `model`, `effort`, `fast`, `utilityModel`, `mode`, `persona`, `briefing`, `checkins`, `quietHours` (null clears), `importClaudeMcp`, `disabledMcpServers`) | like `get`; written to `config.yaml` keeping comments |
 | `_codeaw/companion/home` | – | `{sessionId}` of the home chat, created on first use |

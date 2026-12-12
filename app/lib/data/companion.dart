@@ -158,6 +158,22 @@ class CompanionSchedule {
       '${d.month}/${d.day} ${d.hour.toString().padLeft(2, '0')}:${d.minute.toString().padLeft(2, '0')}';
 }
 
+class CompanionTool {
+  CompanionTool(this.json);
+  final Map<String, dynamic> json;
+  String get name => json['name'] as String;
+  String get id => json['id'] as String;
+  String get source => json['source'] as String;
+  String get capability => json['capability'] as String;
+  String get risk => json['risk'] as String;
+  String get approval => json['approval'] as String;
+  bool get available => json['available'] == true;
+  bool get scheduled => json['scheduled'] == true;
+  String? get reason => json['reason'] as String?;
+}
+
+typedef CompanionCatalog = ({List<CompanionTool> tools, bool discovered});
+
 class CompanionActivity {
   CompanionActivity(this.json);
   final Map<String, dynamic> json;
@@ -216,6 +232,14 @@ class CompanionApi extends ChangeNotifier {
   }
 
   Future<String> home() async => '${(await _call('home'))['sessionId']}';
+
+  Future<CompanionCatalog> catalog() async {
+    final r = await _call('tools/list');
+    return (
+      discovered: r['discovered'] == true,
+      tools: (r['tools'] as List).whereType<Map<String, dynamic>>().map(CompanionTool.new).toList(),
+    );
+  }
 
   Future<CompanionMemories> memories() async {
     final r = await _call('memory/list');

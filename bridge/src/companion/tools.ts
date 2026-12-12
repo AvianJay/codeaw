@@ -8,6 +8,7 @@ import type * as acp from "@agentclientprotocol/sdk";
 import { isInside, realPath } from "../util/paths.js";
 import type { LoadedConfig } from "../config.js";
 import { desktopEnvironment } from "../util/environment.js";
+import { nativeFiles } from "./native-files.js";
 import type { MemoryStore } from "./memory.js";
 import type { Scheduler, ScheduleInput } from "./scheduler.js";
 
@@ -15,6 +16,7 @@ export interface ToolImage { data: string; mimeType: string }
 
 export interface ToolOutput {
   text: string;
+  source?: { url: string; fetchedAt: string; status: number; sha256: string };
   images?: ToolImage[];
   diff?: { path: string; oldText: string | null; newText: string };
   /** Shell output shown as a terminal-like block in the app. */
@@ -26,6 +28,7 @@ export interface ToolContext {
   cwd: string;
   filePath: (input: string, write?: boolean) => string;
   sessionId: string;
+  runId?: string;
   signal: AbortSignal;
   memory: MemoryStore;
   scheduler?: Scheduler;
@@ -40,8 +43,8 @@ export interface BuiltinTool {
   description: string;
   parameters: Record<string, unknown>;
   kind: acp.ToolKind;
-  /** Needs approval in `ask` mode. */
-  risky: boolean;
+  /** Canonical resources bound to the operation before and after approval. */
+  resources?(args: any, resolve: ToolContext["filePath"]): string[];
   title(args: any): string;
   locations?(args: any, ctx: ToolContext): acp.ToolCallLocation[];
   run(args: any, ctx: ToolContext): Promise<ToolOutput>;
@@ -106,6 +109,7 @@ export function companionPaths(loaded: LoadedConfig, cwd: string): ToolContext["
       if (parent === ancestor) throw new ToolFailure("No accessible parent folder");
       ancestor = parent;
     }
+    if (write && ancestor === file && fs.lstatSync(file).isSymbolicLink()) throw new ToolFailure("Cannot modify a symbolic link");
     const canonical = path.resolve(fs.realpathSync.native(ancestor), path.relative(ancestor, file));
     check(canonical, write);
     if (ancestor === file) {
@@ -129,7 +133,7 @@ function decode(buf: Buffer): string {
 
 // ───────────────────────────── shell ─────────────────────────────
 
-interface Job { id: string; owner: string; command: string; child: ChildProcess; output: string; exitCode?: number | null; started: number; ended?: number }
+interface Job { id: string; runId?: string; owner: string; command: string; child: ChildProcess; output: string; exitCode?: number | null; started: number; ended?: number }
 const jobs = new Map<string, Job>();
 
 function shellInvocation(command: string): { file: string; args: string[] } {
@@ -167,7 +171,7 @@ function startShell(command: string, cwd: string, owner: string): Job {
 
 function jobSummary(job: Job): string {
   const state = job.ended ? `exited with code ${job.exitCode}` : `running for ${Math.round((Date.now() - job.started) / 1000)} s`;
-  return `[${job.id}] ${state}\n${clip(job.output.trim() || "(no output yet)")}`;
+  return `[${job.id}] ${job.runId ? `run ${job.runId} · ` : ""}${state}\n${clip(job.output.trim() || "(no output yet)")}`;
 }
 
 const shell: BuiltinTool = {
@@ -185,7 +189,6 @@ const shell: BuiltinTool = {
     required: ["command"],
   },
   kind: "execute",
-  risky: true,
   title: (a) => (a?.background === true ? "[背景] " : "") + String(a?.command ?? "shell").slice(0, 200),
   async run(args, ctx) {
     const command = str(args, "command")!;
@@ -196,12 +199,16 @@ const shell: BuiltinTool = {
       throw new ToolFailure("Too many active shell jobs");
     }
     const job = startShell(command, cwd, ctx.sessionId);
+    job.runId = ctx.runId;
     jobs.set(job.id, job);
     if (args.background === true) {
-      const timer = setTimeout(() => killTree(job.child), timeout);
+      const abort = () => killTree(job.child);
+      ctx.signal.addEventListener("abort", abort, { once: true });
+      const timer = setTimeout(abort, timeout);
       timer.unref();
       job.child.once("close", () => {
         clearTimeout(timer);
+        ctx.signal.removeEventListener("abort", abort);
         setTimeout(() => jobs.delete(job.id), 10 * 60_000).unref();
       });
       return { text: `Started in the background.\n${jobSummary(job)}`, terminal: job.output };
@@ -241,7 +248,6 @@ const shellStatus: BuiltinTool = {
   description: "Show the output so far of background shell jobs (all jobs when id is omitted).",
   parameters: { type: "object", properties: { id: { type: "string" } } },
   kind: "read",
-  risky: false,
   title: (a) => `shell_status ${a?.id ?? ""}`.trim(),
   async run(args, ctx) {
     if (args?.id) {
@@ -251,7 +257,7 @@ const shellStatus: BuiltinTool = {
     }
     const owned = [...jobs.values()].filter((j) => j.owner === ctx.sessionId);
     if (!owned.length) return { text: "No background jobs." };
-    return { text: owned.map((j) => `${j.id}: ${j.command.slice(0, 120)} — ${j.ended ? `exit ${j.exitCode}` : "running"}`).join("\n") };
+    return { text: owned.map((j) => `${j.id}${j.runId ? ` (run ${j.runId})` : ""}: ${j.command.slice(0, 120)} — ${j.ended ? `exit ${j.exitCode}` : "running"}`).join("\n") };
   },
 };
 
@@ -260,7 +266,6 @@ const shellKill: BuiltinTool = {
   description: "Stop a background shell job and its child processes.",
   parameters: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
   kind: "execute",
-  risky: true,
   title: (a) => `shell_kill ${a?.id ?? ""}`,
   async run(args, ctx) {
     const job = jobs.get(str(args, "id")!);
@@ -286,7 +291,6 @@ const readFile: BuiltinTool = {
     required: ["path"],
   },
   kind: "read",
-  risky: false,
   title: (a) => `Read ${a?.path ?? ""}`,
   locations: (a, ctx) => a?.path ? [{ path: resolvePath(String(a.path), ctx.cwd) }] : [],
   async run(args, ctx) {
@@ -312,27 +316,48 @@ const readFile: BuiltinTool = {
   },
 };
 
+// Exclusive sibling staging prevents partial edits and preserves POSIX permissions.
+function replaceText(file: string, text: string) {
+  const stat = fs.statSync(file, { throwIfNoEntry: false });
+  if (stat) fs.accessSync(file, fs.constants.W_OK);
+  const mode = stat ? stat.mode & 0o777 : 0o600;
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = path.join(path.dirname(file), `.codeaw-${crypto.randomUUID()}.tmp`);
+  const fd = fs.openSync(tmp, "wx", mode);
+  try {
+    try { fs.writeFileSync(fd, text); } finally { fs.closeSync(fd); }
+    fs.renameSync(tmp, file);
+  } catch (err) { fs.rmSync(tmp, { force: true }); throw err; }
+}
+
 const writeFile: BuiltinTool = {
   name: "write_file",
+  resources(args, resolve) {
+    if (typeof args.content !== "string") throw new ToolFailure("content must be a string");
+    return [resolve(str(args, "path")!, true)];
+  },
   description: "Create or overwrite a file with the given content (folders are created).",
   parameters: { type: "object", properties: { path: { type: "string" }, content: { type: "string" } }, required: ["path", "content"] },
   kind: "edit",
-  risky: true,
   title: (a) => `Write ${a?.path ?? ""}`,
   locations: (a, ctx) => a?.path ? [{ path: resolvePath(String(a.path), ctx.cwd) }] : [],
   async run(args, ctx) {
     const file = ctx.filePath(str(args, "path")!, true);
-    const content = typeof args.content === "string" ? args.content : "";
-    let oldText: string | null = null;
-    try { oldText = fs.readFileSync(file, "utf8"); } catch { /* new file */ }
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, content);
+    if (typeof args.content !== "string") throw new ToolFailure("content must be a string");
+    const content = args.content;
+    const oldText = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : null;
+    replaceText(file, content);
     return { text: `${oldText === null ? "Created" : "Wrote"} ${file} (${Buffer.byteLength(content)} bytes)`, diff: { path: file, oldText, newText: content } };
   },
 };
 
 const editFile: BuiltinTool = {
   name: "edit_file",
+  resources(args, resolve) {
+    if (typeof args.new_string !== "string") throw new ToolFailure("new_string must be a string");
+    str(args, "old_string");
+    return [resolve(str(args, "path")!, true)];
+  },
   description: "Replace exact text in a file. old_string must match exactly once unless replace_all is true.",
   parameters: {
     type: "object",
@@ -340,13 +365,13 @@ const editFile: BuiltinTool = {
     required: ["path", "old_string", "new_string"],
   },
   kind: "edit",
-  risky: true,
   title: (a) => `Edit ${a?.path ?? ""}`,
   locations: (a, ctx) => a?.path ? [{ path: resolvePath(String(a.path), ctx.cwd) }] : [],
   async run(args, ctx) {
     const file = ctx.filePath(str(args, "path")!, true);
     const oldString = typeof args.old_string === "string" ? args.old_string : "";
-    const newString = typeof args.new_string === "string" ? args.new_string : "";
+    if (typeof args.new_string !== "string") throw new ToolFailure("new_string must be a string");
+    const newString = args.new_string;
     if (!oldString) return { text: "old_string must not be empty; use write_file to create files", isError: true };
     const text = fs.readFileSync(file, "utf8");
     // Files with Windows line endings still match strings written with \n.
@@ -357,7 +382,7 @@ const editFile: BuiltinTool = {
     if (count === 0) return { text: "old_string was not found in the file", isError: true };
     if (count > 1 && args.replace_all !== true) return { text: `old_string matches ${count} places; add context or set replace_all`, isError: true };
     const next = args.replace_all === true ? text.split(find).join(replace) : text.replace(find, () => replace);
-    fs.writeFileSync(file, next);
+    replaceText(file, next);
     return { text: `Edited ${file} (${count} replacement${count > 1 ? "s" : ""})`, diff: { path: file, oldText: text, newText: next } };
   },
 };
@@ -367,7 +392,6 @@ const listDir: BuiltinTool = {
   description: "List a folder's entries with type, size and modification time.",
   parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
   kind: "read",
-  risky: false,
   title: (a) => `List ${a?.path ?? ""}`,
   async run(args, ctx) {
     const dir = ctx.filePath(str(args, "path")!);
@@ -405,7 +429,6 @@ const searchFiles: BuiltinTool = {
     },
   },
   kind: "search",
-  risky: false,
   title: (a) => `Search ${a?.name ?? ""} ${a?.content ?? ""}`.trim(),
   async run(args, ctx) {
     const root = ctx.filePath(args.path ? String(args.path) : ".");
@@ -469,7 +492,6 @@ export function fetchUrlTool(fetchImpl: typeof fetch = fetch): BuiltinTool {
     description: "Download a web page (as readable text) or an image from a URL.",
     parameters: { type: "object", properties: { url: { type: "string" } }, required: ["url"] },
     kind: "fetch",
-    risky: false,
     title: (a) => `Fetch ${a?.url ?? ""}`,
     async run(args, ctx) {
       const url = str(args, "url")!;
@@ -496,12 +518,15 @@ export function fetchUrlTool(fetchImpl: typeof fetch = fetch): BuiltinTool {
         } finally { reader.releaseLock(); }
       }
       const buf = Buffer.concat(chunks);
+      // Keep provenance without persisting signed query strings in metadata.
+      const source = { url: parsed.origin + parsed.pathname, fetchedAt: new Date().toISOString(), status: res.status, sha256: crypto.createHash("sha256").update(buf).digest("hex") };
+      const label = `${source.url} · ${source.fetchedAt} · HTTP ${res.status}`;
       if (/^image\/(png|jpeg|gif|webp)/.test(type) && buf.length <= MAX_IMAGE_BYTES) {
-        return { text: `${url} (HTTP ${res.status}, ${buf.length} bytes)`, images: [{ data: buf.toString("base64"), mimeType: type.split(";")[0] }] };
+        return { source, isError: !res.ok, text: `${label} (${buf.length} bytes)`, images: [{ data: buf.toString("base64"), mimeType: type.split(";")[0] }] };
       }
       const raw = buf.subarray(0, 3 * 1024 * 1024).toString("utf8");
       const text = /html/.test(type) ? htmlToText(raw) : raw;
-      return { text: `HTTP ${res.status} ${type}\n\n${clip(text, 40_000)}`, isError: !res.ok };
+      return { source, text: `${label} ${type}\n\n${clip(text, 40_000)}`, isError: !res.ok };
     },
   };
 }
@@ -513,7 +538,6 @@ const memorySearch: BuiltinTool = {
   description: "Search long-term memory and any existing journal entries by keywords.",
   parameters: { type: "object", properties: { query: { type: "string" }, limit: { type: "number" } }, required: ["query"] },
   kind: "search",
-  risky: false,
   title: (a) => `Recall "${a?.query ?? ""}"`,
   async run(args, ctx) {
     const hits = ctx.memory.search(str(args, "query")!, Math.min(30, Number(args.limit) || 10));
@@ -527,7 +551,6 @@ const memoryRead: BuiltinTool = {
   description: "Read one memory in full by name, or a day's journal with name journal/YYYY-MM-DD.",
   parameters: { type: "object", properties: { name: { type: "string" } }, required: ["name"] },
   kind: "read",
-  risky: false,
   title: (a) => `Recall ${a?.name ?? ""}`,
   async run(args, ctx) {
     const name = str(args, "name")!;
@@ -554,7 +577,6 @@ const memoryWrite: BuiltinTool = {
     required: ["name", "description", "type", "body"],
   },
   kind: "edit",
-  risky: false,
   title: (a) => `Remember ${a?.name ?? ""}`,
   async run(args, ctx) {
     ctx.memory.propose({ op: "write", input: { name: str(args, "name")!, description: str(args, "description")!, type: str(args, "type", false), body: str(args, "body")!, when: str(args, "when", false) } }, ctx.sessionId);
@@ -567,7 +589,6 @@ const memoryDelete: BuiltinTool = {
   description: "Propose deleting a memory that is wrong or no longer true.",
   parameters: { type: "object", properties: { name: { type: "string" } }, required: ["name"] },
   kind: "delete",
-  risky: false,
   title: (a) => `Forget ${a?.name ?? ""}`,
   async run(args, ctx) {
     ctx.memory.propose({ op: "delete", name: str(args, "name")! }, ctx.sessionId);
@@ -580,7 +601,6 @@ const profileUpdate: BuiltinTool = {
   description: "Propose rewriting the user's core profile: the short, always-loaded summary of who they are (name, school/work, language, timezone, key preferences). Keep it under 40 lines.",
   parameters: { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
   kind: "edit",
-  risky: false,
   title: () => "Update profile",
   async run(args, ctx) {
     ctx.memory.propose({ op: "profile", text: str(args, "text")! }, ctx.sessionId);
@@ -621,7 +641,6 @@ const scheduleCreate: BuiltinTool = {
     required: ["label", "prompt", "kind"],
   },
   kind: "other",
-  risky: false,
   title: (a) => `Schedule ${a?.label ?? ""}`,
   async run(args, ctx) {
     if (!ctx.scheduler) return { text: "Schedules are not available", isError: true };
@@ -636,7 +655,6 @@ const scheduleList: BuiltinTool = {
   description: "List your schedules and reminders.",
   parameters: { type: "object", properties: {} },
   kind: "read",
-  risky: false,
   title: () => "List schedules",
   async run(_args, ctx) {
     if (!ctx.scheduler) return { text: "Schedules are not available", isError: true };
@@ -650,7 +668,6 @@ const scheduleCancel: BuiltinTool = {
   description: "Delete a schedule by id (built-in briefing and check-ins can only be turned off in the app's companion settings).",
   parameters: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
   kind: "delete",
-  risky: false,
   title: (a) => `Cancel schedule ${a?.id ?? ""}`,
   async run(args, ctx) {
     if (!ctx.scheduler) return { text: "Schedules are not available", isError: true };
@@ -665,7 +682,6 @@ const now: BuiltinTool = {
   description: "The PC's current local date, time, weekday and time zone.",
   parameters: { type: "object", properties: {} },
   kind: "other",
-  risky: false,
   title: () => "Check the time",
   async run() {
     return { text: localNow() };
@@ -683,7 +699,7 @@ export function localNow(d = new Date()): string {
 }
 
 export function builtinTools(fetchImpl: typeof fetch = fetch): BuiltinTool[] {
-  return [shell, shellStatus, shellKill, readFile, writeFile, editFile, listDir, searchFiles, fetchUrlTool(fetchImpl),
+  return [shell, shellStatus, shellKill, readFile, writeFile, editFile, ...nativeFiles, listDir, searchFiles, fetchUrlTool(fetchImpl),
     memorySearch, memoryRead, memoryWrite, memoryDelete, profileUpdate, scheduleCreate, scheduleList, scheduleCancel, now];
 }
 

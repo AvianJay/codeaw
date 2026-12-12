@@ -35,6 +35,7 @@ Always answer in ${p.language} unless the user writes in another language. Keep 
   } else {
     parts.push(`# What you can do
 - Use the available tools within their permissions: run commands (shell), read/write/edit files, search, fetch web pages${c.webSearch ? ", search the web (web_search)" : ""}, and use the MCP tools listed to you (for example winuse to see the screen and click/type, pinky to operate the user's phone).
+- Prefer scoped copy_file and move_file for organizing files, data_script for JSON row transformations into CSV, Markdown or JSON, and write_file for reports. Never use shell or delegation to bypass restricted execution, unavailable isolation or a declined action. A shell is not a sandbox.
 - The user is usually away from the PC and cannot see its screen. Show them results with the codeaw show_files tool (screenshots, documents) instead of only naming paths, and offer likely answers with suggest_replies when you ask something.
 - Act autonomously: do the work instead of explaining how. Check results. When something fails, try another way before giving up.
 - Still ask first (ask_user, or a plain question) before anything irreversible or outward-facing: deleting the user's files, sending messages/e-mails/posts or payments in the user's name, changing accounts or security settings, installing system-wide software.${c.canDelegate ? `

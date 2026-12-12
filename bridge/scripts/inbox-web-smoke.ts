@@ -5,7 +5,9 @@ import { startTestBridge, TestClient, newFakeSession, promptText } from "../test
 
 // Build app/build/web first. No real agent, saved credential or user workspace.
 const webRoot = fileURLToPath(new URL("../../app/build/web/", import.meta.url));
-const tb = await startTestBridge({ webRoot, companion: { enabled: false } });
+const tb = await startTestBridge({ webRoot, companion: {
+  enabled: true, apiKey: "fake", briefing: { enabled: false }, checkins: { enabled: false },
+}, fetchImpl: async () => Response.json({ data: [] }) });
 let client: TestClient | undefined;
 try {
   const browser = await chromium.launch({ channel: process.env.CODEAW_BROWSER_CHANNEL ?? "msedge", headless: true });
@@ -28,6 +30,20 @@ try {
     await client.waitFor(() => client!.text(sessionId).includes("rejected"));
     assert.equal((await turn).stopReason, "end_turn");
     assert.deepEqual(tb.bridge.manager.inbox(), { pending: [], uncertain: [] });
+    await page.goto(`${tb.http}/#/companion/manage?tab=tools`);
+    await expect(page.getByRole("tab", { name: "工具", selected: true })).toBeVisible();
+    const search = page.getByRole("textbox", { name: "搜尋工具或能力" });
+    const panel = page.getByRole("tabpanel");
+    for (const [term, detail] of [["data_script", "可用 · 依模式詢問"], ["move_file", "每次詢問"], ["python", "不可用"]]) {
+      await search.click();
+      await page.keyboard.press("ControlOrMeta+A");
+      await page.keyboard.type(term);
+      await expect(panel).toContainText(term);
+      await expect(panel).toContainText(detail);
+    }
+    await page.getByRole("button", { name: "重新整理工具" }).click();
+    await expect(panel).toContainText("不可用");
+    console.log("Companion tools: verified search, risk policy, unavailable runtime and refresh");
     assert.deepEqual(errors, []);
     console.log("Web Inbox: paired, discovered remote request, opened chat and rejected once");
   } finally { await browser.close(); }

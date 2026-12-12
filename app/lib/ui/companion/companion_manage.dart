@@ -8,28 +8,30 @@ import '../../data/companion.dart';
 import '../../main.dart' show sessionRoute;
 import '../common/error_text.dart';
 import 'pet_sprite.dart';
+import 'tool_catalog.dart';
 
 /// Memory, schedules, activity and settings of the companion.
 class CompanionManagePage extends StatelessWidget {
   const CompanionManagePage({super.key, this.tab});
   final String? tab;
 
-  static const _tabs = ['memory', 'schedules', 'activity', 'settings'];
+  static const _tabs = ['memory', 'schedules', 'activity', 'tools', 'settings'];
 
   @override
   Widget build(BuildContext context) {
     final api = AppScope.of(context).companion;
     if (api == null) return const Scaffold(body: Center(child: Text('尚未連線到電腦')));
     return DefaultTabController(
-      length: 4,
-      initialIndex: _tabs.indexOf(tab ?? 'memory').clamp(0, 3),
+      length: _tabs.length,
+      initialIndex: _tabs.indexOf(tab ?? 'memory').clamp(0, _tabs.length - 1),
       child: Scaffold(
         appBar: AppBar(
           title: const Text('夥伴'),
-          bottom: const TabBar(isScrollable: false, tabs: [
+          bottom: const TabBar(labelPadding: EdgeInsets.symmetric(horizontal: 4), tabs: [
             Tab(text: '記憶'),
             Tab(text: '排程'),
             Tab(text: '動態'),
+            Tab(text: '工具'),
             Tab(text: '設定'),
           ]),
         ),
@@ -37,6 +39,7 @@ class CompanionManagePage extends StatelessWidget {
           _MemoryTab(api: api),
           _SchedulesTab(api: api),
           _ActivityTab(api: api),
+          ToolCatalog(api: api),
           CompanionSettingsForm(api: api),
         ]),
       ),
@@ -856,7 +859,7 @@ class _CompanionSettingsFormState extends State<CompanionSettingsForm> {
         ),
         Padding(
           padding: const EdgeInsets.only(top: 6),
-          child: Text(_mode == 'full' ? '前景指令和 MCP 可直接操作電腦、刪除或傳送資料。背景指令、網址擷取、取消排程仍會逐次詢問。' : '執行指令、改檔案和操作電腦前，會先在手機上請你允許。',
+          child: Text(_mode == 'full' ? '前景指令和 MCP 可直接操作電腦、刪除或傳送資料。背景指令、網址擷取、移動檔案、分享檔案與取消排程仍會逐次詢問。' : '執行指令、改檔案和操作電腦前，會先在手機上請你允許。',
               style: TextStyle(fontSize: 12, color: scheme.outline)),
         ),
         section('主動找你'),

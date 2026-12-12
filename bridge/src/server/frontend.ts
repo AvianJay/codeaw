@@ -153,6 +153,7 @@ export class FrontendConnection implements ClientHandle {
         if (!c.enabled) throw new Error("Turn on the companion first");
         return { sessionId: await c.ensureHome() };
       }))
+      .onRequest("_codeaw/companion/tools/list", passthrough, () => companionCall(c => c.catalog()))
       .onRequest("_codeaw/companion/pets", passthrough, () => companionCall((c) => ({ pets: c.pets() })))
       .onRequest("_codeaw/companion/memory/list", passthrough, () => companionCall((c) => ({ profile: c.memory.profile(), memories: c.memory.list(), proposals: c.memory.proposals(), deleted: c.memory.deleted() })))
       .onRequest("_codeaw/companion/memory/review", passthrough, (ctx) => companionCall((c) => {

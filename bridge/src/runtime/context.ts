@@ -11,12 +11,16 @@ export class RunContext {
   afterModel(tokens?: number) { this.ledger.report(this.runId, tokens); }
   beforeTools(count: number) { this.ledger.consume(this.runId, "tools", count); }
 
-  prepare(call: string, capability: string, args: unknown, target?: () => string) {
+  prepare(call: string, capability: string, args: unknown, target?: () => string | string[]) {
     const fingerprint = () => {
-      const file = target?.();
-      const stat = file ? fs.statSync(file, { throwIfNoEntry: false, bigint: true }) : undefined;
-      const revision = stat && [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].map(String);
-      return digest([capability, args, file, revision]);
+      const paths = target?.();
+      const resources = paths === undefined ? [] : Array.isArray(paths) ? paths : [paths];
+      const revisions = resources.map(file => {
+        const stat = fs.statSync(file, { throwIfNoEntry: false, bigint: true });
+        const revision = stat && [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].map(String);
+        return [file, revision];
+      });
+      return digest([capability, args, revisions]);
     };
     const store = this.ledger.controls;
     const id = store.prepare(this.session, this.runId, call, capability, fingerprint());

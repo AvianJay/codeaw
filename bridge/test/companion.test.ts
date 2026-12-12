@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { ResponsesClient, apiBase, sse } from "../src/companion/llm.js";
 import { CompanionSchema } from "../src/config.js";
 import { builtinTools, companionPaths, fetchUrlTool, type ToolContext } from "../src/companion/tools.js";
+import { toolRegistry } from "../src/companion/registry.js";
 import { MemoryStore, memorySlug } from "../src/companion/memory.js";
 import { inWindow, nextRun, parseCron, Scheduler, type Schedule } from "../src/companion/scheduler.js";
 import { McpConnection, qualifiedToolName, normalizeResult } from "../src/companion/mcp-client.js";
@@ -440,6 +441,141 @@ describe("companion agent", () => {
     await running;
     await expect(result.done).resolves.toBe("cancelled");
     expect(gateway.turns()).toHaveLength(1);
+  });
+
+  it("omits ambiguous MCP tool names from both dispatch and discovery", () => {
+    const connections = ["my.tool", "my_tool", "my/tool"].map(name => {
+      const conn = new McpConnection({ name, source: "config", type: "http", url: "http://unused.invalid" });
+      conn.tools = [{ name: "read" }];
+      return conn;
+    });
+    const { entries, list, collisions } = toolRegistry([], connections, "test", false);
+    expect(entries.size).toBe(0);
+    expect(list).toEqual([]);
+    expect([...collisions]).toEqual(["mcp__my_tool__read"]);
+  });
+
+  it("discovers capabilities without starting MCP and tracks only actual home bindings", async () => {
+    const gateway = new FakeGateway();
+    const { c, sessionId } = await setup(gateway);
+    const connect = vi.spyOn(tb!.bridge.companion.hub, "connect");
+    const initial = await c.request("_codeaw/companion/tools/list", {});
+    expect(connect).not.toHaveBeenCalled();
+    expect(initial.discovered).toBe(false);
+    expect(initial.tools).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: "native:data_script", available: true, scheduled: false, approval: "ask" }),
+      expect.objectContaining({ id: "native:move_file", risk: "high", approval: "always" }),
+      expect.objectContaining({ id: "native:python", available: false }),
+      expect.objectContaining({ id: "provider:web_search", available: false }),
+    ]));
+    gateway.steps.push(say("ready"));
+    await prompt(c, sessionId, "test");
+    const catalog = await c.request("_codeaw/companion/tools/list", {});
+    expect(catalog.discovered).toBe(true);
+    expect(catalog.tools).toContainEqual(expect.objectContaining({ id: "bridge:show_files", source: "bridge", approval: "always" }));
+    expect(JSON.stringify(catalog)).not.toMatch(/sk-test-secret|authorization|gateway\.test|127\.0\.0\.1/i);
+    const names = gateway.turns()[0].tools.map((t: any) => t.name).sort();
+    expect(catalog.tools.filter((t: any) => t.available).map((t: any) => t.name).sort()).toEqual(names);
+  });
+
+  it("organizes and publishes results natively, with single-use approvals even in full mode", async () => {
+    const gateway = new FakeGateway();
+    const { c, sessionId } = await setup(gateway, { mode: "full" }, "all");
+    const cwd = tb!.bridge.manager.sessionCwd(sessionId)!;
+    fs.writeFileSync(path.join(cwd, "rows.json"), JSON.stringify([{ region: "B" }, { region: "A" }, { region: "B" }]));
+    const requests: any[] = [];
+    c.permissionAnswer = params => { requests.push(params); return { outcome: { outcome: "selected", optionId: "allow_once" } }; };
+    gateway.steps.push(call("copy_file", { source: "rows.json", destination: "in/rows.json" }),
+      call("move_file", { source: "in/rows.json", destination: "archive/rows.json" }),
+      call("data_script", { source: "archive/rows.json", destination: "reports/totals.csv", columns: ["region", "count"],
+        steps: [{ op: "count_by", field: "region" }, { op: "sort", field: "count", descending: true }] }),
+      call("mcp__codeaw__show_files", { files: [{ path: "reports/totals.csv" }] }), say("done"));
+    await prompt(c, sessionId, "report");
+    expect(requests.map(r => r.options.map((o: any) => o.optionId))).toEqual(Array(2).fill(["allow_once", "reject_once"]));
+    expect(fs.existsSync(path.join(cwd, "in/rows.json"))).toBe(false);
+    expect(fs.existsSync(path.join(cwd, "rows.json"))).toBe(true);
+    expect(fs.readFileSync(path.join(cwd, "reports/totals.csv"), "utf8")).toBe('"region","count"\r\n"B","2"\r\n"A","1"\r\n');
+    const [run] = (await c.request("_codeaw/runs/list", { sessionId })).runs;
+    const { receipts } = await c.request("_codeaw/runs/get", { sessionId, runId: run.runId });
+    expect(receipts.map((r: any) => r.status)).toEqual(Array(4).fill("confirmed"));
+    expect(receipts.map((r: any) => r.capability).sort()).toEqual(["bridge:show_files", "native:copy_file", "native:data_script", "native:move_file"]);
+  });
+
+  it("checks both file identities again after approval and never replaces a destination", async () => {
+    const gateway = new FakeGateway();
+    const { c, sessionId } = await setup(gateway);
+    const cwd = tb!.bridge.manager.sessionCwd(sessionId)!;
+    const source = path.join(cwd, "input.txt"), destination = path.join(cwd, "output.txt");
+    fs.writeFileSync(source, "initial");
+    for (const change of [source, destination]) {
+      c.permissionAnswer = () => {
+        fs.writeFileSync(change, "external modification");
+        return { outcome: { outcome: "selected", optionId: "allow_once" } };
+      };
+      gateway.steps.push(call("move_file", { source, destination }), say("stop"));
+      await prompt(c, sessionId, "move");
+      expect(fs.readFileSync(source, "utf8")).toBe("external modification");
+      expect(fs.existsSync(destination)).toBe(change === destination);
+    }
+    expect(fs.readFileSync(destination, "utf8")).toBe("external modification");
+  });
+
+  it("refuses to publish a changed file even when another file in the card is unchanged", async () => {
+    const gateway = new FakeGateway();
+    const { c, sessionId } = await setup(gateway, { mode: "full" });
+    const cwd = tb!.bridge.manager.sessionCwd(sessionId)!;
+    const files = ["a.md", "b.md"].map(name => path.join(cwd, name));
+    for (const file of files) fs.writeFileSync(file, "before");
+    c.permissionAnswer = () => {
+      fs.writeFileSync(files[1], "changed by another process");
+      return { outcome: { outcome: "selected", optionId: "allow_once" } };
+    };
+    gateway.steps.push(call("mcp__codeaw__show_files", { files }), say("stop"));
+    await prompt(c, sessionId, "publish");
+    expect(gateway.turns().at(-1).input.at(-1).output).toContain("review again");
+    const [run] = (await c.request("_codeaw/runs/list", { sessionId })).runs;
+    const { receipts } = await c.request("_codeaw/runs/get", { sessionId, runId: run.runId });
+    expect(receipts).toMatchObject([{ capability: "bridge:show_files", status: "failed" }]);
+  });
+
+  it("stops before a missing isolation runtime can fall back to other tools", async () => {
+    const gateway = new FakeGateway();
+    const { c, sessionId } = await setup(gateway, { mode: "full" });
+    gateway.steps.push(call("python", {}), call("write_file", { path: "forbidden", content: "no" }));
+    await prompt(c, sessionId, "script");
+    expect(gateway.turns()).toHaveLength(1);
+    expect(c.text(sessionId)).toContain("安全隔離");
+    expect(tb!.bridge.manager.listRuns({ sessionId }).runs[0]).toMatchObject({ state: "failed", reason: "blocked" });
+  });
+
+  it("scopes the restricted script to flat data, bounded outputs and safe cell formatting", async () => {
+    const { sessionId } = await setup(new FakeGateway());
+    const cwd = tb!.bridge.manager.sessionCwd(sessionId)!;
+    const ctx = { cwd, filePath: companionPaths(tb!.loaded, cwd), signal: new AbortController().signal } as ToolContext;
+    const script = builtinTools().find(t => t.name === "data_script")!;
+    const source = path.join(cwd, "in.json");
+    const args = { source, destination: "out.md", columns: ["name"], steps: [{ op: "filter", field: "show", equals: true }, { op: "limit", rows: 1 }] };
+    fs.writeFileSync(source, JSON.stringify([{ show: false }, { show: true, name: '=a|b"' }]));
+    await expect(script.run({ ...args, steps: [{ op: "eval" }] }, ctx)).rejects.toThrow();
+    await expect(script.run({ ...args, destination: "../out.csv" }, ctx)).rejects.toThrow(/outside/);
+    await expect(script.run({ ...args, destination: ".env.json" }, ctx)).rejects.toThrow(/Credential/);
+    await script.run(args, ctx);
+    expect(fs.readFileSync(path.join(cwd, "out.md"), "utf8")).toContain('=a\\|b"');
+    await expect(script.run(args, ctx)).rejects.toThrow(/exists/);
+    await script.run({ ...args, destination: "out.csv" }, ctx);
+    expect(fs.readFileSync(path.join(cwd, "out.csv"), "utf8")).toContain(`"'=a|b"""`);
+    fs.writeFileSync(source, JSON.stringify(Array(5001).fill({})));
+    expect(await script.run({ ...args, destination: "new.json" }, ctx)).toMatchObject({ isError: true, text: expect.stringContaining("5000") });
+    fs.writeFileSync(source, JSON.stringify([{ name: {} }]));
+    expect(await script.run({ ...args, destination: "new.json" }, ctx)).toMatchObject({ isError: true, text: expect.stringContaining("flat") });
+    expect(fs.existsSync(path.join(cwd, "new.json"))).toBe(false);
+  });
+
+  it("records provenance without duplicating query data in fetch output", async () => {
+    const fetchTool = fetchUrlTool(async () => new Response("abc"));
+    const out = await fetchTool.run({ url: "https://example.org/page?private=1#fragment" }, { signal: new AbortController().signal } as ToolContext);
+    expect(out.source).toMatchObject({ url: "https://example.org/page", status: 200, sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" });
+    expect(out.text).not.toContain("private");
   });
 
   it("requires approval even when a configured MCP server claims the Codeaw name and readOnlyHint", async () => {
