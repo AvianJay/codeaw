@@ -104,6 +104,7 @@ class _MemoryTabState extends State<_MemoryTab> {
             if (p.replacing) '目前內容\n${current ?? '無法讀取'}',
             if (input != null) ...[
               '${_memoryTypes[input['type']] ?? input['type'] ?? '記憶'} · ${input['description']}',
+              if (input['scope'] == 'session') '僅限來源對話使用',
               if (input['when'] != null) '日期 ${input['when']}',
               '建議內容\n${input['body']}',
             ],
@@ -133,6 +134,46 @@ class _MemoryTabState extends State<_MemoryTab> {
     _reload();
   }
 
+  Future<void> _history(String name) async {
+    final data = await _guard(context, () => widget.api.memoryHistory(name));
+    if (data == null || !mounted) return;
+    final versions = (data['revisions'] as List).whereType<Map<String, dynamic>>().toList().reversed;
+    const origins = {
+      'legacy': '既有檔案', 'external': '外部編輯', 'app': '手動編輯', 'tool': '夥伴提議',
+      'extraction': '對話後整理', 'restore': '復原', 'delete': '忘記',
+    };
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('版本紀錄'),
+        content: SizedBox(
+          width: 440,
+          child: ListView(shrinkWrap: true, children: [
+            SelectableText('ID · ${data['memoryId']}', style: Theme.of(ctx).textTheme.bodySmall),
+            for (final v in versions)
+              ExpansionTile(
+                tilePadding: EdgeInsets.zero,
+                title: Text('v${v['revision']} · ${origins[v['origin']] ?? v['origin']}'),
+                subtitle: Text('${DateTime.parse(v['at'] as String).toLocal()}'.split('.').first),
+                children: [
+                  Align(alignment: Alignment.centerLeft, child: SelectableText([
+                    if (v['source'] != null) '來源：${v['source']}',
+                    if (v['runId'] != null) 'Run：${v['runId']}',
+                    if (v['sessionId'] != null) '僅限對話：${v['sessionId']}',
+                    if (v['description'] != null) '${_memoryTypes[v['type']] ?? ''} · ${v['description']}',
+                    if (v['when'] != null) '日期：${v['when']}',
+                    if (v['origin'] != 'delete') '\n${v['body']}',
+                  ].join('\n'))),
+                  const SizedBox(height: 12),
+                ],
+              ),
+          ]),
+        ),
+        actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('關閉'))],
+      ),
+    );
+  }
+
   Future<void> _open(CompanionMemory m) async {
     final read = await _guard(context, () => widget.api.readMemory(m.name));
     if (read == null || !mounted) return;
@@ -148,6 +189,8 @@ class _MemoryTabState extends State<_MemoryTab> {
           ]),
         ),
         actions: [
+          if (read.entry.json['revision'] != null)
+            TextButton(onPressed: () => Navigator.pop(ctx, 'history'), child: const Text('版本紀錄')),
           TextButton(onPressed: () => Navigator.pop(ctx, 'delete'), child: const Text('忘記')),
           TextButton(onPressed: () => Navigator.pop(ctx, 'edit'), child: const Text('編輯')),
           FilledButton(onPressed: () => Navigator.pop(ctx), child: const Text('關閉')),
@@ -155,7 +198,9 @@ class _MemoryTabState extends State<_MemoryTab> {
       ),
     );
     if (!mounted) return;
-    if (action == 'delete') {
+    if (action == 'history') {
+      await _history(m.name);
+    } else if (action == 'delete') {
       await _guard(context, () => widget.api.deleteMemory(m.name));
       _reload();
     } else if (action == 'edit') {
@@ -192,6 +237,11 @@ class _MemoryTabState extends State<_MemoryTab> {
               physics: const AlwaysScrollableScrollPhysics(),
               padding: const EdgeInsets.fromLTRB(12, 12, 12, 88),
               children: [
+                if (data.usage case final usage?)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+                    child: Text('今日記憶整理 · ${usage['calls']} / ${usage['limit']} 次', style: Theme.of(context).textTheme.bodySmall),
+                  ),
                 for (final p in data.proposals)
                   ListTile(
                     leading: const Icon(Icons.rate_review_outlined),
@@ -224,6 +274,9 @@ class _MemoryTabState extends State<_MemoryTab> {
                     leading: const Icon(Icons.badge_outlined),
                     title: const Text('核心檔案'),
                     subtitle: Text(data.profile.isEmpty ? '點一下填寫你的偏好' : data.profile, maxLines: 4, overflow: TextOverflow.ellipsis),
+                    trailing: !data.hasProfileHistory ? null : IconButton(
+                      tooltip: '核心檔案版本紀錄', icon: const Icon(Icons.history), onPressed: () => _history('profile'),
+                    ),
                     onTap: () => _editProfile(data.profile),
                   ),
                 ),
@@ -243,7 +296,12 @@ class _MemoryTabState extends State<_MemoryTab> {
                       _ => Icons.person_outline_rounded,
                     }),
                     title: Text(m.description.isEmpty ? m.name : m.description),
-                    subtitle: Text('${_memoryTypes[m.type] ?? m.type}${m.when != null ? ' · ${m.when}' : ''}'),
+                    subtitle: Text([
+                      _memoryTypes[m.type] ?? m.type,
+                      if (m.when != null) m.when!,
+                      if (m.json['scope'] == 'session') '僅限來源對話',
+                      if (m.json['revision'] != null) 'v${m.json['revision']}',
+                    ].join(' · ')),
                     onTap: () => _open(m),
                   ),
               ],
@@ -840,7 +898,7 @@ class _CompanionSettingsFormState extends State<CompanionSettingsForm> {
         const SizedBox(height: 8),
         TextField(controller: _utility, decoration: const InputDecoration(
           labelText: '記憶整理模型（選填）',
-          helperText: '填寫後會額外傳送對話及記憶索引給此模型，產生待審核建議，也用於對話摘要。',
+          helperText: '填寫後會傳送對話片段與相關記憶索引，產生待審核建議，也用於對話摘要。',
           helperMaxLines: 3,
         )),
         const SizedBox(height: 8),

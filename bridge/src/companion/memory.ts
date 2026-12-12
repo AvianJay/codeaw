@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { MemoryHistory, type Provenance } from "./memory-history.js";
 import YAML from "yaml";
 import { writeFileAtomic } from "../util/paths.js";
 
@@ -8,6 +9,11 @@ export const MEMORY_TYPES = ["user", "feedback", "project", "reference", "event"
 export type MemoryType = typeof MEMORY_TYPES[number];
 
 export interface MemoryEntry {
+  memoryId: string;
+  revision: number;
+  origin: Provenance["origin"];
+  scope: "local_private" | "session";
+  sessionId?: string;
   name: string;
   description: string;
   type: MemoryType;
@@ -20,6 +26,7 @@ export interface MemoryEntry {
 }
 
 export interface MemoryWrite {
+  scope?: "local_private" | "session";
   name: string;
   description: string;
   type?: string;
@@ -39,6 +46,7 @@ type Proposal = MemoryChange & {
   origin: "tool" | "extraction";
   created: string;
   baseRevision: string | null;
+  runId?: string;
 };
 
 const TRASH_TTL = 30 * 86_400_000;
@@ -96,8 +104,11 @@ export class MemoryStore {
   readonly dir: string;
   readonly journalDir: string;
 
+  private readonly versions: MemoryHistory;
+
   constructor(root: string) {
     this.dir = path.join(root, "memory");
+    this.versions = new MemoryHistory(this.dir);
     this.journalDir = path.join(this.dir, "journal");
   }
 
@@ -107,26 +118,30 @@ export class MemoryStore {
     return path.join(this.dir, `${name}.md`);
   }
 
-  private parse(name: string, raw: string): { entry: MemoryEntry; body: string } | undefined {
+  private parse(name: string, raw: string, provenance?: Provenance): { entry: MemoryEntry; body: string } | undefined {
     const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/.exec(raw);
     if (!match) return undefined;
     let front: any;
     try { front = YAML.parse(match[1]) ?? {}; } catch { return undefined; }
+    if (front.scope && !["local_private", "session"].includes(front.scope)) return;
+    if (front.scope === "session" && (typeof front.sessionId !== "string" || !front.sessionId)) return;
     const type = MEMORY_TYPES.includes(front.type) ? front.type : "user";
-    return {
-      entry: {
-        name, type,
-        description: String(front.description ?? "").slice(0, 300),
-        created: String(front.created ?? ""),
-        updated: String(front.updated ?? front.created ?? ""),
-        ...(front.source ? { source: String(front.source) } : {}),
-        ...(front.when ? { when: String(front.when) } : {}),
-      },
-      body: match[2].trim(),
+    const fields = {
+      name, type,
+      description: String(front.description ?? "").slice(0, 300),
+      created: String(front.created ?? ""),
+      updated: String(front.updated ?? front.created ?? ""),
+      ...(front.source ? { source: String(front.source) } : {}),
+      ...(front.when ? { when: String(front.when) } : {}),
+      sessionId: front.scope === "session" ? front.sessionId : undefined,
     };
+    const body = match[2].trim();
+    const version = this.versions.observe(name, raw, body, fields, provenance,
+      typeof front.memoryId === "string" && /^[a-f0-9-]{36}$/.test(front.memoryId) ? front.memoryId : undefined);
+    return { entry: { ...fields, ...version }, body };
   }
 
-  list(): MemoryEntry[] {
+  list(sessionId?: string): MemoryEntry[] {
     let names: string[];
     try { names = fs.readdirSync(this.dir); } catch { return []; }
     const entries: MemoryEntry[] = [];
@@ -136,20 +151,37 @@ export class MemoryStore {
       if (name === PROFILE || name === "memory" || !NAME.test(name)) continue;
       try {
         const parsed = this.parse(name, fs.readFileSync(path.join(this.dir, file), "utf8"));
-        if (parsed) entries.push(parsed.entry);
+        if (parsed && this.visible(parsed.entry, sessionId)) entries.push(parsed.entry);
       } catch { /* unreadable: skip */ }
     }
     return entries.sort((a, b) => b.updated.localeCompare(a.updated) || a.name.localeCompare(b.name));
   }
 
-  read(name: string): { entry: MemoryEntry; body: string } | undefined {
-    try { return this.parse(name, fs.readFileSync(this.file(name), "utf8")); }
-    catch { return undefined; }
+  // Undefined is the paired-device management view; empty string is a scheduled run.
+  private visible(entry: MemoryEntry, sessionId?: string) {
+    return sessionId === undefined || entry.scope === "local_private" || entry.sessionId === sessionId;
+  }
+
+  read(name: string, sessionId?: string): { entry: MemoryEntry; body: string } | undefined {
+    if (!NAME.test(name) || name === PROFILE || name === "memory") return;
+    const file = this.file(name);
+    if (!fs.existsSync(file)) return;
+    const result = this.parse(name, fs.readFileSync(file, "utf8"));
+    return result && this.visible(result.entry, sessionId) ? result : undefined;
+  }
+
+  history(name: string) {
+    if (name === PROFILE) {
+      if (!fs.existsSync(path.join(this.dir, "profile.md"))) return;
+      this.profile();
+    } else if (!this.read(name)) return;
+    return this.versions.load(name);
   }
 
   private normalize(input: MemoryWrite): MemoryWrite {
     const name = NAME.test(input.name) ? input.name : memorySlug(input.name);
     this.file(name);
+    if (input.scope !== undefined && input.scope !== "session" && input.scope !== "local_private") throw new Error("Invalid memory scope");
     const body = String(input.body ?? "").trim();
     if (!body) throw new Error("A memory needs a body");
     if (body.length > MAX_BODY) throw new Error(`A memory body is limited to ${MAX_BODY} characters`);
@@ -157,13 +189,18 @@ export class MemoryStore {
       type: MEMORY_TYPES.includes(input.type as MemoryType) ? input.type : undefined, when: input.when?.slice(0, 64) };
   }
 
-  write(raw: MemoryWrite): MemoryEntry {
+  write(raw: MemoryWrite, provenance: Provenance = { origin: "app", source: "app" }): MemoryEntry {
     const input = this.normalize(raw);
     const { name, body } = input;
     const previous = this.read(name);
+    if (!previous && fs.existsSync(this.file(name))) throw new Error("Cannot replace unreadable memory");
+    const scope = previous?.entry.scope ?? input.scope ?? "local_private";
+    const sessionId = previous?.entry.sessionId ?? (scope === "session" ? input.source : undefined);
+    if (scope === "session" && !sessionId?.startsWith("companion:")) throw new Error("Session memory needs a chat");
     const now = new Date().toISOString();
     const type: MemoryType = MEMORY_TYPES.includes(input.type as MemoryType) ? input.type as MemoryType : previous?.entry.type ?? "user";
-    const entry: MemoryEntry = {
+    const entry = {
+      memoryId: previous?.entry.memoryId ?? crypto.randomUUID(), scope, ...(sessionId ? { sessionId } : {}),
       name, type,
       description: String(input.description || previous?.entry.description || body.split("\n")[0]).slice(0, 300),
       created: previous?.entry.created || now,
@@ -172,9 +209,11 @@ export class MemoryStore {
       ...(input.when ?? previous?.entry.when ? { when: input.when ?? previous?.entry.when } : {}),
     };
     fs.mkdirSync(this.dir, { recursive: true });
-    writeFileAtomic(this.file(name), `---\n${YAML.stringify(entry).trim()}\n---\n\n${body}\n`);
+    const markdown = `---\n${YAML.stringify(entry).trim()}\n---\n\n${body}\n`;
+    writeFileAtomic(this.file(name), markdown);
+    const saved = this.parse(name, markdown, provenance)!;
     this.writeIndex();
-    return entry;
+    return saved.entry;
   }
 
   private revision(change: MemoryChange): string | null {
@@ -198,15 +237,25 @@ export class MemoryStore {
     return items;
   }
 
-  propose(change: MemoryChange, source: string, origin: Proposal["origin"] = "tool"): Proposal {
+  propose(change: MemoryChange, source: string, origin: Proposal["origin"] = "tool", runId?: string): Proposal {
     if (origin === "extraction" && change.op !== "write") throw new Error("Extraction can only suggest writes");
     if (change.op === "write") change = { op: "write", input: this.normalize({ ...change.input, source }) };
     if (change.op === "profile" && (!change.text.trim() || change.text.length > MAX_BODY)) throw new Error("Invalid profile length");
+    if (change.op === "profile") this.profile();
+    else {
+      const name = change.op === "write" ? change.input.name : change.name;
+      const current = this.read(name);
+      if (current && !this.visible(current.entry, source)) throw new Error("Memory name unavailable");
+      if (change.op === "write") {
+        if (current && change.input.scope && change.input.scope !== current.entry.scope) throw new Error("Use a new name for a different memory scope");
+        change.input.scope = current?.entry.scope ?? change.input.scope ?? "local_private";
+      }
+    }
     const baseRevision = this.revision(change);
     if (change.op === "delete" && !baseRevision) throw new Error("No such memory");
     const items = this.proposals();
     if (items.length >= 32) throw new Error("Review pending memory suggestions first");
-    const item = { ...change, id: crypto.randomUUID(), source, origin, created: new Date().toISOString(), baseRevision };
+    const item = { ...change, id: crypto.randomUUID(), source, origin, runId, created: new Date().toISOString(), baseRevision };
     writeFileAtomic(this.queueFile, JSON.stringify([...items, item]));
     return item;
   }
@@ -217,9 +266,10 @@ export class MemoryStore {
     if (!item) throw new Error("No such pending suggestion");
     if (accept) {
       if (this.revision(item) !== item.baseRevision) throw new Error("The original changed. Discard this suggestion and review the current memory.");
-      if (item.op === "write") this.write(item.input);
-      else if (item.op === "profile") this.setProfile(item.text);
-      else this.delete(item.name);
+      const provenance = { origin: item.origin, source: item.source, runId: item.runId, proposalId: item.id };
+      if (item.op === "write") this.write(item.input, provenance);
+      else if (item.op === "profile") this.setProfile(item.text, provenance);
+      else this.delete(item.name, provenance);
     }
     writeFileAtomic(this.queueFile, JSON.stringify(items.filter((p) => p.id !== id)));
   }
@@ -234,6 +284,7 @@ export class MemoryStore {
       if (!file.isFile() || !match) continue;
       const [, name, stamp, id] = match;
       if (Date.now() - Number(stamp) >= TRASH_TTL) {
+        fs.rmSync(path.join(this.trashDir, file.name + ".json"), { force: true });
         fs.rmSync(path.join(this.trashDir, file.name), { force: true });
         continue;
       }
@@ -249,32 +300,60 @@ export class MemoryStore {
     const dest = this.file(item.name);
     if (fs.existsSync(dest)) throw new Error("A memory with this name already exists");
     fs.copyFileSync(from, dest, fs.constants.COPYFILE_EXCL);
+    try { this.versions.transfer(item.name, from, true); }
+    catch (error) { fs.unlinkSync(dest); throw error; }
     fs.unlinkSync(from);
+    this.parse(item.name, fs.readFileSync(dest, "utf8"), { origin: "restore", source: "app" });
     this.writeIndex();
   }
 
-  delete(name: string): boolean {
+  delete(name: string, provenance: Provenance = { origin: "app", source: "app" }): boolean {
     const file = this.file(name);
     if (!fs.existsSync(file)) return false;
     fs.mkdirSync(this.trashDir, { recursive: true });
-    fs.renameSync(file, path.join(this.trashDir, `${name}.${Date.now()}.${crypto.randomUUID()}.md`));
+    const trash = path.join(this.trashDir, `${name}.${Date.now()}.${crypto.randomUUID()}.md`);
+    const current = this.read(name);
+    if (!current) throw new Error("Unreadable memory");
+    this.versions.observe(name, fs.readFileSync(file, "utf8"), "", current.entry, { ...provenance, origin: "delete" });
+    fs.renameSync(file, trash);
+    try { this.versions.transfer(name, trash, false); }
+    catch (error) { fs.renameSync(trash, file); throw error; }
     this.writeIndex();
     return true;
   }
 
+  hasProfile() { return fs.existsSync(path.join(this.dir, "profile.md")); }
+
   profile(): string {
-    try { return fs.readFileSync(path.join(this.dir, `${PROFILE}.md`), "utf8").trim(); }
-    catch { return ""; }
+    const file = path.join(this.dir, "profile.md");
+    if (!fs.existsSync(file)) return "";
+    const raw = fs.readFileSync(file, "utf8");
+    this.versions.observe(PROFILE, raw, raw.trim(), {});
+    return raw.trim();
   }
 
-  setProfile(text: string): void {
+  setProfile(text: string, provenance: Provenance = { origin: "app", source: "app" }): void {
+    this.profile();
     const body = text.trim();
     if (body.length > MAX_BODY) throw new Error(`The profile is limited to ${MAX_BODY} characters`);
     fs.mkdirSync(this.dir, { recursive: true });
     writeFileAtomic(path.join(this.dir, `${PROFILE}.md`), body + "\n");
+    this.versions.observe(PROFILE, body + "\n", body, {}, provenance);
   }
 
-  /** One line per memory, newest first, for the system prompt. */
+  /** Rank visible metadata locally. No body, pending suggestion or archived version is injected. */
+  relevant(query: string, sessionId: string, limit = 12): string {
+    const words = terms(query.slice(0, 2000)).filter(w => w.length > 1).slice(0, 48);
+    const eventQuery = /考試|日程|什麼時候|提醒|截止|行程|約會|明天|今天|deadline|when|exam|schedule|appointment|event|remind/i.test(query);
+    const ranked = this.list(sessionId).map(entry => ({ entry,
+      rank: score(`${entry.name} ${entry.description}`, words) * 5 +
+        (sessionId && (entry.type === "feedback" || (entry.type === "event" && eventQuery)) ? 1 : 0),
+    })).filter(r => r.rank).sort((a, b) => b.rank - a.rank);
+    return ranked.slice(0, limit).map(({ entry: e }) =>
+      `- ${e.name} [${e.type}${e.when ? ` ${e.when}` : ""}]: ${e.description}`).join("\n").slice(0, 3200);
+  }
+
+  /** Human-readable index. */
   index(limit = 12_000): string {
     const lines: string[] = [];
     let size = 0;
@@ -293,11 +372,11 @@ export class MemoryStore {
   }
 
   /** Events whose `when` falls on the given local date (YYYY-MM-DD) or within `days` after it. */
-  upcoming(today: string, days = 7): MemoryEntry[] {
+  upcoming(today: string, days = 7, sessionId?: string): MemoryEntry[] {
     const end = new Date(`${today}T00:00:00`);
     end.setDate(end.getDate() + days);
     const last = `${end.getFullYear()}-${String(end.getMonth() + 1).padStart(2, "0")}-${String(end.getDate()).padStart(2, "0")}`;
-    return this.list().filter((e) => e.when && e.when.slice(0, 10) >= today && e.when.slice(0, 10) <= last)
+    return this.list(sessionId).filter((e) => e.when && e.when.slice(0, 10) >= today && e.when.slice(0, 10) <= last)
       .sort((a, b) => (a.when ?? "").localeCompare(b.when ?? ""));
   }
 
@@ -313,12 +392,12 @@ export class MemoryStore {
     catch { return ""; }
   }
 
-  search(query: string, limit = 10): SearchHit[] {
-    const words = terms(query);
+  search(query: string, limit = 10, sessionId?: string): SearchHit[] {
+    const words = terms(query.slice(0, 2000)).slice(0, 64);
     if (!words.length) return [];
     const hits: SearchHit[] = [];
-    for (const e of this.list()) {
-      const memory = this.read(e.name);
+    for (const e of this.list(sessionId)) {
+      const memory = this.read(e.name, sessionId);
       if (!memory) continue;
       const s = score(`${e.name} ${e.description}`, words) * 3 + score(memory.body, words);
       if (s > 0) hits.push({ kind: "memory", name: e.name, description: e.description, excerpt: excerpt(memory.body, words), score: s });

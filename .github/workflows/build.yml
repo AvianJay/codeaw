@@ -176,6 +176,61 @@ jobs:
           compression-level: 0
           retention-days: 7
 
+  ios-simulator:
+    # A device IPA cannot run on an iOS simulator. Keep the debug app out of releases.
+    name: iOS simulator smoke
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: macos-latest
+    needs: prepare
+    timeout-minutes: 35
+    defaults:
+      run:
+        working-directory: app
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: '3.41.6'
+          cache: true
+      - run: flutter pub get
+      - run: flutter test test/companion_test.dart
+      - run: flutter build ios --simulator --debug
+      - name: Package simulator app
+        run: |
+          mkdir -p ../dist
+          ditto -c -k --keepParent build/ios/iphonesimulator/Runner.app ../dist/codeaw-ios-simulator.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-simulator
+          path: dist/codeaw-ios-simulator.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+      - name: Launch on an available iPhone and check that the app stays open
+        run: |
+          set -euo pipefail
+          device=$(xcrun simctl list devices available -j | python3 -c 'import json, sys
+          devices = json.load(sys.stdin)["devices"]
+          print(next(d["udid"] for runtime, group in devices.items() if ".iOS-" in runtime for d in group if d["name"].startswith("iPhone")))')
+          xcrun simctl boot "$device"
+          xcrun simctl bootstatus "$device" -b
+          app=build/ios/iphonesimulator/Runner.app
+          bundle=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist")
+          xcrun simctl install "$device" "$app"
+          launch=$(xcrun simctl launch "$device" "$bundle")
+          echo "$launch"
+          sleep 12
+          kill -0 "${launch##*: }"
+          xcrun simctl io "$device" screenshot ../dist/ios-launch.png
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-launch
+          path: dist/ios-launch.png
+          if-no-files-found: error
+          retention-days: 7
+
   web:
     name: Web app (mobile and desktop)
     runs-on: ubuntu-latest

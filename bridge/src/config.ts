@@ -85,7 +85,11 @@ export const CompanionSchema = z.object({
   effort: z.enum(["default", "none", "minimal", "low", "medium", "high", "xhigh", "max"]).default("medium"),
   /** Ask for priority processing (`service_tier: "priority"`). */
   fast: z.boolean().default(false),
-  /** Opt in to memory suggestions. Compaction alone falls back to the chat model. */
+  /** Conservative total window, including the output reserve. */
+  contextWindowTokens: z.number().int().min(16384).max(1000000).default(65536),
+  /** Separate local-day cap for after-turn extraction, including retries. */
+  dailyMemoryCalls: z.number().int().min(0).max(10000).default(20),
+  /** Opt in to model-assisted summaries and memory suggestions. */
   utilityModel: z.string().optional(),
   /** Interactive permissions. Wake-ups always use a restricted tool set. */
   mode: z.enum(["full", "ask"]).default("ask"),

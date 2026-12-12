@@ -7,7 +7,8 @@ import { CompanionSchema, ConfigSchema, loadConfig, type AgentConfig, type Compa
 import type { AgentHandlers } from "../backend/agent-process.js";
 import type { AgentRegistry } from "../backend/registry.js";
 import { extId, parseExtId } from "../session/identity.js";
-import type { RunContext } from "../runtime/context.js";
+import { MemoryBudget } from "./memory-budget.js";
+import { estimateTokens } from "./context.js";
 import type { SessionManager } from "../session/manager.js";
 import { logger } from "../util/log.js";
 import { readJson, writeFileAtomic } from "../util/paths.js";
@@ -70,6 +71,7 @@ function today(d = new Date()): string {
 export class CompanionService {
   readonly root: string;
   readonly memory: MemoryStore;
+  readonly memoryBudget: MemoryBudget;
   readonly scheduler: Scheduler;
   readonly hub: McpHub;
   readonly fetchImpl: typeof fetch;
@@ -86,6 +88,7 @@ export class CompanionService {
     this.root = path.join(loaded.dataDir, "companion");
     this.stateFile = path.join(this.root, "state.json");
     this.memory = new MemoryStore(this.root);
+    this.memoryBudget = new MemoryBudget(this.root);
     // MCP servers are local or the user's own; the model gateway's fetch (faked in tests) is not for them.
     this.hub = new McpHub();
     this.scheduler = new Scheduler({ dir: this.root, fire: (s) => this.fire(s), quietHours: () => this.config.quietHours });
@@ -206,23 +209,39 @@ export class CompanionService {
 
   schedulesChanged(): void { /* clients re-read schedules when they show them */ }
 
-  upcomingText(): string {
-    const lines = this.memory.upcoming(today()).map((e) => `- ${e.when}: ${e.description} (${e.name})`);
+  upcomingText(sessionId: string): string {
+    const lines = this.memory.upcoming(today(), 7, sessionId).slice(0, 12).map((e) => `- ${e.when}: ${e.description} (${e.name})`);
     const now = Date.now();
     const soon = this.scheduler.list().filter((s) => s.enabled && !s.builtin && s.nextRun && new Date(s.nextRun).getTime() - now < 7 * 86_400_000)
       .sort((a, b) => (a.nextRun ?? "").localeCompare(b.nextRun ?? "")).slice(0, 15)
       .map((s) => `- ${s.nextRun}: your wake-up "${s.label}" (${s.id})`);
-    return [...lines, ...soon].join("\n");
+    return [...lines, ...soon].join("\n").slice(0, 3000);
   }
 
   // ───────────────────────────── memory after a turn ─────────────────────────────
 
-  async afterTurn(backendId: string, userText: string, answer: string, written: Set<string>, model: string, meter?: RunContext): Promise<void> {
-    if (!userText.trim() || !this.backend || !this.config.utilityModel?.trim()) return;
+  memoryUsage() {
+    try { return this.memoryBudget.status(today(), this.config.dailyMemoryCalls); }
+    catch { return undefined; } // A damaged budget blocks extraction, not manual review.
+  }
+
+  async afterTurn(backendId: string, userText: string, answer: string, written: Set<string>, runId: string): Promise<void> {
+    const model = this.config.utilityModel?.trim();
+    if (!userText.trim() || !model || !this.config.dailyMemoryCalls) return;
     const sessionId = extId(COMPANION_AGENT_ID, backendId);
     try {
-      const raw = await this.backend.utility(model, memoryExtractionPrompt(this.memory.index(), localNow()),
-        `User:\n${userText.slice(0, 6000)}\n\nAssistant:\n${answer.slice(0, 6000)}\n\nMemories the assistant already proposed this turn: ${[...written].join(", ") || "none"}`, meter);
+      if (this.memory.proposals().length >= 32) return;
+      const instructions = memoryExtractionPrompt(this.memory.relevant(userText, sessionId, 6), localNow());
+      const input = [{ type: "message" as const, role: "user" as const,
+        content: `User:\n${userText.slice(0, 3000)}\n\nAssistant:\n${answer.slice(0, 3000)}\n\nAlready proposed: ${[...written].join(", ").slice(0, 512) || "none"}` }];
+      if (estimateTokens(input) + estimateTokens(instructions) > 12000) return;
+      const report = this.memoryBudget.reserve(today(), this.config.dailyMemoryCalls);
+      if (!report) return;
+      const result = await this.client().stream({ model, instructions, input, effort: "low", noRetry: true,
+        maxOutputTokens: 1024 }, {}, AbortSignal.timeout(30_000));
+      report(result.usage?.totalTokens);
+      if (result.incomplete || model !== this.config.utilityModel?.trim() || !this.enabled) return;
+      const raw = result.text;
       const json = raw.slice(raw.indexOf("{"), raw.lastIndexOf("}") + 1);
       if (!json) return;
       const ops = (JSON.parse(json)?.ops ?? []) as any[];
@@ -231,10 +250,10 @@ export class CompanionService {
         if (op?.op !== "write" || typeof op.name !== "string" || typeof op.body !== "string" || written.has(op.name)) continue;
         this.memory.propose({ op: "write", input: { name: op.name, description: String(op.description ?? ""),
           type: MEMORY_TYPES.includes(op.type) ? op.type : "user", body: op.body,
-          when: typeof op.when === "string" && op.when ? op.when : undefined } }, sessionId, "extraction");
+          when: typeof op.when === "string" && op.when ? op.when : undefined } }, sessionId, "extraction", runId);
       }
-    } catch (error) {
-      log.warn(`memory update failed: ${(error as Error).message}`);
+    } catch {
+      log.warn("Memory suggestion pass failed; no retry");
     }
   }
 

@@ -110,6 +110,8 @@ class MemoryProposal {
 }
 
 typedef CompanionMemories = ({
+  Map<String, dynamic>? usage,
+  bool hasProfileHistory,
   String profile,
   List<CompanionMemory> memories,
   List<MemoryProposal> proposals,
@@ -244,6 +246,8 @@ class CompanionApi extends ChangeNotifier {
   Future<CompanionMemories> memories() async {
     final r = await _call('memory/list');
     return (
+      usage: r['usage'] as Map<String, dynamic>?,
+      hasProfileHistory: r['hasProfileHistory'] == true,
       proposals: ((r['proposals'] as List?) ?? const []).whereType<Map<String, dynamic>>().map(MemoryProposal.new).toList(),
       deleted: ((r['deleted'] as List?) ?? const []).whereType<Map<String, dynamic>>().map((d) =>
           (id: d['id'] as String, name: d['name'] as String, deletedAt: DateTime.parse(d['deletedAt'] as String).toLocal())).toList(),
@@ -256,6 +260,8 @@ class CompanionApi extends ChangeNotifier {
     final r = await _call('memory/read', {'name': name});
     return (entry: CompanionMemory((r['entry'] as Map).cast<String, dynamic>()), body: r['body'] as String? ?? '');
   }
+
+  Future<Map<String, dynamic>> memoryHistory(String name) => _call('memory/history', {'name': name});
 
   Future<void> writeMemory({required String name, required String description, required String type, required String body, String? when}) =>
       _call('memory/write', {'name': name, 'description': description, 'type': type, 'body': body, 'when': ?when});

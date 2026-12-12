@@ -44,6 +44,18 @@ try {
     await page.getByRole("button", { name: "重新整理工具" }).click();
     await expect(panel).toContainText("不可用");
     console.log("Companion tools: verified search, risk policy, unavailable runtime and refresh");
+    const memory = tb.bridge.companion.memory;
+    memory.write({ name: "tea", description: "Tea preference", body: "Green tea" });
+    memory.write({ name: "tea", description: "Tea preference", body: "Oolong" });
+    await page.getByRole("tab", { name: "記憶" }).click();
+    await page.getByText("Tea preference", { exact: false }).first().click();
+    await page.getByRole("button", { name: "版本紀錄" }).click();
+    const dialog = page.getByRole("alertdialog");
+    // Flutter renders selectable text as disabled textboxes in the semantics tree.
+    await expect(dialog.getByRole("textbox")).toHaveCount(1);
+    await dialog.getByRole("button", { name: /v1 · 手動編輯/ }).click();
+    await expect(dialog.getByRole("textbox")).toHaveCount(2);
+    console.log("Memory: inspected the previous revision in a paired mobile viewport");
     assert.deepEqual(errors, []);
     console.log("Web Inbox: paired, discovered remote request, opened chat and rejected once");
   } finally { await browser.close(); }

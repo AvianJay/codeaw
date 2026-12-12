@@ -155,7 +155,10 @@ export class FrontendConnection implements ClientHandle {
       }))
       .onRequest("_codeaw/companion/tools/list", passthrough, () => companionCall(c => c.catalog()))
       .onRequest("_codeaw/companion/pets", passthrough, () => companionCall((c) => ({ pets: c.pets() })))
-      .onRequest("_codeaw/companion/memory/list", passthrough, () => companionCall((c) => ({ profile: c.memory.profile(), memories: c.memory.list(), proposals: c.memory.proposals(), deleted: c.memory.deleted() })))
+      .onRequest("_codeaw/companion/memory/list", passthrough, () => companionCall((c) => ({
+        usage: c.memoryUsage(), profile: c.memory.profile(), hasProfileHistory: c.memory.hasProfile(),
+        memories: c.memory.list(), proposals: c.memory.proposals(), deleted: c.memory.deleted(),
+      })))
       .onRequest("_codeaw/companion/memory/review", passthrough, (ctx) => companionCall((c) => {
         if (typeof ctx.params.accept !== "boolean") throw new Error("A review decision is required");
         c.memory.review(String(ctx.params.id ?? ""), ctx.params.accept);
@@ -164,6 +167,11 @@ export class FrontendConnection implements ClientHandle {
       .onRequest("_codeaw/companion/memory/restore", passthrough, (ctx) => companionCall((c) => {
         c.memory.restore(String(ctx.params.id ?? ""));
         return {};
+      }))
+      .onRequest("_codeaw/companion/memory/history", passthrough, (ctx) => companionCall((c) => {
+        const history = c.memory.history(String(ctx.params.name ?? ""));
+        if (!history) throw new Error("No such memory");
+        return history;
       }))
       .onRequest("_codeaw/companion/memory/read", passthrough, (ctx) => companionCall((c) => {
         const found = c.memory.read(String(ctx.params.name ?? ""));

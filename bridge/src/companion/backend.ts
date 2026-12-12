@@ -12,6 +12,7 @@ import { logger } from "../util/log.js";
 import { readJson, safeName, writeFileAtomic } from "../util/paths.js";
 import { LlmError, type InputContent, type InputItem, type Tool, type Usage } from "./llm.js";
 import { claudeMcpServers, fromAcpServers, fromConfigServers, type McpServerDef } from "./mcp-client.js";
+import { fitContext, estimateTokens } from "./context.js";
 import { compactionPrompt, memoryExtractionPrompt, SILENT, systemPrompt } from "./prompt.js";
 import { builtinTools, clip, type BuiltinTool, type ToolContext, type ToolOutput } from "./tools.js";
 import { supportsWebSearch, toolRegistry, unavailableScripts, type ToolDescriptor, type ToolEntry } from "./registry.js";
@@ -23,8 +24,6 @@ export const COMPANION_AGENT_ID = "companion";
 const EFFORTS = ["default", "none", "minimal", "low", "medium", "high", "xhigh", "max"];
 export { supportsWebSearch } from "./registry.js";
 
-/** Rough budget (in characters of model input) before old turns are summarized. */
-const CONTEXT_CHARS = 360_000;
 /** Images are kept for the model only in the newest user turns. */
 const IMAGE_TURNS = 3;
 const MAX_TOOL_TEXT = 40_000;
@@ -37,12 +36,15 @@ interface SavedChat {
   fast: boolean;
   mode: "full" | "ask";
   items: InputItem[];
+  calibration?: { model: string; scale: number };
   summary?: string;
   titled?: boolean;
   created: string;
 }
 
 interface Chat extends SavedChat {
+  /** Scratch history for timer runs; never overwrite the target chat on disk. */
+  transient?: boolean;
   /** The chat's own servers from session/new or resume (the bridge's codeaw server). Never saved. */
   servers: McpServerDef[];
   /** `hold`: updates kept back while a check-in may still turn out silent. */
@@ -122,9 +124,10 @@ export class CompanionBackend implements AgentBackend {
   private file(id: string): string { return path.join(this.dir, safeName(id) + ".json"); }
 
   private save(chat: Chat): void {
-    const { id, cwd, model, effort, fast, mode, items, summary, titled, created } = chat;
+    if (chat.transient) return;
+    const { id, cwd, model, effort, fast, mode, items, calibration, summary, titled, created } = chat;
     fs.mkdirSync(this.dir, { recursive: true });
-    writeFileAtomic(this.file(id), JSON.stringify({ id, cwd, model, effort, fast, mode, items, summary, titled, created } satisfies SavedChat));
+    writeFileAtomic(this.file(id), JSON.stringify({ id, cwd, model, effort, fast, mode, items, calibration, summary, titled, created } satisfies SavedChat));
   }
 
   private chat(id: string): Chat {
@@ -295,42 +298,37 @@ export class CompanionBackend implements AgentBackend {
     }
   }
 
-  private size(items: InputItem[]): number {
-    let total = 0;
-    for (const item of items) {
-      total += JSON.stringify(item, (key, value) => key === "image_url" ? "x".repeat(2000) : value).length;
-    }
-    return total;
-  }
-
-  /** Summarizes the oldest turns once the history grows too large for the model. */
-  private async compact(chat: Chat, signal: AbortSignal): Promise<void> {
-    if (this.size(chat.items) < CONTEXT_CHARS) return;
-    // Cut where a user message starts, so calls and their outputs stay together.
-    const target = Math.floor(chat.items.length * 0.6);
-    let cut = -1;
-    for (let i = target; i > 0; i--) if (chat.items[i].type === "message" && (chat.items[i] as any).role === "user") { cut = i; break; }
-    if (cut <= 0) return;
+  /** Only replace stored turns after a successful, bounded summary. Otherwise
+   * fitContext still trims the outbound request without losing the local history. */
+  private async compact(chat: Chat, cut: number, signal: AbortSignal, fits: (summary: string) => boolean): Promise<void> {
+    const model = this.service.config.utilityModel?.trim();
+    if (!model || !cut) return;
     const old = chat.items.slice(0, cut);
+    // Avoid building an unbounded utility request for a long imported transcript.
+    if (old.length > 2000) return;
     const transcript = old.map((item) => {
       if (item.type === "message") return `${item.role}: ${typeof item.content === "string" ? item.content : item.content.map((c) => c.type === "input_image" ? "[image]" : c.text).join(" ")}`;
       if (item.type === "function_call") return `tool call ${item.name} ${item.arguments.slice(0, 400)}`;
       return `tool result: ${(typeof item.output === "string" ? item.output : item.output.map((c) => c.type === "input_image" ? "[image]" : c.text).join(" ")).slice(0, 600)}`;
-    }).join("\n").slice(-200_000);
+    }).join("\n");
+    const content = `${chat.summary ? `Earlier summary:\n${chat.summary}\n\n` : ""}Conversation to summarize:\n${transcript}`;
+    if (estimateTokens(content) > Math.min(32000, this.service.config.contextWindowTokens - 4096)) return;
     try {
       const result = await this.service.client().stream({
-        meter: chat.turn?.runtime, model: this.service.config.utilityModel || chat.model, effort: "low", instructions: compactionPrompt(),
-        input: [{ type: "message", role: "user", content: `${chat.summary ? `Earlier summary:\n${chat.summary}\n\n` : ""}Conversation to summarize:\n${transcript}` }],
-      }, {}, signal);
-      if (!result.text.trim()) return;
-      chat.summary = result.text.trim().slice(0, 8000);
+        meter: chat.turn?.runtime, model, effort: "low", instructions: compactionPrompt(), maxOutputTokens: 1536, noRetry: true,
+        input: [{ type: "message", role: "user", content }],
+      }, {}, AbortSignal.any([signal, AbortSignal.timeout(30_000)]));
+      if (!result.text.trim() || signal.aborted || result.incomplete) return;
+      const summary = result.text.trim().slice(0, 8000);
+      // A verbose summary must not evict any of the turns we chose to retain.
+      if (!fits(summary)) return;
+      chat.summary = summary;
       chat.items = chat.items.slice(cut);
       this.save(chat);
       log.info(`compacted companion chat ${chat.id}: ${old.length} items summarized`);
     } catch (error) {
-      if (!signal.aborted) log.warn(`compaction failed: ${(error as Error).message}`);
-      // Fall back to dropping the oldest part, so the next request still fits.
-      if (this.size(chat.items) > CONTEXT_CHARS * 1.5) { chat.items = chat.items.slice(cut); this.save(chat); }
+      if (error instanceof RuntimeDenied) throw error;
+      if (!signal.aborted) log.warn("Compaction unavailable; using recent turns");
     }
   }
 
@@ -453,7 +451,7 @@ export class CompanionBackend implements AgentBackend {
       this.emit(chat, { sessionUpdate: "tool_call_update", toolCallId, status: "in_progress" });
       if (entry.source === "builtin") {
         const ctx: ToolContext = {
-          cwd: chat.cwd, filePath: this.service.filePaths(chat.cwd), runId: runtime.runId, sessionId: extId(this.id, chat.id), signal, memory: this.service.memory, scheduler: this.service.scheduler,
+          cwd: chat.cwd, filePath: this.service.filePaths(chat.cwd), runId: runtime.runId, sessionId: extId(this.id, chat.id), signal, scheduled: chat.transient, memory: this.service.memory, scheduler: this.service.scheduler,
           homeSessionId: this.service.homeSessionId(),
           progress: (text) => this.emit(chat, { sessionUpdate: "tool_call_update", toolCallId, content: [{ type: "content", content: { type: "text", text: "```\n" + clip(text.trim(), 8000) + "\n```" } }] }),
         };
@@ -488,6 +486,10 @@ export class CompanionBackend implements AgentBackend {
     const runtime = this.service.manager?.companionContext(extId(this.id, chat.id), meta.runId);
     if (!runtime) throw new RuntimeDenied("No active runtime");
     chat.turn = { runtime, abort, ...(wakeup?.silentAllowed ? { hold: [] } : {}) };
+    // Keep cancellation and delivery on the target session, but never send or
+    // persist the target transcript, summary or calibration in a timer run.
+    const target = chat;
+    if (wakeup) chat = { ...target, transient: true, items: [], summary: undefined, calibration: undefined, titled: true };
     const signal = abort.signal;
     const usage: Usage = { inputTokens: 0, outputTokens: 0, cachedTokens: 0, reasoningTokens: 0, totalTokens: 0 };
     const written = new Set<string>();
@@ -504,23 +506,40 @@ export class CompanionBackend implements AgentBackend {
         if (title) this.update(chat, { sessionUpdate: "session_info_update", title });
       }
       this.pruneImages(chat);
-      await this.compact(chat, signal);
       chat.items.push({ type: "message", role: "user", content: this.userContent(blocks, wakeup) });
       this.save(chat);
       const { entries, list, servers, errors } = await this.tools(chat, !!wakeup);
       const canDelegate = [...entries.values()].some(e => e.descriptor.id === "bridge:create_conversation");
       const maxSteps = wakeup ? Math.min(8, this.service.config.maxSteps) : this.service.config.maxSteps;
+      const session = wakeup ? "" : extId(this.id, chat.id);
+      const config = this.service.config;
+      const window = wakeup ? Math.min(32768, config.contextWindowTokens) : config.contextWindowTokens;
+      const scale = () => chat.calibration?.model === chat.model ? chat.calibration.scale : 1;
+      const context = {
+        config, profile: wakeup ? "" : this.service.memory.profile().slice(0, 4000),
+        memoryIndex: this.service.memory.relevant(wakeup?.prompt ?? textOf(blocks), session, wakeup ? 6 : 12),
+        upcoming: this.service.upcomingText(session), cwd: chat.cwd, hostName: this.service.hostName, isHome,
+        servers, serverErrors: errors, canDelegate, wakeup: !!wakeup, webSearch: !wakeup && supportsWebSearch(chat.model),
+      };
+      let instructions = systemPrompt({ ...context, summary: chat.summary });
+      if (!wakeup && config.utilityModel?.trim()) {
+        const { start } = fitContext(chat.items, instructions, list, window, scale());
+        if (start) {
+          await this.compact(chat, start, signal, summary => {
+            const candidate = systemPrompt({ ...context, summary });
+            return fitContext(chat.items, candidate, list, window, scale()).start <= start;
+          });
+          instructions = systemPrompt({ ...context, summary: chat.summary });
+        }
+      }
       for (let step = 0; step < maxSteps; step++) {
         if (signal.aborted) break;
-        const memory = this.service.memory;
-        const instructions = systemPrompt({
-          config: this.service.config, profile: memory.profile(), memoryIndex: memory.index(),
-          upcoming: this.service.upcomingText(), cwd: chat.cwd, hostName: this.service.hostName, isHome,
-          servers, serverErrors: errors, summary: chat.summary, canDelegate, wakeup: !!wakeup, webSearch: !wakeup && supportsWebSearch(chat.model),
-        });
+        const fitted = fitContext(chat.items, instructions, list, window, scale());
         let stepText = "";
         const result = await this.service.client().stream({
-          meter: runtime, model: chat.model, instructions, input: chat.items, tools: list, effort: chat.effort, fast: chat.fast, cacheKey: `codeaw-${chat.id}`,
+          meter: runtime, model: chat.model, input: fitted.input, tools: list, effort: chat.effort, fast: chat.fast,
+          instructions: fitted.start ? `${instructions}\nOlder turns were omitted for space. Ask if missing details matter.` : instructions,
+          maxOutputTokens: fitted.reserve, cacheKey: wakeup ? `codeaw-schedule-${wakeup.scheduleId ?? chat.id}` : `codeaw-${chat.id}`,
         }, {
           onText: (delta) => {
             stepText += delta;
@@ -543,6 +562,10 @@ export class CompanionBackend implements AgentBackend {
           },
         }, signal);
         for (const [k, v] of Object.entries(result.usage ?? {})) (usage as any)[k] += v;
+        const measured = result.usage?.inputTokens;
+        if (measured && Number.isSafeInteger(measured) && measured > fitted.estimated && measured <= window) {
+          chat.calibration = { model: chat.model, scale: Math.max(scale(), measured / fitted.estimated) };
+        }
         chat.items.push(...result.items);
         if (stepText) finalText = stepText;
         this.save(chat);
@@ -589,7 +612,7 @@ export class CompanionBackend implements AgentBackend {
         if (held) this.update(chat, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: held } });
       }
       if (signal.aborted) return { stopReason: "cancelled" };
-      if (!wakeup && !blocked) void this.service.afterTurn(chat.id, textOf(blocks), finalText, written, chat.model, runtime);
+      if (!wakeup && !blocked) void this.service.afterTurn(chat.id, textOf(blocks), finalText, written, runtime.runId);
       return {
         stopReason: "end_turn",
         usage: { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, totalTokens: usage.totalTokens, thoughtTokens: usage.reasoningTokens, cachedReadTokens: usage.cachedTokens },
@@ -608,16 +631,9 @@ export class CompanionBackend implements AgentBackend {
       }
       // A turn that failed or was cancelled shows what it did.
       if (!silent) this.release(chat);
-      chat.turn = undefined;
+      target.turn = undefined;
       this.save(chat);
     }
-  }
-
-  /** One request without tools, for memory extraction and similar background work. */
-  async utility(model: string, instructions: string, input: string, meter?: RunContext): Promise<string> {
-    const result = await this.service.client().stream({ meter, model: this.service.config.utilityModel || model, effort: "low", instructions,
-      input: [{ type: "message", role: "user", content: input }] });
-    return result.text;
   }
 }
 

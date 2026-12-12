@@ -1204,14 +1204,45 @@ clients hide that wake-up message. Missed runs less than 12 hours late (30 minut
 check-ins) run once when the bridge starts. A persisted `pending` dispatch has an
 unknown outcome after restart. The scheduler records it as `missed` and skips replay.
 
+Scheduled inference uses a temporary transcript and separate cache key. Only the
+wake-up request and its own tool exchanges enter that transcript. It never loads
+or rewrites the target chat's model history, summary or usage calibration. The
+profile and session-scoped facts are excluded. Normal delivery and cancellation
+still use the target session; scheduled turns never trigger memory extraction.
+
+**Context.** Stable instructions precede the per-turn snapshot (including up to
+12 relevant memory descriptions, six for schedules, and upcoming events). Workers
+do not inherit the companion memory store in their prompts. This is not OS isolation.
+`companion.contextWindowTokens` (YAML only, 16384–1000000, default 65536;
+schedules capped at 32768) budgets instructions, schemas, messages, images and
+output. The bridge estimates UTF-8 size even without usage and uses observed input
+usage only to tighten the estimate. It refits whole turns before each model call,
+keeping tool calls with results and rejecting an oversized current turn. Only an
+explicit `utilityModel` can summarize older turns against the foreground Run budget.
+If unavailable or unsuccessful, old turns stay on disk but are omitted as needed.
+
 **Memory.** `<dataDir>/companion/memory/` holds one Markdown file per fact (YAML front
 matter: name, description, type `user|feedback|project|reference|event`, `when` for
 dated events) and `profile.md`. Existing `journal/` entries are searchable.
+Facts have a stable `memoryId`, a monotonic `revision`, `origin`, and `scope`:
+`local_private` (default, shared across this bridge's companion chats and timers)
+or `session` (model recall limited to the originating `sessionId`). Paired devices
+can manage both. Names are unique across scopes; editing preserves the scope.
+The local `.history/<name>.json` sidecar keeps the latest 20 revisions including
+bodies, also for `profile`. First observation of legacy Markdown does not rewrite
+it. Later external edits are recorded on read. History moves to trash with the
+file and expires with it; restoring retains its ID, reusing a name starts a new ID.
+
 Model tools propose changes in `proposals.json` (up to 32 outstanding). Each has
 `id`, `source` (public session ID), `origin` (`tool` or `extraction`), `created`,
 `baseRevision` (SHA-256 of the file or null), and a payload of `{op:"write",input}`,
 `{op:"delete",name}` or `{op:"profile",text}`. Only a configured `utilityModel`
-enables after-turn extraction, which may only propose writes. Approval checks the
+enables after-turn extraction, which may only propose writes. It receives a bounded
+exchange and selected index without tools or retries. `companion.dailyMemoryCalls`
+(YAML only, 0–10000, default 20, zero disables extraction) is independent of Run
+budgets. `<dataDir>/companion/memory-usage.json` charges attempts before dispatch
+by bridge-local day. `usage` reports `{day, calls, limit, tokens, reports}`; tokens
+only count reported totals. A damaged ledger blocks extraction, not manual review. Approval checks the
 current revision and fails on conflict. Rejecting a suggestion removes it. Paired
 clients may still edit directly. Deletion moves a fact to `.trash/`, excluded from
 retrieval, with 30-day recovery. Listing or restoring deleted entries prunes expired
@@ -1224,7 +1255,8 @@ files. Restoration by opaque ID never replaces an existing fact.
 | `_codeaw/companion/configure` | `{settings}` (any of `enabled`, `baseUrl`, `apiKey`, `model`, `effort`, `fast`, `utilityModel`, `mode`, `persona`, `briefing`, `checkins`, `quietHours` (null clears), `importClaudeMcp`, `disabledMcpServers`) | like `get`; written to `config.yaml` keeping comments |
 | `_codeaw/companion/home` | – | `{sessionId}` of the home chat, created on first use |
 | `_codeaw/companion/pets` | – | `{pets: [{id, displayName, description, mimeType, size}]}` from `$CODEX_HOME/pets` |
-| `_codeaw/companion/memory/list` | – | `{profile, memories, proposals, deleted: [{id, name, deletedAt}]}` |
+| `_codeaw/companion/memory/list` | – | `{profile, hasProfileHistory, memories, proposals, deleted: [{id, name, deletedAt}], usage?}` |
+| `_codeaw/companion/memory/history` | `{name}` (including `profile`) | `{memoryId, revisions: [{revision, at, hash, origin, body, description?, type?, when?, sessionId?, source?, runId?, proposalId?}]}` oldest first |
 | `_codeaw/companion/memory/review` | `{id, accept: boolean}` | `{}` |
 | `_codeaw/companion/memory/restore` | `{id}` | `{}` |
 | `_codeaw/companion/memory/read` / `write` / `delete` | `{name}` / `{name, description, type, body, when?}` / `{name}` | entry and body / `{entry}` / `{deleted}` |

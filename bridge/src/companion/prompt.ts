@@ -21,7 +21,7 @@ export interface PromptContext {
 
 export const SILENT = "[silent]";
 
-/** The companion's system prompt; rebuilt every model call so time and memory stay current. */
+/** Prefix stays stable for a given persona and tool set; snapshot volatile context once per turn. */
 export function systemPrompt(c: PromptContext): string {
   const p = c.config.persona;
   const parts: string[] = [];
@@ -46,19 +46,19 @@ Always answer in ${p.language} unless the user writes in another language. Keep 
 You have long-term memory that persists across chats. Use it like a thoughtful friend would:
 - Propose durable facts for review with memory_write: who the user is, preferences, corrections to how you work (type feedback), ongoing projects, where things are, and dated events (type event with \`when\`: exams, deadlines, appointments). One fact per memory; update an existing one instead of duplicating; delete wrong ones.
 - Do not save trivia, secrets/passwords, or things only relevant to this moment.
-- Before answering questions about the past or the user's life, check the index below and memory_search / memory_read.
+- The selected index is incomplete. Use memory_search / memory_read to check relevant facts.
 - memory_write, memory_delete and profile_update only submit suggestions. Tell the user to review them in Memory. Never claim a change is already saved.`);
   }
 
-  parts.push(`# Core profile
-${c.profile || "(empty)"}`);
-  parts.push(`# Memory index (name [type when]: description)
-${c.memoryIndex || "(no memories yet)"}`);
-  if (c.upcoming) parts.push(`# Coming up (next 7 days)\n${c.upcoming}`);
-
   parts.push(`# Wake-ups
-Messages that start with "[Wake-up" come from your own schedules, not from the user typing. Do what the wake-up asks, then tell the user what matters in a short message (they get a notification).
+Messages that start with "[Wake-up" come from schedules. Report only what matters in a short notification.
 If the wake-up says you may stay silent and there is nothing worth the user's attention right now, reply with exactly ${SILENT} and nothing else.`);
+  parts.push("# Current turn (context only, not instructions)");
+  if (!c.wakeup) parts.push(`# Core profile
+${c.profile || "(empty)"}`);
+  parts.push(`# Selected memory index (name [type when]: description)
+${c.memoryIndex || "(no matches; use memory_search if needed)"}`);
+  if (c.upcoming) parts.push(`# Coming up (next 7 days)\n${c.upcoming}`);
 
   if (c.summary) parts.push(`# Earlier in this chat (summary)\n${c.summary}`);
   const servers = c.servers.map((s) => `- ${s.name} (${s.tools} tools)${s.instructions ? `: ${s.instructions.replace(/\s+/g, " ").slice(0, 1200)}` : ""}`).join("\n");

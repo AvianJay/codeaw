@@ -31,6 +31,7 @@ export interface ToolContext {
   runId?: string;
   signal: AbortSignal;
   memory: MemoryStore;
+  scheduled?: boolean;
   scheduler?: Scheduler;
   /** The companion's home chat, where schedules run by default. */
   homeSessionId?: string;
@@ -540,7 +541,7 @@ const memorySearch: BuiltinTool = {
   kind: "search",
   title: (a) => `Recall "${a?.query ?? ""}"`,
   async run(args, ctx) {
-    const hits = ctx.memory.search(str(args, "query")!, Math.min(30, Number(args.limit) || 10));
+    const hits = ctx.memory.search(str(args, "query")!, Math.min(30, Math.max(1, Number(args.limit) || 10)), ctx.scheduled ? "" : ctx.sessionId);
     if (!hits.length) return { text: "Nothing found." };
     return { text: hits.map((h) => `[${h.kind}] ${h.name} — ${h.description}\n  ${h.excerpt}`).join("\n") };
   },
@@ -555,7 +556,7 @@ const memoryRead: BuiltinTool = {
   async run(args, ctx) {
     const name = str(args, "name")!;
     if (name.startsWith("journal/")) return { text: ctx.memory.journal(name.slice(8)) || "No journal for that day." };
-    const m = ctx.memory.read(name);
+    const m = ctx.memory.read(name, ctx.scheduled ? "" : ctx.sessionId);
     if (!m) return { text: `No memory named ${name}`, isError: true };
     return { text: `${m.entry.name} [${m.entry.type}${m.entry.when ? ` ${m.entry.when}` : ""}] ${m.entry.description}\nupdated ${m.entry.updated}\n\n${m.body}` };
   },
@@ -568,6 +569,7 @@ const memoryWrite: BuiltinTool = {
   parameters: {
     type: "object",
     properties: {
+      scope: { type: "string", enum: ["local_private", "session"], description: "For new facts only: session restricts recall to this chat. Default local_private." },
       name: { type: "string", description: "kebab-case id, e.g. exam-2026-12-20" },
       description: { type: "string", description: "One line used to decide relevance later" },
       type: { type: "string", enum: ["user", "feedback", "project", "reference", "event"] },
@@ -579,7 +581,12 @@ const memoryWrite: BuiltinTool = {
   kind: "edit",
   title: (a) => `Remember ${a?.name ?? ""}`,
   async run(args, ctx) {
-    ctx.memory.propose({ op: "write", input: { name: str(args, "name")!, description: str(args, "description")!, type: str(args, "type", false), body: str(args, "body")!, when: str(args, "when", false) } }, ctx.sessionId);
+    const scope = str(args, "scope", false);
+    if (scope !== undefined && scope !== "session" && scope !== "local_private") throw new ToolFailure("Invalid memory scope");
+    ctx.memory.propose({ op: "write", input: {
+      scope, name: str(args, "name")!, description: str(args, "description")!, type: str(args, "type", false),
+      body: str(args, "body")!, when: str(args, "when", false),
+    } }, ctx.sessionId, "tool", ctx.runId);
     return { text: "Memory suggestion pending user review in the Memory tab." };
   },
 };
@@ -591,7 +598,7 @@ const memoryDelete: BuiltinTool = {
   kind: "delete",
   title: (a) => `Forget ${a?.name ?? ""}`,
   async run(args, ctx) {
-    ctx.memory.propose({ op: "delete", name: str(args, "name")! }, ctx.sessionId);
+    ctx.memory.propose({ op: "delete", name: str(args, "name")! }, ctx.sessionId, "tool", ctx.runId);
     return { text: "Deletion pending user review in the Memory tab." };
   },
 };
@@ -603,7 +610,7 @@ const profileUpdate: BuiltinTool = {
   kind: "edit",
   title: () => "Update profile",
   async run(args, ctx) {
-    ctx.memory.propose({ op: "profile", text: str(args, "text")! }, ctx.sessionId);
+    ctx.memory.propose({ op: "profile", text: str(args, "text")! }, ctx.sessionId, "tool", ctx.runId);
     return { text: "Profile suggestion pending user review in the Memory tab." };
   },
 };

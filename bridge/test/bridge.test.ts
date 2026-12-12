@@ -275,7 +275,8 @@ describe("sessions", () => {
     await b.request("session/load", { sessionId: s.sessionId, cwd: tb.home, mcpServers: [] });
     await b.waitFor(() => b.events(s.sessionId, "prompt_receipt").some((e) => e.event.promptId === id && e.event.status === "read"));
     expect(b.text(s.sessionId, "user_message_chunk").match(/queued receipt/g)).toHaveLength(1);
-    expect(b.text(s.sessionId)).toContain("queued receipt");
+    // Read acknowledges delivery, not completion of the streamed reply.
+    await b.waitFor(() => b.text(s.sessionId).includes("queued receipt"));
     await Promise.all([first, queued]);
   });
 

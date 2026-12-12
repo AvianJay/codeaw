@@ -52,6 +52,8 @@ export interface ResponsesRequest {
   fast?: boolean;
   cacheKey?: string;
   maxOutputTokens?: number;
+  /** Background jobs can disable retries independently of interactive requests. */
+  noRetry?: boolean;
 }
 
 export class LlmError extends Error {
@@ -116,7 +118,7 @@ export class ResponsesClient {
       ...(req.cacheKey ? { prompt_cache_key: req.cacheKey } : {}),
       ...(req.maxOutputTokens ? { max_output_tokens: req.maxOutputTokens } : {}),
     };
-    const attempts = this.opts.attempts ?? 4;
+    const attempts = req.noRetry ? 1 : this.opts.attempts ?? 4;
     let lastError: unknown;
     for (let attempt = 0; attempt < attempts; attempt++) {
       let emitted = false;

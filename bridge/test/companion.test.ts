@@ -7,6 +7,8 @@ import { ResponsesClient, apiBase, sse } from "../src/companion/llm.js";
 import { CompanionSchema } from "../src/config.js";
 import { builtinTools, companionPaths, fetchUrlTool, type ToolContext } from "../src/companion/tools.js";
 import { toolRegistry } from "../src/companion/registry.js";
+import { MemoryBudget } from "../src/companion/memory-budget.js";
+import { estimateTokens, fitContext } from "../src/companion/context.js";
 import { MemoryStore, memorySlug } from "../src/companion/memory.js";
 import { inWindow, nextRun, parseCron, Scheduler, type Schedule } from "../src/companion/scheduler.js";
 import { McpConnection, qualifiedToolName, normalizeResult } from "../src/companion/mcp-client.js";
@@ -196,6 +198,82 @@ describe("companion schedules", () => {
 });
 
 describe("companion memory", () => {
+  it("lazily tracks legacy Markdown, external edits, accepted sources and separate deletion identities", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "codeaw-mem-"));
+    temps.push(dir);
+    const m = new MemoryStore(dir);
+    fs.mkdirSync(m.dir);
+    const file = path.join(m.dir, "tea.md"), legacy = "---\r\nsource: companion:legacy\r\n---\r\nGreen";
+    fs.writeFileSync(file, legacy);
+    const { memoryId } = m.list()[0];
+    expect(fs.readFileSync(file, "utf8")).toBe(legacy);
+    expect(m.read("tea")?.entry.revision).toBe(1);
+    fs.appendFileSync(file, " tea");
+    const proposal = m.propose({ op: "write", input: { name: "tea", body: "oolong", description: "tea" } }, "companion:a", "tool", "run1");
+    m.review(proposal.id, true);
+    expect(new MemoryStore(dir).history("tea")).toMatchObject({ memoryId, revisions: [
+      { revision: 1, origin: "legacy", source: "companion:legacy", body: "Green" },
+      { revision: 2, origin: "external", body: "Green tea" },
+      { revision: 3, origin: "tool", source: "companion:a", runId: "run1", proposalId: proposal.id, body: "oolong" },
+    ] });
+    m.delete("tea");
+    const old = m.deleted()[0];
+    expect(m.history("tea")).toBeUndefined();
+    expect(m.write({ name: "tea", body: "another", description: "tea" }).memoryId).not.toBe(memoryId);
+    m.delete("tea");
+    m.restore(old.id);
+    expect(m.read("tea")?.entry).toMatchObject({ memoryId, revision: 5, origin: "restore" });
+    m.setProfile("before");
+    m.review(m.propose({ op: "profile", text: "after" }, "companion:a").id, true);
+    expect(m.history("profile")?.revisions.map(v => v.body)).toEqual(["before", "after"]);
+    for (let n = 0; n < 22; n++) m.setProfile(String(n));
+    expect(m.history("profile")?.revisions).toHaveLength(20);
+    expect(m.history("profile")?.revisions.at(-1)?.revision).toBe(24);
+  });
+
+  it("binds session proposals and retrieval to the originating chat, including upcoming events", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "codeaw-mem-"));
+    temps.push(dir);
+    const m = new MemoryStore(dir);
+    const input = { name: "tea", description: "secret tea", body: "jasmine", when: "2026-12-20", scope: "session" as const };
+    m.review(m.propose({ op: "write", input }, "companion:a").id, true);
+    expect(m.relevant("tea", "companion:a")).toContain("secret tea");
+    m.write({ ...input, scope: "local_private", source: "app" });
+    for (const id of ["companion:b", ""]) {
+      expect(m.read("tea", id)).toBeUndefined();
+      expect(m.relevant("tea", id)).toBe("");
+      expect(m.search("jasmine", 10, id)).toEqual([]);
+      expect(m.upcoming("2026-12-18", 7, id)).toEqual([]);
+      expect(() => m.propose({ op: "delete", name: "tea" }, id)).toThrow(/unavailable/);
+      expect(() => m.propose({ op: "write", input }, id, "extraction")).toThrow(/unavailable/);
+    }
+  });
+
+  it("reserves daily extraction calls across restarts and handles late or unknown usage", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "codeaw-budget-"));
+    temps.push(dir);
+    const b = new MemoryBudget(dir);
+    const late = b.reserve("2026-12-12", 1)!;
+    expect(new MemoryBudget(dir).reserve("2026-12-12", 1)).toBeUndefined();
+    b.reserve("2026-12-13", 1)!();
+    late(40);
+    expect(b.status("2026-12-13", 1)).toMatchObject({ calls: 1, reports: 0, tokens: 0 });
+  });
+
+  it("bounds token estimates without usage and never orphans calls or truncates the current task", () => {
+    const items = [
+      { type: "message", role: "user", content: "茶".repeat(6000) },
+      { type: "function_call", call_id: "a", name: "now", arguments: "{}" },
+      { type: "function_call_output", call_id: "a", output: "ok" },
+      { type: "message", role: "user", content: "new" },
+    ] as const;
+    expect(estimateTokens("茶".repeat(20))).toBeGreaterThan(estimateTokens("t".repeat(20)));
+    expect(fitContext([...items], "", [], 16384).start).toBe(0);
+    expect(fitContext([...items], "", [], 16384, 2).input).toEqual([items[3]]);
+    expect(fitContext([...items], "", [{ type: "function", name: "x", description: "a".repeat(8000), parameters: {} }], 16384).start).toBe(3);
+    expect(() => fitContext([...items], "x".repeat(30000), [], 16384)).toThrow(/budget/);
+  });
+
   it("keeps suggestions out of retrieval, checks the disk revision, and restores without overwriting", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "codeaw-mem-"));
     temps.push(dir);
@@ -333,6 +411,92 @@ describe("companion agent", () => {
     gateway.steps.push(say("ok"));
     await prompt(c, sessionId, "hi");
     expect(gateway.turns().at(-1).model).toBe("claude-sonnet-5-5");
+  });
+
+  it("keeps scheduled prompts independent of the home transcript, profile, scoped tools and summary", async () => {
+    const gateway = new FakeGateway();
+    const { c, sessionId } = await setup(gateway);
+    const memory = tb!.bridge.companion.memory;
+    memory.setProfile("PROFILE_MARKER");
+    memory.write({ name: "tea", description: "tea MARKER", body: "PRIVATE_MARKER", scope: "session", source: sessionId });
+    const schedule = (await c.request("_codeaw/companion/schedules/upsert", { schedule: {
+      label: "check", prompt: "look up tea", kind: "daily", time: "12:00", silentAllowed: true,
+    } })).schedule;
+    const wake = async (n: number) => {
+      gateway.steps.push(call("memory_read", { name: "tea" }), say("[silent]"));
+      await c.request("_codeaw/companion/schedules/run", { id: schedule.id });
+      await c.waitFor(() => c.events(sessionId, "wakeup_silent").length === n);
+      const turns = gateway.turns().slice(-2);
+      expect(turns[0].input).toHaveLength(1);
+      expect(turns[0].instructions).toEqual(turns[1].instructions);
+      expect(JSON.stringify(turns)).not.toContain("MARKER");
+      expect(turns[1].input.at(-1).output).toContain("No memory");
+      return turns[0].input;
+    };
+    const first = await wake(1);
+    gateway.steps.push(say("HISTORY_MARKER"));
+    await prompt(c, sessionId, "tea MARKER".repeat(3000));
+    expect(gateway.turns().at(-1).instructions).toContain("PROFILE_MARKER");
+    expect(await wake(2)).toEqual(first);
+    gateway.steps.push(say("ok"));
+    await prompt(c, sessionId, "ordinary");
+    expect(JSON.stringify(gateway.turns().at(-1).input)).toContain("HISTORY_MARKER");
+    expect(JSON.stringify(gateway.turns().at(-1).input)).not.toContain("Wake-up");
+    await expect(tb!.bridge.manager.mcpCreateConversation(sessionId, "companion")).rejects.toThrow(/ACP agent/);
+  });
+
+  it("uses a separate capped utility budget, no tools, and records accepted provenance", async () => {
+    const gateway = new FakeGateway();
+    const { c, sessionId } = await setup(gateway, { utilityModel: "cheap", dailyMemoryCalls: 1 }, "off", { modelCalls: 1 });
+    gateway.extraction = say(JSON.stringify({ ops: [{ op: "write", name: "tea", body: "green" }] }));
+    gateway.steps.push(say("ok"), say("ok"));
+    await prompt(c, sessionId, "tea");
+    await c.waitFor(() => tb!.bridge.companion.memory.proposals().length === 1);
+    await prompt(c, sessionId, "coffee");
+    expect(gateway.requests.map(r => r.model)).toEqual(["test-model", "cheap", "test-model"]);
+    expect(gateway.requests[1].tools).toBeUndefined();
+    const { usage, proposals } = await c.request("_codeaw/companion/memory/list", {});
+    expect(usage).toMatchObject({ calls: 1, limit: 1, tokens: 15, reports: 1 });
+    await c.request("_codeaw/companion/memory/review", { id: proposals[0].id, accept: true });
+    const history = await c.request("_codeaw/companion/memory/history", { name: "tea" });
+    expect(history.revisions[0]).toMatchObject({ origin: "extraction", source: sessionId, runId: expect.any(String) });
+  });
+
+  it("summarizes using only the configured utility model, separately from extraction", async () => {
+    const gateway = new FakeGateway();
+    const { c, sessionId } = await setup(gateway, { utilityModel: "cheap", contextWindowTokens: 32768, dailyMemoryCalls: 0 });
+    gateway.fallback = body => say(body.model === "cheap" ? "retained summary" : "ok")(body);
+    for (let n = 0; n < 4; n++) await prompt(c, sessionId, `TURN${n} ` + "茶".repeat(5000));
+    const summaries = gateway.requests.filter(r => r.model === "cheap");
+    expect(summaries.length).toBeGreaterThan(0);
+    expect(summaries[0].instructions).toContain("Summarize");
+    expect(summaries[0].tools).toBeUndefined();
+    expect(gateway.requests.at(-1).instructions).toContain("retained summary");
+    expect(tb!.bridge.companion.memoryUsage()?.calls).toBe(0);
+  });
+
+  it("keeps recent turns when the utility summary would crowd them out", async () => {
+    const gateway = new FakeGateway();
+    const { c, sessionId } = await setup(gateway, { utilityModel: "cheap", contextWindowTokens: 32768, dailyMemoryCalls: 0 });
+    gateway.fallback = body => say(body.model === "cheap" ? "OVERSIZE" + "茶".repeat(7900) : "ok")(body);
+    for (let n = 0; n < 4; n++) await prompt(c, sessionId, `TURN${n} ` + "茶".repeat(5000));
+    expect(gateway.requests.some(r => r.model === "cheap")).toBe(true);
+    expect(gateway.requests.at(-1).instructions).not.toContain("OVERSIZE");
+    expect(JSON.stringify(gateway.requests.at(-1).input)).toContain("TURN3");
+  });
+
+  it("fits long chats without provider usage or a fallback model call", async () => {
+    const gateway = new FakeGateway();
+    const { c, sessionId } = await setup(gateway, { contextWindowTokens: 32768 });
+    const events = textEvents("ok");
+    delete events.at(-1).response.usage;
+    gateway.fallback = () => sseResponse(events);
+    for (let n = 0; n < 4; n++) await prompt(c, sessionId, `TURN${n} ` + "茶".repeat(5000));
+    expect(gateway.requests).toHaveLength(4);
+    expect(JSON.stringify(gateway.requests[3].input)).not.toContain("TURN0");
+    expect(JSON.stringify(gateway.requests[3].input)).toContain("TURN3");
+    await expect(prompt(c, sessionId, "茶".repeat(30000))).rejects.toThrow();
+    expect(gateway.requests).toHaveLength(4);
   });
 
   it("makes automatic extraction opt-in and write-suggestions only", async () => {

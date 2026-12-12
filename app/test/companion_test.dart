@@ -42,6 +42,8 @@ class _Client extends BridgeClient {
         };
       case '_codeaw/companion/memory/list':
         return {
+          'usage': <String, dynamic>{'calls': 2, 'limit': 20},
+          'memories': [<String, dynamic>{'name': 'color', 'description': '顏色', 'revision': 2, 'scope': 'session'}],
           'proposals': [
             if (decisions.isEmpty)
               <String, dynamic>{
@@ -51,6 +53,16 @@ class _Client extends BridgeClient {
           ],
           'deleted': [
             <String, dynamic>{'id': 'old', 'name': 'coffee', 'deletedAt': '2026-12-10T09:00:00Z'},
+          ],
+        };
+      case '_codeaw/companion/memory/read':
+        return {'entry': <String, dynamic>{'name': 'color', 'revision': 2}, 'body': 'blue'};
+      case '_codeaw/companion/memory/history':
+        return {
+          'memoryId': 'color-id',
+          'revisions': [
+            <String, dynamic>{'revision': 1, 'at': '2026-12-10T09:00:00Z', 'origin': 'tool', 'source': 'companion:home', 'body': 'green'},
+            <String, dynamic>{'revision': 2, 'at': '2026-12-11T09:00:00Z', 'origin': 'app', 'body': 'blue'},
           ],
         };
       case '_codeaw/companion/schedules/approve':
@@ -88,6 +100,23 @@ void main() {
     expect(client.decisions.single, {'method': '_codeaw/companion/schedules/approve', 'id': 's', 'reviewId': 'version1'});
     expect(tester.widget<Switch>(find.byType(Switch)).value, isTrue);
   });
+
+  testWidgets('inspects memory scope, budget and previous source without changing it', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(360, 740);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final client = await _manage(tester, 'memory');
+    expect(find.textContaining('2 / 20 次'), findsOneWidget);
+    expect(find.textContaining('僅限來源對話'), findsOneWidget);
+    for (final label in ['顏色', '版本紀錄', 'v1 · 夥伴提議']) {
+      await tester.tap(find.text(label));
+      await tester.pumpAndSettle();
+    }
+    expect(find.textContaining('green', findRichText: true), findsOneWidget);
+    expect(find.textContaining('companion:home', findRichText: true), findsOneWidget);
+    expect(client.decisions, isEmpty);
+  }, variant: TargetPlatformVariant({TargetPlatform.android, TargetPlatform.iOS}));
 
   testWidgets('shows memory suggestion content, discards it and restores by deletion ID', (tester) async {
     final client = await _manage(tester, 'memory');
