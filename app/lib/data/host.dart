@@ -87,6 +87,8 @@ class HostLibrary {
 }
 
 class HostStore {
+  Future<String?> loadExecutionView(bool companion) => _storage.read(key: 'codeaw.view.${companion ? 'companion' : 'agent'}');
+  Future<void> saveExecutionView(bool companion, String mode) => _storage.write(key: 'codeaw.view.${companion ? 'companion' : 'agent'}', value: mode);
   Future<String?> loadAppearance() => _storage.read(key: 'codeaw.appearance');
   Future<void> saveAppearance(String mode) => _storage.write(key: 'codeaw.appearance', value: mode);
   Future<DataSaverMode> loadDataSaver() async => DataSaverMode.fromStored(await _storage.read(key: 'codeaw.dataSaver'));

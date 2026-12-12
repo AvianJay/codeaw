@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 
 import '../../data/bridge_client.dart';
 import '../../data/models.dart';
+import 'package:go_router/go_router.dart';
+import '../usage/run_activity.dart';
 
 /// A shortcut to the original approval, not a second, less informed way to grant it.
 class RuntimeInbox extends StatelessWidget {
@@ -87,6 +89,9 @@ class RuntimeInbox extends StatelessWidget {
       subtitle: Text(
         uncertain ? '結果不明 · ${entry.kind} · $time' : '$action · $time 到期',
       ),
+      leading: client.supportsRunActivity && entry.runId != null
+          ? IconButton(tooltip: '查看執行詳情', icon: const Icon(Icons.history_rounded),
+              onPressed: () => context.push(runRoute(session: entry.sessionId, run: entry.runId))) : null,
       trailing: uncertain
           ? TextButton(
               onPressed: () => _review(context, entry, title),

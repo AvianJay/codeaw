@@ -7,6 +7,8 @@ import 'package:go_router/go_router.dart';
 
 import '../../app_state.dart';
 import '../../data/models.dart';
+import '../../data/execution_view.dart';
+import 'execution_options.dart';
 import '../../data/session_controller.dart';
 import '../../data/subagent.dart';
 import '../../data/timeline.dart';
@@ -33,7 +35,8 @@ typedef ChatTimelineLayout = ({List<TimelineItem> items, Map<MessageItem, List<C
 
 /// Place scoped file cards without rewriting the persisted timeline. Codex/GPT
 /// thoughts are shown by their turn summary, except in histories without one.
-ChatTimelineLayout chatTimelineLayout(SessionController controller) {
+ChatTimelineLayout chatTimelineLayout(SessionController controller, {ExecutionView? mode}) {
+  mode ??= controller.agentId == 'companion' ? ExecutionView.summary : ExecutionView.detailed;
   final timeline = controller.timeline;
   final roots = timeline.rootItems;
   final hidden = <TimelineItem>{};
@@ -72,21 +75,26 @@ ChatTimelineLayout chatTimelineLayout(SessionController controller) {
       if (cards.isNotEmpty) files[entry.value.last] = cards.values.toList();
     }
   }
-  final compact = controller.agentId == 'companion';
-  if (compact) {
+  final minimal = mode == ExecutionView.minimal;
+  if (controller.agentId == 'companion') {
     // Older snapshots kept the footer after removing the silent wake-up.
     hidden.addAll(roots.whereType<TurnSummaryItem>().where((t) => t.messages.isEmpty));
   }
+  if (minimal) {
+    hidden.addAll(roots.whereType<MessageItem>().where((m) => m.role == MessageRole.thought));
+    hidden.addAll(roots.whereType<TurnSummaryItem>());
+  }
   final visible = roots.where((i) => !hidden.contains(i) && !(i is MessageItem && i.removed)).toList();
-  if (!compact) return (items: visible, files: files);
+  if (mode == ExecutionView.detailed) return (items: visible, files: files);
   final folded = <TimelineItem>[];
   for (var i = 0; i < visible.length;) {
     final start = i;
     while (i < visible.length && visible[i] is ToolItem) {
       final tool = visible[i] as ToolItem;
-      if (tool.status != 'completed' || (!const {'read', 'search', 'fetch'}.contains(tool.kind) && tool.title != 'Check the time') || timeline.isSubagent(tool)) break;
+      if (!routineRead(tool) || timeline.isSubagent(tool)) break;
       i++;
     }
+    if (minimal && i > start) continue;
     if (i - start > 1) {
       folded.add(_ReadGroup(visible.sublist(start, i).cast<ToolItem>()));
     } else {
@@ -95,6 +103,19 @@ ChatTimelineLayout chatTimelineLayout(SessionController controller) {
     }
   }
   return (items: folded, files: files);
+}
+
+/// Do not collapse ambiguous actions, failed commands, diffs, or policy warnings.
+bool routineRead(ToolItem t) {
+  if (t.status != 'completed' || t.deferredDiff || (t.exitCode ?? 0) != 0 || t.checklist != null ||
+      t.content?.any((p) => p['type'] == 'diff') == true || toolReportsPolicyBlock(t) ||
+      (t.rawOutput is Map && (t.rawOutput as Map)['isError'] == true)) {
+    return false;
+  }
+  if (t.effects case final effects?) {
+    return effects.isNotEmpty && effects.every((e) => e == 'read');
+  }
+  return t.mcp == null && (const {'read', 'search'}.contains(t.kind) || t.title == 'Check the time');
 }
 
 class _ReadGroup extends TimelineItem {
@@ -110,7 +131,8 @@ Iterable<({int line, String id})> _fileMarkers(String text, Set<String> ids) syn
 
 /// Builds the widget for one timeline item; rebuilt only when that item changes.
 class TimelineItemView extends StatelessWidget {
-  const TimelineItemView({super.key, required this.item, required this.controller, required this.isLast, this.files = const [], this.depth = 0, this.expandSubagent = false});
+  const TimelineItemView({super.key, required this.item, required this.controller, required this.isLast, this.files = const [], this.depth = 0, this.expandSubagent = false, this.mode = ExecutionView.detailed});
+  final ExecutionView mode;
 
   final TimelineItem item;
   final List<CardItem> files;
@@ -172,7 +194,7 @@ class TimelineItemView extends StatelessWidget {
         CardItem c => AgentCardView(c, controller: controller),
         TurnSummaryItem t => TurnSummaryView(
             turn: t,
-            compact: controller.agentId == 'companion',
+            compact: mode != ExecutionView.detailed,
             showThoughts: controller.thoughtSummary,
             onReusePrompt: controller.running || t.prompt?.promptText.isNotEmpty != true ? null : () => controller.reusePrompt(t.prompt!),
           ),
@@ -935,6 +957,7 @@ class PermissionCard extends StatelessWidget {
             ),
           if (live != null) ...[
             const SizedBox(height: 8),
+            PermissionPreview(request: live, controller: controller),
             PermissionButtons(req: live, controller: controller),
           ],
         ]),

@@ -247,9 +247,21 @@ export class RunLedger {
     }));
   }
 
-  list(session: string, before = Number.MAX_SAFE_INTEGER) {
+  related(run: Run) {
     return this.access(db => {
-      const rows = db.prepare("SELECT ordinal,snapshot FROM runs WHERE session=? AND ordinal<? ORDER BY ordinal DESC LIMIT 51").all(session, before);
+      const parent = run.parentRunId ? this.read(db, run.parentRunId) : undefined;
+      const origin = run.originRunId ? this.read(db, run.originRunId) : undefined;
+      const children = db.prepare(`SELECT snapshot FROM runs JOIN allocations ON allocations.run=runs.id
+        WHERE parent=? ORDER BY ordinal`).all(run.runId).map((row): Run => JSON.parse(String(row.snapshot)));
+      return { parent, origin, children };
+    });
+  }
+
+  list(session: string | undefined, before = Number.MAX_SAFE_INTEGER) {
+    return this.access(db => {
+      const rows = session === undefined
+        ? db.prepare("SELECT ordinal,snapshot FROM runs WHERE ordinal<? ORDER BY ordinal DESC LIMIT 51").all(before)
+        : db.prepare("SELECT ordinal,snapshot FROM runs WHERE session=? AND ordinal<? ORDER BY ordinal DESC LIMIT 51").all(session, before);
       return { runs: rows.slice(0, 50).map((row): Run => JSON.parse(String(row.snapshot))),
         nextBefore: rows.length > 50 ? Number(rows[49].ordinal) : null };
     });

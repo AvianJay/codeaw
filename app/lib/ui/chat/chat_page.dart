@@ -17,6 +17,7 @@ import 'composer.dart';
 import 'chat_header.dart';
 import 'elicitation_sheet.dart';
 import 'items.dart';
+import 'execution_options.dart';
 import 'plan_view.dart';
 import 'subagent_panel.dart';
 import 'working_indicator.dart';
@@ -88,7 +89,7 @@ class _ChatPageState extends State<ChatPage> {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(errorText(msg))));
       }
     });
-    state.client?.setForeground(true, activeSessionId: widget.sessionId);
+    // Route and lifecycle own presence; a cached chat can attach off screen.
     state.liveActivity.follow(widget.sessionId);
   }
 
@@ -197,6 +198,8 @@ class _ChatPageState extends State<ChatPage> {
                     tooltip: '更多',
                     onSelected: (v) async {
                       switch (v) {
+                        case 'view':
+                          await showExecutionOptions(context, c);
                         case 'usage':
                           context.push('/usage');
                         case 'subagents':
@@ -222,6 +225,7 @@ class _ChatPageState extends State<ChatPage> {
                       }
                     },
                     itemBuilder: (_) => [
+                      const PopupMenuItem(value: 'view', child: Text('顯示與執行紀錄')),
                       const PopupMenuItem(value: 'usage', child: Text('CPA 用量')),
                       if (subagentCount > 0 && quotaConfigured && constraints.maxWidth < 430) const PopupMenuItem(value: 'subagents', child: Text('所有子代理')),
                       if (quotaConfigured && constraints.maxWidth < 360) PopupMenuItem(value: 'files', enabled: c.cwd.isNotEmpty, child: const Text('檔案')),
@@ -285,7 +289,10 @@ class _ChatPageState extends State<ChatPage> {
                         if (c.pending.isNotEmpty)
                           ContentWidth(
                             maxWidth: _chatContentWidth,
-                            child: _PendingBar(controller: c),
+                            child: ConstrainedBox(
+                              constraints: BoxConstraints(maxHeight: constraints.maxHeight * .38),
+                              child: SingleChildScrollView(child: _PendingBar(controller: c)),
+                            ),
                           ),
                         ContentWidth(
                           maxWidth: _chatContentWidth,
@@ -326,7 +333,8 @@ class _TimelineList extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final layout = chatTimelineLayout(controller);
+    final mode = AppScope.of(context).executionView(controller.agentId);
+    final layout = chatTimelineLayout(controller, mode: mode);
     final items = layout.items;
     final running = controller.running;
     final older = controller.hasOlder;
@@ -382,6 +390,7 @@ class _TimelineList extends StatelessWidget {
           return TimelineItemView(
             key: ValueKey(item.key),
             item: item,
+            mode: mode,
             files: layout.files[item] ?? const [],
             controller: controller,
             isLast: i == items.length - 1 || (i == items.length - 2 && items.last is! MessageItem),
@@ -471,22 +480,7 @@ class _PendingBar extends StatelessWidget {
                     ),
                 ],
               ),
-              if (detail != null)
-                Container(
-                  width: double.infinity,
-                  margin: const EdgeInsets.only(top: 8, left: 28),
-                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
-                  decoration: BoxDecoration(
-                    color: scheme.surfaceContainerHighest.withValues(alpha: .55),
-                    borderRadius: BorderRadius.circular(CodeawRadii.sm),
-                  ),
-                  child: Text(
-                    detail,
-                    maxLines: 4,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(fontFamily: 'monospace', fontSize: 12, height: 1.4, color: scheme.onSurfaceVariant),
-                  ),
-                ),
+              if (req.isPermission) PermissionPreview(request: req, controller: controller, detail: detail),
               const SizedBox(height: 12),
               if (req.isPermission)
                 PermissionButtons(req: req, controller: controller)

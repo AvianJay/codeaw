@@ -26,7 +26,7 @@ try {
     await expect.poll(() => tb.bridge.manager.clientCount, { timeout: 15_000 }).toBe(2);
     const turn = client.request("session/prompt", promptText(sessionId, "perm"));
     turn.catch(() => undefined);
-    await page.getByText(/待批准 ·/).first().click();
+    await page.getByRole("button", {name:/待批准 ·/}).first().click();
     await page.getByRole("button", { name: /Reject/ }).first().click();
     await client.waitFor(() => client!.text(sessionId).includes("rejected"));
     assert.equal((await turn).stopReason, "end_turn");
@@ -77,6 +77,18 @@ try {
     await page.getByRole("button", { name: /Claude Opus.*any/s }).first().click();
     await expect.poll(() => tb.bridge.companion.backend?.homeTools().model).toBe("any/claude-opus-5-5");
     console.log("Companion: task editor, tablet model shortlist and exact alias selection verified");
+    await page.getByRole("button", {name: "顯示與執行紀錄"}).click();
+    await page.getByRole("button", {name: /精簡/}).click();
+    await page.getByRole("button", {name: "顯示與執行紀錄"}).click();
+    await page.getByRole("button", {name: "執行紀錄"}).click();
+    await page.getByRole("button", {name: /查看所有對話/}).click();
+    await page.getByRole("button", {name: /完成/}).first().click();
+    await expect(page.getByRole("group", {name:/共用預算/}).first()).toBeVisible();
+    if (process.env.CODEAW_UI_PREVIEW) {
+      await page.waitForTimeout(400);
+      await page.screenshot({ path: "dist/run-tablet.png" });
+    }
+    console.log("Activity: switched modes, navigated from session to global runs, inspected budget");
     assert.deepEqual(errors, []);
     console.log("Web Inbox: paired, discovered remote request, opened chat and rejected once");
   } finally { await browser.close(); }

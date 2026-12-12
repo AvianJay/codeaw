@@ -330,9 +330,14 @@ export class SessionManager implements AgentHandlers, McpHost {
 
   runDetails(params: Record<string, unknown>) {
     const s = this.requireLoaded(params.sessionId);
-    const run = typeof params.runId === "string" && this.runs.get(params.runId);
+    const run = typeof params.runId === "string" ? this.runs.get(params.runId)
+      : params.runId === undefined && typeof params.promptId === "string" ? this.runs.find(s.id, params.promptId) : undefined;
     if (!run || run.sessionId !== s.id) throw acp.RequestError.invalidParams(undefined, "Unknown run");
-    return { run, receipts: this.recorded(this.runs.controls.receipts(s.id, run.runId)), budget: this.runs.budget(run.runId) };
+    const related = this.recorded(this.runs.related(run));
+    const artifacts = params.artifacts === true ? this.ensureEntries(s).flatMap(e =>
+      e.kind === "event" && e.event.type === "card" && e.event.card.kind === "files" && e.event.card.turnPromptId === run.promptId
+        ? e.event.card.files.map(({ name, path, size }) => ({ name, path, size })) : []) : undefined;
+    return { run, ...related, artifacts, receipts: this.recorded(this.runs.controls.receipts(s.id, run.runId)), budget: this.runs.budget(run.runId) };
   }
 
   private requireRuntime(): void {
@@ -347,11 +352,11 @@ export class SessionManager implements AgentHandlers, McpHost {
     return value;
   }
 
-  listRuns({ sessionId, before }: { sessionId?: unknown; before?: unknown }) {
+  listRuns({ sessionId, before, all }: { sessionId?: unknown; before?: unknown; all?: unknown }) {
     if (before !== undefined && (typeof before !== "number" || !Number.isSafeInteger(before) || before < 1)) {
       throw acp.RequestError.invalidParams(undefined, "Invalid before cursor");
     }
-    return this.recorded(this.runs.list(this.requireLoaded(sessionId).id, before));
+    return this.recorded(this.runs.list(all === true && sessionId === undefined ? undefined : this.requireLoaded(sessionId).id, before));
   }
 
   runEvents({ sessionId, runId, after }: { sessionId?: unknown; runId?: unknown; after?: unknown }) {
@@ -587,7 +592,7 @@ export class SessionManager implements AgentHandlers, McpHost {
       agentInfo: { name: "codeaw-bridge", title: "codeaw", version: VERSION },
       authMethods: [],
       _meta: { codeaw: { version: 1, host: this.opts.hostName, agents: this.registry.describe(), projectless: true, editPrompts: true, fileArchives: true,
-        runEvents: this.runs.available ? 1 : false, inbox: this.runs.available, managedQuota: true,
+        runActivity: this.runs.available, runEvents: this.runs.available ? 1 : false, inbox: this.runs.available, managedQuota: true,
         autoAccept: this.autoAcceptState(),
         ...(this.mcp ? { agentTools: this.mcp.toolNames } : {}) } },
     };
@@ -1748,7 +1753,7 @@ export class SessionManager implements AgentHandlers, McpHost {
     return { epoch: s.meta.epoch, seq: entry.seq, t: entry.t, update: entry.update };
   }
 
-  private emitState(s: BridgeSession, stopReason?: string, completedTurn?: CompletedTurn): void {
+  private emitState(s: BridgeSession, stopReason?: string, completedTurn?: CompletedTurn, silent = false): void {
     const state = s.state;
     if (state === "requires_action") s.turn?.control?.wake();
     const runId = s.turn?.runId ?? s.observedDesktopRun;
@@ -1772,7 +1777,7 @@ export class SessionManager implements AgentHandlers, McpHost {
       ...(completedTurn ? { completedTurn } : {}),
       ...(stopReason && state === "idle" ? { stopReason } : {}),
     });
-    this.activity(s);
+    this.activity(s, silent);
     if (state === "idle" && this.quotaAvailable.size) {
       for (const provider of this.quotaAvailable) setImmediate(() => void this.continueQuotaBlocked(provider));
     }
@@ -1820,8 +1825,10 @@ export class SessionManager implements AgentHandlers, McpHost {
     };
   }
 
-  private activity(s: BridgeSession): void {
+  private activity(s: BridgeSession, silent = false): void {
     const params = {
+      ...(silent && { silent: true }),
+      ...(s.state === "idle" && s.stopReason && { stopReason: s.stopReason }),
       ...this.snapshot(s),
       pending: s.pending.size,
       queued: s.queue.length,
@@ -2538,7 +2545,7 @@ export class SessionManager implements AgentHandlers, McpHost {
         const state = result.stopReason === "cancelled" ? "cancelled" : blocked ? "failed" : "completed";
         this.runs.transition(runId, state, control.timedOut ? "timeout" : blocked ? "blocked" : undefined, muted && state === "completed");
         if (silent) this.appendEvent(s, { type: "wakeup_silent", promptId });
-        this.emitState(s, result.stopReason, completedTurn);
+        this.emitState(s, result.stopReason, completedTurn, muted);
         if (!muted) this.push(s, "turn_end", undefined, () => !s.turn);
         resolveDone(result);
       } else {

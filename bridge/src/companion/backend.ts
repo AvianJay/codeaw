@@ -387,8 +387,8 @@ export class CompanionBackend implements AgentBackend {
     this.release(chat);
     const response = await this.handlers.onPermission(this.id, {
       sessionId: chat.id,
-      _meta: { codeaw: { operationId } },
-      toolCall: { toolCallId, title: shown.title, kind: shown.kind, status: "pending", rawInput: args as any },
+      _meta: { codeaw: { operationId, capability: entry.descriptor.capability, effects: entry.descriptor.effects } },
+      toolCall: { toolCallId, title: shown.title, kind: shown.kind, status: "pending", _meta: { codeaw: { capability: entry.descriptor.capability, effects: entry.descriptor.effects } }, rawInput: args as any },
       options: [
         { optionId: "allow_once", name: "允許", kind: "allow_once" },
         ...(remember ? [{ optionId: "allow_always", name: "這個聊天都允許", kind: "allow_always" as const }] : []),
@@ -421,7 +421,8 @@ export class CompanionBackend implements AgentBackend {
     if (!args || typeof args !== "object" || Array.isArray(args)) { parseError = "Arguments must be an object"; args = {}; }
     const shown = this.display(entry, call.name, args, chat);
     if (entry?.descriptor.id === "bridge:show_files") shown.title = "Publish files to paired devices · show_files";
-    this.emit(chat, { sessionUpdate: "tool_call", toolCallId, ...shown, status: "pending", rawInput: args });
+    this.emit(chat, { sessionUpdate: "tool_call", toolCallId, ...shown, status: "pending", rawInput: args,
+      ...(entry && { _meta: { codeaw: { effects: entry.descriptor.effects, capability: entry.descriptor.capability } } }) });
     const runtime = chat.turn!.runtime;
     let operation: ReturnType<RunContext["prepare"]> | undefined;
     let finishing = false;

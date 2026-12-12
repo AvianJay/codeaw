@@ -590,6 +590,7 @@ are no new unsolicited messages or changes to session replay, history epochs,
 `session/prompt` responses, or the provider's session namespace.
 
 - `_codeaw/runs/list` takes `{sessionId, before?}` and returns `{runs, nextBefore}`.
+  When `initialize._meta.codeaw.runActivity` is true, `{all:true, before?}` pages across all sessions on the paired bridge. No transcript content is included.
   Up to 50 runs in reverse creation order. Pass back `nextBefore` unchanged;
   `null` means the end. Only the requested, non-deleted chat is queried.
 - `_codeaw/runs/events` takes `{sessionId, runId, after?}` and returns
@@ -645,6 +646,8 @@ restart. Already dispatched or externally owned work may continue.
 `initialize._meta.codeaw.inbox === true` advertises these authenticated requests:
 
 - `_codeaw/runs/get {sessionId, runId}` returns `{run, receipts, budget?}`.
+  With `runActivity`, responses include `parent?`, `children`, `origin?` (completion dependency); clients may pass a `promptId` instead of `runId` for a schedule. `artifacts:true` adds file metadata from this prompt's file cards only; existing file access rules still apply. Related runs are links, not authorization for control operations.
+- Companion tool updates and permission tool calls can include `_meta.codeaw.{capability,effects}`. These are presentation hints, never grants. Presentation modes are independent of replay limits. The client never filters approvals, failures, or writes merely because it selected a compact view.
   Historical v1 runs have no budget until a supported paused root resumes.
 - `_codeaw/runs/cancel {sessionId, runId}` targets a managed run and its direct
   children. It also works on a queued or quota-paused run. Check the returned
@@ -1525,7 +1528,7 @@ releases use Bun's built-in PTY support.
 
 | direction | method | params |
 |---|---|---|
-| bridge → client | `_codeaw/activity` | `{sessionId, agentId, state, pending, queued, title?, updatedAt?, turnPromptId?, turnStartedAt?, completedTurn?, work?}` — sent to **all** connections, attached or not |
+| bridge → client | `_codeaw/activity` | `{sessionId, agentId, state, pending, queued, title?, updatedAt?, turnPromptId?, turnStartedAt?, completedTurn?, work?, silent?, stopReason?}` — `silent:true` suppresses completion notifications, not state tracking. Sent to **all** connections, attached or not |
 | bridge → client | `_codeaw/replay` | see `session/load` |
 | bridge → client | `_codeaw/history/page` | see paged history; only to the requesting connection |
 | bridge → client | `_codeaw/event` | see event log |

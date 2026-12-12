@@ -25,7 +25,8 @@ export 'upload_progress.dart';
 
 /// Only identifiers and review metadata cross the global Inbox boundary.
 class InboxEntry {
-  const InboxEntry(this.sessionId, this.kind, this.operationId, this.revision, this.timestamp);
+  const InboxEntry(this.sessionId, this.kind, this.operationId, this.revision, this.timestamp, {this.runId});
+  final String? runId;
   final String sessionId;
   final String kind;
   final String? operationId;
@@ -43,7 +44,7 @@ class InboxEntry {
         final op = row['operationId'];
         final time = row[uncertain ? 'updatedAt' : 'expiresAt'];
         if (id is! String || kind is! String || time is! int || row['revision'] is! int || (uncertain && op is! String)) continue;
-        yield InboxEntry(id, kind, uncertain ? op as String : null, row['revision'] as int, time);
+        yield InboxEntry(id, kind, uncertain ? op as String : null, row['revision'] as int, time, runId: row['runId'] is String ? row['runId'] as String : null);
       }
     }
   }
@@ -129,6 +130,8 @@ class BridgeClient extends ChangeNotifier {
   String? bridgeHost;
   bool supportsProjectless = false;
   bool supportsInbox = false;
+  bool supportsRunActivity = false;
+  bool isViewing(String id) => _foreground && _activeSessionId == id;
   bool managedQuota = false;
   List<InboxEntry> inbox = const [];
   bool inboxUnavailable = false;
@@ -319,6 +322,7 @@ class BridgeClient extends ChangeNotifier {
             .toList();
         bridgeHost = meta?['host'] as String?;
         supportsInbox = meta?['inbox'] == true;
+        supportsRunActivity = meta?['runActivity'] == true;
         managedQuota = meta?['managedQuota'] == true;
         supportsProjectless = meta?['projectless'] == true;
         companion = CompanionBrief.fromJson(meta?['companion']);

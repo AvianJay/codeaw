@@ -9,6 +9,7 @@ import '../../data/companion.dart';
 import '../../main.dart' show sessionRoute;
 import '../../util/uuid.dart';
 import '../common/error_text.dart';
+import '../usage/run_activity.dart';
 
 typedef _Json = Map<String, dynamic>;
 List<_Json> _rows(dynamic list) =>
@@ -271,7 +272,8 @@ class _TasksTabState extends State<TasksTab> {
                 : const Icon(Icons.chevron_right),
             onTap: a['sessionId'] == null
                 ? null
-                : () => context.push(sessionRoute(a['sessionId'])),
+                : () => context.push(widget.api.client.supportsRunActivity && a['runId'] != null
+                    ? runRoute(session: a['sessionId'], run: a['runId']) : sessionRoute(a['sessionId'])),
           ),
       ],
     );

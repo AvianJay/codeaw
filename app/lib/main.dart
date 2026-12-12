@@ -8,6 +8,7 @@ import 'package:go_router/go_router.dart';
 import 'app_state.dart';
 import 'data/host.dart';
 import 'ui/chat/chat_page.dart';
+import 'ui/usage/run_activity.dart';
 import 'ui/companion/companion_manage.dart';
 import 'ui/companion/companion_page.dart';
 import 'ui/common/app_theme.dart';
@@ -105,9 +106,11 @@ GoRouter createAppRouter(
         GoRoute(path: '/companion', builder: (_, _) => const CompanionPage()),
         GoRoute(
           path: '/companion/manage',
-          builder: (_, s) => CompanionManagePage(key: ValueKey(s.uri.toString()), tab: s.uri.queryParameters['tab']),
+          builder: (_, s) => CompanionManagePage(key: ValueKey(s.uri.toString()), tab: s.uri.queryParameters['tab'], schedule: s.uri.queryParameters['schedule']),
         ),
         GoRoute(path: '/settings', builder: (_, _) => const SettingsPage()),
+        GoRoute(path: '/runs', builder: (_, s) => RunActivityPage(key: ValueKey(s.uri.toString()),
+          session: s.uri.queryParameters['session'], runId: s.uri.queryParameters['run'], promptId: s.uri.queryParameters['prompt'])),
         GoRoute(path: '/usage', builder: (_, _) => const CpaUsagePage()),
         GoRoute(path: '/desktop', builder: (_, _) => const RemoteDesktopPage()),
         GoRoute(
@@ -138,6 +141,9 @@ class _CodeawAppState extends State<CodeawApp> {
   final _messenger = GlobalKey<ScaffoldMessengerState>();
   bool _foreground = true;
   String? _viewing;
+  Object? _presenceClient;
+  ScaffoldFeatureController<SnackBar, SnackBarClosedReason>? _notice;
+  String? _noticeSession;
 
   @override
   void initState() {
@@ -145,6 +151,8 @@ class _CodeawAppState extends State<CodeawApp> {
     unawaited(widget.state.updater.initialize());
     _lifecycle = AppLifecycleListener(onStateChange: _onLifecycle);
     widget.router.routerDelegate.addListener(_onRoute);
+    widget.state.addListener(_onRoute);
+    WidgetsBinding.instance.addPostFrameCallback((_) { if (mounted) _onRoute(); });
     widget.state.notifier.onForegroundNotice = _showNotice;
     if (!kIsWeb) {
       final appLinks = AppLinks();
@@ -178,16 +186,24 @@ class _CodeawAppState extends State<CodeawApp> {
         : uri?.path == '/companion'
         ? widget.state.companionHome
         : null;
+    widget.state.notifier.viewingInbox = uri?.path == '/';
     widget.state.androidLiveActivity.viewing = viewing;
-    if (viewing == _viewing) return;
+    if (viewing == _viewing && identical(_presenceClient, widget.state.client)) return;
+    _presenceClient = widget.state.client;
     // The bridge skips an agent's notification for the chat that is on screen.
+    if (viewing != null && viewing == _noticeSession) {
+      _notice?.close();
+      _notice = null;
+    }
     _viewing = viewing;
     widget.state.client?.setForeground(_foreground, activeSessionId: viewing);
   }
 
   /// An agent's `notify` while the app is open on another screen.
   void _showNotice(String sessionId, String title, String body) {
-    _messenger.currentState?.showSnackBar(
+    _notice?.close();
+    _noticeSession = sessionId;
+    final notice = _notice = _messenger.currentState?.showSnackBar(
       SnackBar(
         duration: const Duration(seconds: 6),
         content: Text.rich(
@@ -206,6 +222,7 @@ class _CodeawAppState extends State<CodeawApp> {
         ),
       ),
     );
+    notice?.closed.then((_) { if (identical(_notice, notice)) _notice = null; });
   }
 
   void _onLink(Uri uri) {
@@ -227,6 +244,7 @@ class _CodeawAppState extends State<CodeawApp> {
   @override
   void dispose() {
     _lifecycle.dispose();
+    widget.state.removeListener(_onRoute);
     widget.router.routerDelegate.removeListener(_onRoute);
     _links?.cancel();
     super.dispose();

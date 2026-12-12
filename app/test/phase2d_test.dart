@@ -1,0 +1,294 @@
+import 'dart:async';
+import 'package:codeaw/acp/jsonrpc.dart';
+import 'package:codeaw/app_state.dart';
+import 'package:codeaw/data/bridge_client.dart';
+import 'package:codeaw/data/execution_view.dart';
+import 'package:codeaw/data/host.dart';
+import 'package:codeaw/data/notifications.dart';
+import 'package:codeaw/data/session_controller.dart';
+import 'package:codeaw/data/timeline.dart';
+import 'package:codeaw/ui/chat/execution_options.dart';
+import 'package:codeaw/ui/chat/items.dart';
+import 'package:codeaw/ui/usage/run_activity.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+class _Client extends BridgeClient {
+  _Client()
+    : super(
+        HostConfig(
+          name: 'test',
+          urls: ['ws://localhost/acp'],
+          token: 'test',
+          deviceId: 'fixture',
+          deviceName: 'fixture',
+        ),
+      );
+  final events = StreamController<Map<String, dynamic>>.broadcast(sync: true);
+  @override
+  Stream<Map<String, dynamic>> get activity => events.stream;
+  final calls = <Map<String, dynamic>>[];
+  @override
+  Future<dynamic> request(String method, [Map<String, dynamic>? params]) async {
+    calls.add(params!);
+    final r = <String, dynamic>{
+      'sessionId': 'companion:home',
+      'runId': 'one',
+      'agentId': 'companion',
+      'kind': 'scheduled',
+      'state': 'completed',
+      'delivery': 'silent',
+      'createdAt': 1000,
+    };
+    if (method.endsWith('/events')) {
+      return <String, dynamic>{
+        'events': [
+          <String, dynamic>{
+            'seq': 1,
+            'type': 'run.started',
+            'occurredAt': 1000,
+            'payload': {'state': 'running'},
+          },
+        ],
+      };
+    }
+    if (method.endsWith('/list')) {
+      return <String, dynamic>{
+        'runs': [r],
+        'nextBefore': params['before'] == null ? 8 : null,
+      };
+    }
+    return <String, dynamic>{
+      'run': r,
+      'children': [
+        <String, dynamic>{
+          ...r,
+          'agentId': 'worker',
+          'sessionId': 'worker:two',
+          'runId': 'two',
+        },
+      ],
+      'receipts': [
+        <String, dynamic>{
+          'operationId': 'x',
+          'capability': 'files.write',
+          'status': 'confirmed',
+        },
+      ],
+      'artifacts': [
+        <String, dynamic>{'path': '/a', 'name': 'Report.txt', 'size': 200},
+      ],
+      'budget': {
+        'usage': 'partial',
+        'models': 3,
+        'tools': 2,
+        'children': 0,
+        'limits': {'models': 8, 'tools': 12, 'children': 0},
+        'tokens': 740,
+      },
+    };
+  }
+
+  @override
+  void dispose() {
+    events.close();
+    super.dispose();
+  }
+}
+
+void main() {
+  for (final saver in [false, true]) {
+    test(
+      'all views preserve warnings, side effects and approval with data saver $saver',
+      () {
+        final c = _Client();
+        final s = SessionController(
+          c,
+          'companion:home',
+          dataSaver: () => saver,
+        );
+        addTearDown(() {
+          s.dispose();
+          c.dispose();
+        });
+        for (final id in ['one', 'two', 'write', 'failed', 'diff']) {
+          s.timeline.apply('session/update', {
+            'update': {
+              'sessionUpdate': 'tool_call',
+              'toolCallId': id,
+              'kind': 'read',
+              'title': id,
+              'status': id == 'failed' ? 'failed' : 'completed',
+              '_meta': {
+                'codeaw': {
+                  'effects': id == 'write' ? ['read', 'write'] : ['read'],
+                  if (id == 'diff') 'deferredTool': {'seq': 1, 'hasDiff': true},
+                },
+              },
+            },
+          });
+        }
+        s.timeline.apply('_codeaw/event', {
+          'event': {'type': 'permission_request', 'requestId': 'p'},
+        });
+        s.timeline.apply('_codeaw/event', {
+          'event': {'type': 'error', 'message': 'failed'},
+        });
+        s.timeline.apply('session/update', {
+          'update': {
+            'sessionUpdate': 'notice',
+            'severity': 'warning',
+            'title': 'warning',
+          },
+        });
+        for (final mode in ExecutionView.values) {
+          final items = chatTimelineLayout(s, mode: mode).items;
+          expect(
+            items.whereType<ToolItem>().map((t) => t.title),
+            containsAll(['write', 'failed', 'diff']),
+          );
+          expect(items.whereType<PermissionItem>(), hasLength(1));
+          expect(items.whereType<NoticeItem>(), hasLength(1));
+          expect(items.whereType<ErrorItem>(), hasLength(1));
+          expect(items.length, switch (mode) {
+            ExecutionView.minimal => 6,
+            ExecutionView.summary => 7,
+            ExecutionView.detailed => 8,
+          });
+        }
+        final copy = Timeline.fromSnapshot(s.timeline.toSnapshot());
+        expect(
+          routineRead(
+            copy.items.whereType<ToolItem>().firstWhere(
+              (t) => t.title == 'write',
+            ),
+          ),
+          isFalse,
+        );
+      },
+    );
+  }
+  test(
+    'foreground notices follow only the current chat and silent completions stay quiet',
+    () {
+      final c = _Client();
+      final notifier = LocalNotifier((_) {});
+      final notices = <String>[];
+      notifier.onForegroundNotice = (id, title, body) => notices.add(id);
+      notifier.watch(c, (id) => id, (id) => id);
+      c.setForeground(true, activeSessionId: 'a');
+      for (final id in ['a', 'b', 'c']) {
+        for (final state in ['running', 'idle', 'idle']) {
+          c.events.add({'sessionId': id, 'state': state, 'silent': id == 'c'});
+        }
+      }
+      expect(notices, ['b']);
+      notifier.dispose();
+      c.dispose();
+    },
+  );
+  for (final platform in [TargetPlatform.android, TargetPlatform.iOS]) {
+    testWidgets(
+      '$platform shows run hierarchy, partial usage, artifacts and receipts',
+      (tester) async {
+        tester.view.physicalSize = platform == TargetPlatform.iOS
+            ? const Size(834, 1210)
+            : const Size(360, 740);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
+        final client = _Client();
+        final state = AppState(HostStore(), openSession: (_) {})
+          ..client = client;
+        addTearDown(state.dispose);
+        await tester.pumpWidget(
+          AppScope(
+            state: state,
+            child: MaterialApp(
+              theme: ThemeData(platform: platform),
+              home: const RunActivityPage(
+                session: 'companion:home',
+                runId: 'one',
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('3 / 8'), findsOneWidget);
+        expect(find.textContaining('部分回報'), findsOneWidget);
+        expect(find.text('子任務 · worker'), findsOneWidget);
+        expect(find.text('Report.txt'), findsOneWidget);
+        await tester.scrollUntilVisible(find.text('files.write'), 100);
+        expect(find.text('已確認'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+        expect(client.calls.single, {
+          'sessionId': 'companion:home',
+          'runId': 'one',
+          'artifacts': true,
+        });
+        await tester.scrollUntilVisible(find.text('執行時間軸'), 100);
+        await tester.tap(find.text('執行時間軸'));
+        await tester.pumpAndSettle();
+        expect(client.calls.last, {
+          'sessionId': 'companion:home',
+          'runId': 'one',
+        });
+        expect(find.text('執行中'), findsOneWidget);
+      },
+    );
+  }
+  testWidgets('activity pagination keeps the first page', (tester) async {
+    final client = _Client();
+    final state = AppState(HostStore(), openSession: (_) {})..client = client;
+    addTearDown(state.dispose);
+    await tester.pumpWidget(
+      AppScope(
+        state: state,
+        child: const MaterialApp(home: RunActivityPage()),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('載入較早紀錄'));
+    await tester.pumpAndSettle();
+    expect(client.calls.last, {'all': true, 'before': 8});
+    expect(find.textContaining('靜音'), findsNWidgets(2));
+  });
+  testWidgets('scope preview shows full target and never grants', (
+    tester,
+  ) async {
+    final c = _Client();
+    final s = SessionController(c, 'companion:home');
+    addTearDown(() {
+      s.dispose();
+      c.dispose();
+    });
+    final req = PendingRequest('session/request_permission', {
+      'toolCall': <String, dynamic>{
+        'title': 'Move',
+        'rawInput': {'destination': 'test-path'},
+        '_meta': {
+          'codeaw': {
+            'effects': ['read', 'write'],
+          },
+        },
+      },
+      'options': [
+        <String, dynamic>{'kind': 'allow_always'},
+      ],
+    }, CancelToken());
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: PermissionPreview(request: req, controller: s),
+        ),
+      ),
+    );
+    await tester.tap(find.textContaining('讀取、寫入'));
+    await tester.pumpAndSettle();
+    expect(
+      find.textContaining('test-path', findRichText: true),
+      findsOneWidget,
+    );
+    expect(find.textContaining('持續允許'), findsOneWidget);
+    expect(c.calls, isEmpty);
+  });
+}

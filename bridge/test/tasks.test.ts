@@ -53,6 +53,7 @@ it('monitors changes before inference, delivers once, chains completion and reco
     expect(runs[1]).toMatchObject({ runId: a.runId, taskId: task.id, delivery: 'silent', state: 'completed', kind: 'scheduled' });
     ids.add(a.runId);
   }
+  expect(c.received.filter(m => m.method === '_codeaw/activity' && m.params.silent && m.params.state === 'idle')).toHaveLength(4);
   expect(ids.size).toBe(2);
   expect(calls).toHaveLength(4);
   expect(calls.every(body => body.messages.length === 2 && !body.tools.some((t:any) => t.type !== 'function'))).toBe(true);

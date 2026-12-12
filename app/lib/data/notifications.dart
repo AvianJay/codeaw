@@ -15,6 +15,7 @@ class LocalNotifier {
   final _lastState = <String, String>{};
   bool _ready = false;
   bool foreground = true;
+  bool viewingInbox = false;
   StreamSubscription<Map<String, dynamic>>? _sub;
   BridgeClient? _client;
 
@@ -67,13 +68,18 @@ class LocalNotifier {
       if (id == null || state == null) return;
       final prev = _lastState[id];
       _lastState[id] = state;
-      if (foreground || !_ready || prev == state) return;
+      if (prev == state || a['silent'] == true || client.isViewing(id)) return;
       final agent = agentName('${a['agentId'] ?? id.split(':').first}');
       final name = (a['title'] as String?) ?? title(id) ?? '';
-      if (state == 'requires_action') {
-        unawaited(_show(id, '$agent 需要你的批准', name));
-      } else if (state == 'idle' && (prev == 'running' || prev == 'requires_action')) {
-        unawaited(_show(id, '$agent 已完成', name));
+      final completed = state == 'idle' && (prev == 'running' || prev == 'requires_action');
+      if (!completed && state != 'requires_action') return;
+      final heading = state == 'requires_action' ? '$agent 需要你的批准' : switch (a['stopReason']) {
+        'error' => '$agent 發生錯誤', 'cancelled' => '$agent 已停止', _ => '$agent 已完成',
+      };
+      if (foreground) {
+        if (prev != null && !viewingInbox) onForegroundNotice?.call(id, heading, name);
+      } else if (_ready) {
+        unawaited(_show(id, heading, name));
       }
     });
   }

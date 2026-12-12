@@ -10,10 +10,12 @@ import '../common/error_text.dart';
 import 'pet_sprite.dart';
 import 'tool_catalog.dart';
 import 'tasks_tab.dart';
+import '../usage/run_activity.dart';
 
 /// Memory, schedules, activity and settings of the companion.
 class CompanionManagePage extends StatelessWidget {
-  const CompanionManagePage({super.key, this.tab});
+  const CompanionManagePage({super.key, this.tab, this.schedule});
+  final String? schedule;
   final String? tab;
 
   static const _tabs = ['memory', 'schedules', 'tasks', 'activity', 'tools', 'settings'];
@@ -41,7 +43,7 @@ class CompanionManagePage extends StatelessWidget {
           _MemoryTab(api: api),
           _SchedulesTab(api: api),
           TasksTab(api: api),
-          _ActivityTab(api: api),
+          _ActivityTab(api: api, schedule: schedule),
           ToolCatalog(api: api),
           CompanionSettingsForm(api: api),
         ]),
@@ -167,6 +169,8 @@ class _MemoryTabState extends State<_MemoryTab> {
                     if (v['when'] != null) '日期：${v['when']}',
                     if (v['origin'] != 'delete') '\n${v['body']}',
                   ].join('\n'))),
+                  if (widget.api.client.supportsRunActivity && v['runId'] is String && v['source'] is String && (v['source'] as String).contains(':'))
+                    TextButton(onPressed: () { Navigator.pop(ctx); context.push(runRoute(session: v['source'], run: v['runId'])); }, child: const Text('查看來源回合')),
                   const SizedBox(height: 12),
                 ],
               ),
@@ -475,6 +479,8 @@ class _SchedulesTabState extends State<_SchedulesTab> {
 
   Future<void> _menu(CompanionSchedule s, String action) async {
     switch (action) {
+      case 'history':
+        await context.push('/companion/manage?tab=activity&schedule=${Uri.encodeQueryComponent(s.id)}');
       case 'run':
         final result = await _guard(context, () => widget.api.runSchedule(s.id));
         if (mounted && result != null) {
@@ -544,6 +550,7 @@ class _SchedulesTabState extends State<_SchedulesTab> {
                         onSelected: (v) => _menu(s, v),
                         itemBuilder: (_) => [
                           if (s.needsReview) const PopupMenuItem(value: 'edit', child: Text('編輯')),
+                          if (!s.needsReview) const PopupMenuItem(value: 'history', child: Text('執行紀錄')),
                           if (!s.needsReview) const PopupMenuItem(value: 'run', child: Text('立即執行')),
                           if (s.builtin == null) const PopupMenuItem(value: 'delete', child: Text('刪除')),
                         ],
@@ -693,7 +700,8 @@ class _ScheduleDialogState extends State<_ScheduleDialog> {
 // ───────────────────────────── activity ─────────────────────────────
 
 class _ActivityTab extends StatefulWidget {
-  const _ActivityTab({required this.api});
+  const _ActivityTab({required this.api, this.schedule});
+  final String? schedule;
   final CompanionApi api;
 
   @override
@@ -716,7 +724,7 @@ class _ActivityTabState extends State<_ActivityTab> {
       future: _load,
       builder: (context, snap) {
         if (snap.hasError) return Center(child: Text(errorText('${snap.error!}')));
-        final list = snap.data;
+        final list = snap.data?.where((a) => widget.schedule == null || a.json['scheduleId'] == widget.schedule).toList();
         if (list == null) return const Center(child: CircularProgressIndicator());
         return RefreshIndicator(
           onRefresh: () async {
@@ -728,6 +736,8 @@ class _ActivityTabState extends State<_ActivityTab> {
           child: ListView(
             padding: const EdgeInsets.all(8),
             children: [
+              if (widget.api.client.supportsRunActivity && widget.schedule == null)
+                ListTile(leading: const Icon(Icons.history_rounded), title: const Text('所有執行紀錄'), trailing: const Icon(Icons.chevron_right), onTap: () => context.push('/runs')),
               if (list.isEmpty)
                 Padding(padding: const EdgeInsets.all(24), child: Text('排程執行後會記在這裡。', textAlign: TextAlign.center, style: TextStyle(color: scheme.outline))),
               for (final a in list)
@@ -741,7 +751,9 @@ class _ActivityTabState extends State<_ActivityTab> {
                   }, color: a.status == 'failed' ? scheme.error : null),
                   title: Text(a.label),
                   subtitle: Text([if (a.at != null) _short(a.at!), _status[a.status] ?? a.status, if (a.note != null) a.note!].join(' · ')),
-                  onTap: a.sessionId == null || a.status == 'silent' ? null : () => context.push(sessionRoute(a.sessionId!)),
+                  onTap: a.sessionId == null ? null : widget.api.client.supportsRunActivity && a.json['promptId'] is String
+                      ? () => context.push(runRoute(session: a.sessionId, prompt: a.json['promptId']))
+                      : a.status == 'silent' ? null : () => context.push(sessionRoute(a.sessionId!)),
                 ),
             ],
           ),

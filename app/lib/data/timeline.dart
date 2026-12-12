@@ -121,6 +121,7 @@ class ToolItem extends TimelineItem {
   String terminalOutput = '';
   String? terminalId;
   final meta = <String, dynamic>{};
+  List<String>? effects;
   int statusRevision = 0;
   int lifecycleRevision = 0;
   int? deferredSeq;
@@ -171,6 +172,7 @@ class ToolItem extends TimelineItem {
     final l = u['locations'];
     if (l is List) locations = _normalizeLocations(l.whereType<Map<String, dynamic>>().toList());
     final m = u['_meta'];
+    if (m case {'codeaw': {'effects': final List values}}) effects = values.map((v) => '$v').toList();
     final deferred = m is Map ? ((m['codeaw'] as Map?)?['deferredTool']) : null;
     if (deferred is Map) {
       deferredSeq = (deferred['seq'] as num?)?.toInt();
@@ -779,6 +781,7 @@ class Timeline extends ChangeNotifier {
                 'lifecycleRevision': t.lifecycleRevision,
                 'deferredSeq': t.deferredSeq,
                 'hydratedThroughSeq': t.hydratedThroughSeq,
+                'effects': ?t.effects,
                 'deferredDiff': t.deferredDiff,
                 'deferredExitCode': t.deferredExitCode,
               },
@@ -902,6 +905,7 @@ class Timeline extends ChangeNotifier {
             ..lifecycleRevision = (j['lifecycleRevision'] as num?)?.toInt() ?? 0
             ..deferredSeq = (j['deferredSeq'] as num?)?.toInt()
             ..hydratedThroughSeq = (j['hydratedThroughSeq'] as num?)?.toInt() ?? 0
+            ..effects = (j['effects'] as List?)?.cast<String>()
             ..deferredDiff = j['deferredDiff'] == true
             ..deferredExitCode = (j['deferredExitCode'] as num?)?.toInt();
         case 'permission':
@@ -1225,7 +1229,12 @@ class Timeline extends ChangeNotifier {
         final oldParent = item.parentToolCallId;
         final oldThreads = item.subagent?.threadIds;
         final wasSubagent = item.subagent != null;
+        final priorStatus = item.status;
         item.merge(u);
+        // A folded read can become visible again if the provider corrects its result.
+        if (priorStatus != item.status || (item.status == 'completed' && (u['content'] != null || u['rawOutput'] != null))) {
+          _structureChanged = true;
+        }
         if (wasSubagent != (item.subagent != null)) _snapshotChanged = true;
         item.activityRevision = revision;
         final codeaw = objectMap(objectMap(u['_meta'])['codeaw']);

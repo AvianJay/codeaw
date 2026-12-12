@@ -7,6 +7,7 @@ import '../../data/cpa_usage.dart';
 import '../common/adaptive.dart';
 import '../common/widgets.dart';
 import 'quota_color.dart';
+import 'package:go_router/go_router.dart';
 
 class CpaUsagePage extends StatefulWidget {
   const CpaUsagePage({super.key, this.controller});
@@ -117,6 +118,8 @@ class _CpaUsagePageState extends State<CpaUsagePage> {
         appBar: AppBar(
           title: const Text('用量與額度'),
           actions: [
+            if (widget.controller == null && AppScope.of(context).client?.supportsRunActivity == true)
+              IconButton(tooltip: '執行紀錄', onPressed: () => context.push('/runs'), icon: const Icon(Icons.history_rounded)),
             IconButton(
               tooltip: 'CPA 連線設定',
               onPressed: _configure,

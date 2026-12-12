@@ -160,6 +160,15 @@ describe("bridge run recording", () => {
     await manager.mcpContinueConversation(sessionId, target, "echo ok");
     await client.waitFor(() => manager.listRuns({ sessionId: target }).runs[0]?.state === "completed");
     expect(manager.listRuns({ sessionId: target }).runs).toMatchObject([{ kind: "delegated", parentRunId: parent.runId, rootRunId: parent.runId }]);
+    const child = manager.listRuns({ sessionId: target }).runs[0];
+    manager.showCard(sessionId, { kind: "files", files: [{ path: "result.txt", name: "result.txt", size: 5 }] });
+    expect(manager.runDetails({ sessionId, runId: parent.runId }).artifacts).toBeUndefined();
+    expect(manager.runDetails({ sessionId, runId: parent.runId, artifacts: true }).artifacts).toEqual([{ path: "result.txt", name: "result.txt", size: 5 }]);
+    expect(manager.runDetails({ sessionId: target, runId: child.runId, artifacts: true }).artifacts).toEqual([]);
+    expect(manager.runDetails({ sessionId, promptId: parent.promptId }).children).toContainEqual(child);
+    expect(manager.runDetails({ sessionId: target, runId: child.runId }).parent?.runId).toBe(parent.runId);
+    expect(() => manager.runDetails({ sessionId, runId: child.runId })).toThrow();
+    expect(manager.listRuns({ all: true }).runs.map(r => r.runId)).toContain(child.runId);
     answer({ outcome: { outcome: "selected", optionId: "reject" } });
     await first;
     expect(manager.listRuns({ sessionId }).runs.map(r => r.state)).toEqual(["cancelled", "completed"]);

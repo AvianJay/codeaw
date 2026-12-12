@@ -7,6 +7,7 @@ import '../../app_state.dart';
 import '../../data/companion.dart';
 import '../../data/session_controller.dart';
 import '../chat/chat_page.dart';
+import '../chat/execution_options.dart';
 import '../common/adaptive.dart';
 import '../common/error_text.dart';
 import 'companion_manage.dart';
@@ -216,9 +217,9 @@ class _CompanionHeaderState extends State<_CompanionHeader> {
           onPressed: () => context.push(widget.paused ? '/companion/manage?tab=tasks' : '/companion/manage?tab=schedules'),
         ),
         IconButton(
-          tooltip: '夥伴設定',
+          tooltip: '顯示與執行紀錄',
           icon: const Icon(Icons.tune_rounded),
-          onPressed: () => context.push('/companion/manage?tab=settings'),
+          onPressed: () => showExecutionOptions(context, c, companionSettings: true),
         ),
       ],
     );

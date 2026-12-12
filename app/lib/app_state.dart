@@ -9,6 +9,7 @@ import 'data/companion.dart';
 import 'data/cpa_usage.dart';
 import 'data/data_saver.dart';
 import 'data/host.dart';
+import 'data/execution_view.dart';
 import 'data/history_cache.dart';
 import 'data/notifications.dart';
 import 'data/live_activity.dart';
@@ -71,6 +72,15 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
+  final _views = {true: ExecutionView.summary, false: ExecutionView.detailed};
+  ExecutionView executionView(String agent) => _views[agent == 'companion']!;
+  Future<void> setExecutionView(String agent, ExecutionView view) async {
+    final companion = agent == 'companion';
+    _views[companion] = view;
+    notifyListeners();
+    await store.saveExecutionView(companion, view.name);
+  }
+
   DataSaverMode dataSaverMode = DataSaverMode.off;
 
   /// Whether the phone is on a mobile network. Only watched while [dataSaverMode] follows it,
@@ -123,6 +133,12 @@ class AppState extends ChangeNotifier {
     final library = await store.load();
     final appearance = await store.loadAppearance();
     dataSaverMode = await store.loadDataSaver();
+    for (final group in _views.keys.toList()) {
+      try {
+        final saved = await store.loadExecutionView(group);
+        _views[group] = ExecutionView.values.where((v) => v.name == saved).firstOrNull ?? _views[group]!;
+      } catch (_) { /* Preferences may be unavailable on this device. */ }
+    }
     _followNetwork();
     editReplace = await store.loadEditReplace();
     themeMode =
@@ -183,6 +199,13 @@ class AppState extends ChangeNotifier {
     }
   }
 
+  String? _lastHome;
+  void _onCompanion() {
+    if (_lastHome == companionHome) return;
+    _lastHome = companionHome;
+    notifyListeners();
+  }
+
   void _bind(HostConfig h) {
     host = h;
     final c = _createClient(h)..start();
@@ -192,7 +215,7 @@ class AppState extends ChangeNotifier {
     liveActivity.bind(c);
     androidLiveActivity.bind(c, sessions!, hub!);
     terminals = TerminalHub(c);
-    companion = CompanionApi(c);
+    companion = CompanionApi(c)..addListener(_onCompanion);
     desktop = RemoteDesktopController(h, store, dataSaver: () => dataSaver);
     final usage = CpaController(
       onQuotaRecovered: hub!.continueAfterQuota,
@@ -246,7 +269,9 @@ class AppState extends ChangeNotifier {
     terminals?.dispose();
     desktop?.dispose();
     desktop = null;
+    companion?.removeListener(_onCompanion);
     companion?.dispose();
+    _lastHome = null;
     companion = null;
     client?.dispose();
     hub = null;
