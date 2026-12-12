@@ -1,3 +1,5 @@
+import { RuntimeDenied, reserve, budgetView, startAttempt, charge, report, type Policy, type providerFailure } from "./budget.js";
+import { Controls, reconcileLost } from "./controls.js";
 import { logger } from "../util/log.js";
 import type { SessionMeta } from "../session/types.js";
 import { migrate, openDatabase, transaction, type Database } from "./sqlite.js";
@@ -5,7 +7,7 @@ import { migrate, openDatabase, transaction, type Database } from "./sqlite.js";
 const log = logger("runs");
 type Kind = "interactive" | "scheduled" | "background" | "delegated" | "observed";
 type State = "queued" | "running" | "waiting" | "paused" | "cancelling" | "completed" | "failed" | "cancelled" | "interrupted";
-type Reason = "approval" | "input" | "quota" | "blocked" | "superseded" | "shutdown" | "restart" | "disconnected";
+type Reason = ReturnType<typeof providerFailure> | "budget" | "timeout" | "approval" | "input" | "quota" | "blocked" | "superseded" | "shutdown" | "restart" | "disconnected";
 type Session = Pick<SessionMeta, "id" | "agentId" | "backendId">;
 interface Links {
   parentRunId?: string;
@@ -55,18 +57,20 @@ const transitions: Record<State, State[]> = {
   queued: ["running", "cancelled", "failed", "interrupted"],
   running: ["waiting", "paused", "cancelling", "completed", "cancelled", "failed", "interrupted"],
   waiting: ["running", "paused", "cancelling", "completed", "cancelled", "failed", "interrupted"],
-  paused: ["running", "cancelled"],
+  paused: ["running", "cancelled", "failed"],
   cancelling: ["completed", "cancelled", "failed", "interrupted"],
   completed: [], failed: [], cancelled: [], interrupted: [],
 };
 
-/** Shadow ledger only. Never schedules, authorizes, retries or drives a provider. */
+/** Single writer for run state, reservations and decisions. No provider calls from transactions. */
 export class RunLedger {
   private db?: Database;
   private owner = "";
   get available(): boolean { return !!this.db; }
 
-  constructor(dataDir: string) {
+  readonly controls = new Controls(fn => this.access(db => transaction(db, () => fn(db))));
+
+  constructor(dataDir: string, private readonly policy: Policy = {}) {
     try {
       const db = this.db = openDatabase(dataDir);
       migrate(db);
@@ -85,11 +89,15 @@ export class RunLedger {
   private access<T>(fn: (db: Database) => T): T | undefined {
     if (!this.db) return;
     try { return fn(this.db); }
-    catch (error) { this.disable(error); }
+    catch (error) {
+      if (error instanceof RuntimeDenied) throw error;
+      this.disable(error);
+    }
   }
 
   private interrupt(reason: "restart" | "shutdown"): void {
     this.access(db => transaction(db, () => {
+      reconcileLost(db);
       const active = db.prepare("SELECT snapshot FROM runs WHERE state IN ('queued','running','waiting','cancelling')").all();
       for (const row of active) {
         const run: Run = JSON.parse(String(row.snapshot));
@@ -135,17 +143,19 @@ export class RunLedger {
     db.prepare("INSERT INTO events VALUES (?,?,?)").run(runId, revision, JSON.stringify(event));
   }
 
-  create(session: Session, promptId: string, kind: Kind, links: Links = {}): string | undefined {
+  create(session: Session, promptId: string, kind: Kind, links: Links = {}, high?: boolean, source?: string): string | undefined {
     return this.access(db => transaction(db, () => {
       const existing = this.input(db, session.id, promptId);
       if (existing) return existing.runId;
       const parent = links.parentRunId ? this.read(db, links.parentRunId) : undefined;
       const runId = crypto.randomUUID(), now = Date.now();
-      this.write(db, {
+      const run: Run = {
         ...links, schemaVersion: 1, ownerRuntimeId: this.owner, runId, rootRunId: parent?.rootRunId ?? runId,
         sessionId: session.id, agentId: session.agentId, backendId: session.backendId, promptId, kind,
         attempt: 0, revision: 0, state: "queued", createdAt: now, updatedAt: now,
-      }, "run.created", promptId);
+      };
+      this.write(db, run, "run.created", promptId);
+      reserve(db, run, parent, this.policy, high, source);
       return runId;
     }));
   }
@@ -163,6 +173,7 @@ export class RunLedger {
     run.state = state;
     run.reason = reason;
     run.updatedAt = now;
+    if (!transitions[state].length || state === "paused") reconcileLost(db, run.runId);
     if (!transitions[state].length) run.endedAt = now;
     if (silent) run.delivery = "silent";
     this.write(db, run, state === "running" ? previous === "queued" ? "run.started" : "run.resumed" : `run.${state}`, retry);
@@ -181,6 +192,13 @@ export class RunLedger {
     return this.access(db => transaction(db, () => {
       const run = this.read(db, id);
       if (run?.state !== (retryOf ? "paused" : "queued") || run.promptId !== (retryOf ?? prompt)) return;
+      // v1 only stored lifecycle events. Backfill paused roots on first use;
+      // never give an orphaned delegated run a new independent allocation.
+      if (!db.prepare("SELECT 1 FROM allocations WHERE run=?").get(id)) {
+        if (run.kind === "delegated") throw new RuntimeDenied("Missing parent budget");
+        reserve(db, run, undefined, this.policy);
+      }
+      startAttempt(db, run, this.policy);
       this.change(db, run, "running", undefined, false, retryOf ? prompt : undefined);
       return run.runId;
     }));
@@ -198,7 +216,33 @@ export class RunLedger {
   }
 
   forget(session: string): void {
-    this.access(db => db.prepare("DELETE FROM runs WHERE session=?").run(session));
+    this.access(db => transaction(db, () => {
+      db.prepare("DELETE FROM approvals WHERE sessionId=?").run(session);
+      db.prepare("DELETE FROM operations WHERE sessionId=? AND status!='unknown'").run(session);
+      db.prepare("DELETE FROM runs WHERE session=?").run(session);
+      db.exec("DELETE FROM budgets WHERE id NOT LIKE 'legacy:%' AND NOT EXISTS (SELECT 1 FROM allocations WHERE budget=budgets.id)");
+    }));
+  }
+
+  get(id: string) { return this.access(db => this.read(db, id)); }
+
+  budget(id: string) { return this.access(db => budgetView(db, id)); }
+
+  consume(id: string, dimension: "models" | "tools", count = 1) {
+    const ok = this.access(db => transaction(db, () => { charge(db, id, dimension, this.policy, count); return true; }));
+    if (!ok) throw new RuntimeDenied("Runtime storage unavailable");
+  }
+
+  report(id: string, tokens?: number) { this.access(db => report(db, id, tokens)); }
+
+  cancelTree(id: string) {
+    return this.access(db => transaction(db, () => {
+      const run = this.read(db, id);
+      if (!run) return [];
+      if (run.kind !== "delegated") db.prepare("UPDATE budgets SET cancelled=1 WHERE id=?").run(id);
+      const children = db.prepare("SELECT snapshot FROM runs JOIN allocations ON allocations.run=runs.id WHERE parent=?").all(id);
+      return [run, ...children.map((r): Run => JSON.parse(String(r.snapshot)))];
+    }));
   }
 
   list(session: string, before = Number.MAX_SAFE_INTEGER) {

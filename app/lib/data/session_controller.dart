@@ -127,6 +127,7 @@ class SessionController extends ChangeNotifier {
   String? epoch;
   bool loading = false;
   bool attached = false;
+  String? _activeRun;
   bool desktopSync = false;
   bool desktopConnected = false;
   bool get waitingForDesktop =>
@@ -365,6 +366,7 @@ class SessionController extends ChangeNotifier {
         timeline.modes = Map<String, dynamic>.from(resp['modes'] as Map);
       }
       if (m['state'] is String) {
+        _activeRun = m['runId'] as String?;
         timeline.setTurnState(
           m['state'] as String,
           startedAt: m['turnStartedAt'] as num?,
@@ -436,6 +438,9 @@ class SessionController extends ChangeNotifier {
     }
     if (msg.method == '_codeaw/event') {
       final event = msg.params['event'] as Map?;
+      if (event?['type'] == 'state') {
+        _activeRun = event?['state'] == 'idle' ? null : event?['runId'] as String?;
+      }
       if (event?['type'] == 'error' && _isQuotaError(event?['message'])) {
         _markQuotaBlocked();
       }
@@ -650,6 +655,7 @@ class SessionController extends ChangeNotifier {
   }
 
   void answerPermission(PendingRequest req, String? optionId) {
+    if (req.token.isCancelled || req._answer.isCompleted) return;
     req._answer.complete({
       'outcome': optionId == null
           ? {'outcome': 'cancelled'}
@@ -677,7 +683,7 @@ class SessionController extends ChangeNotifier {
   }
 
   void _markQuotaBlocked() {
-    if (_disposed) return;
+    if (_disposed || client.managedQuota) return;
     _quotaContinuationPending = true;
     _quotaRecoveryReady = false;
     final provider = quotaProvider;
@@ -694,7 +700,8 @@ class SessionController extends ChangeNotifier {
   }
 
   Future<bool> _attemptQuotaContinuation() async {
-    if (!_quotaContinuationPending ||
+    if (client.managedQuota ||
+        !_quotaContinuationPending ||
         _disposed ||
         !client.isOnline ||
         waitingForDesktop ||
@@ -782,7 +789,23 @@ class SessionController extends ChangeNotifier {
     return Future.any([receipt.future, sent]);
   }
 
-  void cancel() => client.notify('session/cancel', {'sessionId': sessionId});
+  void cancel() {
+    final run = _activeRun;
+    if (run == null || !client.supportsInbox) {
+      client.notify('session/cancel', {'sessionId': sessionId});
+      return;
+    }
+    unawaited(_cancelRun(run));
+  }
+
+  Future<void> _cancelRun(String run) async {
+    try {
+      await client.request('_codeaw/runs/cancel', {'sessionId': sessionId, 'runId': run});
+    } catch (_) {
+      // Never widen a failed cancellation to the entire session queue.
+      if (!_disposed) _toast('無法停止此回合，請重新整理後再試');
+    }
+  }
 
   /// Withdraw one pending message. Never falls back to stopping the whole turn.
   Future<bool> removePrompt(MessageItem prompt) async {

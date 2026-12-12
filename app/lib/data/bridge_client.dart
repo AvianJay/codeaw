@@ -23,6 +23,32 @@ import 'upload_transport_web.dart'
 
 export 'upload_progress.dart';
 
+/// Only identifiers and review metadata cross the global Inbox boundary.
+class InboxEntry {
+  const InboxEntry(this.sessionId, this.kind, this.operationId, this.revision, this.timestamp);
+  final String sessionId;
+  final String kind;
+  final String? operationId;
+  final int revision;
+  final int timestamp;
+
+  static Iterable<InboxEntry> parse(Map data) sync* {
+    for (final key in ['pending', 'uncertain']) {
+      final rows = data[key];
+      if (rows is! List) continue;
+      for (final row in rows.whereType<Map>()) {
+        final uncertain = key == 'uncertain';
+        final id = row['sessionId'];
+        final kind = row[uncertain ? 'capability' : 'kind'];
+        final op = row['operationId'];
+        final time = row[uncertain ? 'updatedAt' : 'expiresAt'];
+        if (id is! String || kind is! String || time is! int || row['revision'] is! int || (uncertain && op is! String)) continue;
+        yield InboxEntry(id, kind, uncertain ? op as String : null, row['revision'] as int, time);
+      }
+    }
+  }
+}
+
 enum ConnStatus { offline, connecting, online }
 
 /// Live status of the bridge's unattended update pipeline.
@@ -102,6 +128,41 @@ class BridgeClient extends ChangeNotifier {
   List<AgentInfo> agents = const [];
   String? bridgeHost;
   bool supportsProjectless = false;
+  bool supportsInbox = false;
+  bool managedQuota = false;
+  List<InboxEntry> inbox = const [];
+  bool inboxUnavailable = false;
+  int _refreshId = 0;
+
+  Future<void> refreshInbox() async {
+    if (!supportsInbox || !isOnline || _disposed) return;
+    final id = ++_refreshId;
+    try {
+      final result = await request('_codeaw/inbox/list', {});
+      if (_disposed || id != _refreshId || !isOnline) return;
+      inbox = InboxEntry.parse(result as Map).toList();
+      inboxUnavailable = false;
+    } catch (_) {
+      if (_disposed || id != _refreshId || !isOnline) return;
+      inboxUnavailable = true;
+    }
+    notifyListeners();
+  }
+
+  Future<void> reconcile(InboxEntry item) async {
+    if (!inbox.contains(item) || item.operationId == null || !isOnline) {
+      throw StateError('Stale Inbox entry');
+    }
+    try {
+      await request('_codeaw/inbox/reconcile', {
+        'sessionId': item.sessionId,
+        'operationId': item.operationId,
+        'revision': item.revision,
+      });
+    } finally {
+      await refreshInbox();
+    }
+  }
 
   /// The bridge's built-in companion, when the bridge has one.
   CompanionBrief? companion;
@@ -257,6 +318,8 @@ class BridgeClient extends ChangeNotifier {
             .map(AgentInfo.fromJson)
             .toList();
         bridgeHost = meta?['host'] as String?;
+        supportsInbox = meta?['inbox'] == true;
+        managedQuota = meta?['managedQuota'] == true;
         supportsProjectless = meta?['projectless'] == true;
         companion = CompanionBrief.fromJson(meta?['companion']);
         supportsPromptEditing = meta?['editPrompts'] == true;
@@ -272,6 +335,7 @@ class BridgeClient extends ChangeNotifier {
         }
         _setStatus(ConnStatus.online);
         peer.notify('_codeaw/client/state', _clientState());
+        unawaited(refreshInbox());
         _connected.add(null);
         return (
           closed: done.future.then<void>((_) {
@@ -327,6 +391,8 @@ class BridgeClient extends ChangeNotifier {
           supportsAutoAccept = true;
           _setAutoAccept(updated);
         }
+      case '_codeaw/inbox/changed':
+        unawaited(refreshInbox());
       case '_codeaw/activity':
         _activity.add(params);
       case '_codeaw/terminal/event':
@@ -371,6 +437,11 @@ class BridgeClient extends ChangeNotifier {
 
   void _setStatus(ConnStatus s) {
     if (status == s) return;
+    if (s != ConnStatus.online) {
+      _refreshId++;
+      inbox = const [];
+      inboxUnavailable = false;
+    }
     status = s;
     if (!_disposed) notifyListeners();
   }
@@ -392,6 +463,7 @@ class BridgeClient extends ChangeNotifier {
     'foreground': _foreground,
     'activeSessionId': ?_activeSessionId,
     'notices': true,
+    if (supportsInbox) 'inbox': true,
   };
 
   /// [activeSessionId] is the chat on screen, or null when none is.

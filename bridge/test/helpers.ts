@@ -55,6 +55,7 @@ export interface TestBridgeOptions {
   autoAccept?: Record<string, unknown>;
   /** `companion` section of the bridge config. */
   companion?: Record<string, unknown>;
+  runtime?: Record<string, unknown>;
 }
 
 export interface TestBridge {
@@ -71,6 +72,7 @@ export async function startTestBridge(opts: TestBridgeOptions = {}): Promise<Tes
   const home = opts.home ?? fs.mkdtempSync(path.join(os.tmpdir(), "codeaw-test-"));
   const config = ConfigSchema.parse({
     workspaces: [home],
+    runtime: opts.runtime,
     agents: Object.fromEntries([opts.agentId ?? "fake", ...(opts.otherAgents ?? [])].map((id) => {
       const primary = id === (opts.agentId ?? "fake");
       return [id, {
@@ -154,6 +156,8 @@ export class TestClient {
       .onNotification("_codeaw/event", any, record("_codeaw/event"))
       .onNotification("_codeaw/replay", any, record("_codeaw/replay"))
       .onNotification("_codeaw/history/page", any, record("_codeaw/history/page"))
+      .onNotification("_codeaw/inbox/changed", any, record("_codeaw/inbox/changed"))
+      .onNotification("_codeaw/runs/child", any, record("_codeaw/runs/child"))
       .onNotification("_codeaw/activity", any, record("_codeaw/activity"))
       .onNotification("_codeaw/auto_accept", any, record("_codeaw/auto_accept"))
       .onNotification("_codeaw/session/auto_accept", any, record("_codeaw/session/auto_accept"))

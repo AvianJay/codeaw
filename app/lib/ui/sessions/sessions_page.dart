@@ -16,6 +16,7 @@ import 'host_sheet.dart';
 import 'new_session_sheet.dart';
 import 'delete_chat.dart';
 import 'session_groups.dart';
+import 'runtime_inbox.dart';
 
 class SessionsPage extends StatefulWidget {
   const SessionsPage({
@@ -327,12 +328,19 @@ class _SessionsPageState extends State<SessionsPage> {
               child: RefreshIndicator(
                 onRefresh: () async {
                   client.reconnectNow();
-                  await model.refresh();
+                  await Future.wait([model.refresh(), client.refreshInbox()]);
                 },
                 child: ListView(
                   physics: const AlwaysScrollableScrollPhysics(),
                   padding: EdgeInsets.only(bottom: widget.sidebar ? 16 : 96),
                   children: [
+                    if (client.supportsInbox && (client.inbox.isNotEmpty || client.inboxUnavailable))
+                      RuntimeInbox(client: client, sessions: model.sessions, onOpen: (id) {
+                        if (id == client.companion?.homeSessionId) return _navigate('/companion');
+                        final cwd = model.sessions.where((s) => s.id == id).firstOrNull?.cwd;
+                        final route = sessionRoute(id);
+                        _navigate(cwd == null ? route : '$route&cwd=${Uri.encodeQueryComponent(cwd)}');
+                      }),
                     if (_query.isEmpty && (_agentFilter == null || _agentFilter == client.companion?.agentId))
                       CompanionCard(
                         compact: widget.sidebar,

@@ -267,7 +267,7 @@ Params: standard plus optional `_meta.codeaw.afterSeq`, `_meta.codeaw.epoch`,
 2. Replayed entries are sent as `session/update` / `_codeaw/event`
    notifications carrying their `seq` (see below).
 3. The response is sent after the replay:
-   `{ modes?, configOptions?, _meta: { codeaw: { agentId, lastSeq, epoch, state, queued, turnStartedAt?, turnPromptId? } } }`.
+   `{ modes?, configOptions?, _meta: { codeaw: { agentId, lastSeq, epoch, state, queued, turnStartedAt?, turnPromptId?, runId? } } }`.
    `turnStartedAt` is the running turn's Unix start time in milliseconds, unchanged
    while waiting for permission, steering or queueing another prompt.
 4. Pending permission / elicitation requests are then (re)sent to this client.
@@ -459,7 +459,7 @@ Every session has an append-only log. Each entry has a per-session `seq`
 
 | event `type` | fields | meaning |
 |---|---|---|
-| `state` | `state`, `stopReason?`, `queued`, `turnStartedAt?`, `turnPromptId?`, `completedTurn?` | `running` / `requires_action` / `idle`; active turn fields are omitted when idle; `completedTurn` carries `{ promptId, startedAt, endedAt }` in Unix milliseconds |
+| `state` | `state`, `stopReason?`, `queued`, `turnStartedAt?`, `turnPromptId?`, `runId?`, `completedTurn?` | `running` / `requires_action` / `idle`; active turn fields are omitted when idle; `completedTurn` carries `{ promptId, startedAt, endedAt }` in Unix milliseconds |
 | `permission_request` | `requestId`, `toolCall`, `options` | an agent asked for permission |
 | `permission_resolved` | `requestId`, `outcome`, `optionName?`, `by?` | answered (by device name) or cancelled |
 | `elicitation_request` | `requestId`, `request` | an agent asked for structured input |
@@ -582,7 +582,7 @@ part of the import as live updates. It gets a `full` replay of the new log and
 then `_codeaw/replay {mode: "complete", epoch, lastSeq, before?}`, which ends that
 replay as a load response would.
 
-## Local Run ledger (v1)
+## Local Run ledger (event v1, SQLite schema 2)
 
 `initialize._meta.codeaw.runEvents === 1` advertises two read-only requests on
 an authenticated connection. Older clients need not make either request. There
@@ -632,13 +632,92 @@ rows when storage is available. Stop the bridge before copying the database
 for backup; keep the data directory together. Node 22.12 requires
 `--experimental-sqlite`; Node 22.13+ and packaged Bun use built-in SQLite.
 
-The session manager still owns scheduling and execution. Startup marks abandoned
-queued, running, waiting and cancelling runs interrupted; it never dispatches from
-this ledger. Existing quota recovery still uses the session's `quotaBlocked`
-marker. If storage is locked, unsupported, corrupt or fails, recording is disabled,
-the bridge logs a warning and refuses new managed dispatches until restart.
-Already dispatched or externally owned provider work may continue. A run is not
-a side-effect receipt or a durable approval; neither is replayed from these events.
+On startup the bridge upgrades schema 1 in place. Stop the bridge and back up
+`runtime.sqlite` before deploying; for a downgrade restore the matching database
+and binary together, not a v2 database with a v1 writer. No changes to existing
+session logs are required. Startup interrupts abandoned queued, running, waiting
+and cancelling runs. It never dispatches work from the event log. A locked,
+unsupported, corrupt or failed database disables new managed dispatches until
+restart. Already dispatched or externally owned work may continue.
+
+### Run controls and Inbox
+
+`initialize._meta.codeaw.inbox === true` advertises these authenticated requests:
+
+- `_codeaw/runs/get {sessionId, runId}` returns `{run, receipts, budget?}`.
+  Historical v1 runs have no budget until a supported paused root resumes.
+- `_codeaw/runs/cancel {sessionId, runId}` targets a managed run and its direct
+  children. It also works on a queued or quota-paused run. Check the returned
+  state or events for actual completion. Do not fall back to `session/cancel`
+  on failure: the legacy notification clears **all** queued prompts. Use the
+  active managed `runId` in `session/load` metadata or a `state` event; native
+  observed turns do not advertise this control.
+- `_codeaw/inbox/list {}` works without attaching to any chat. It returns
+  `pending: [{sessionId, runId, requestId, kind, revision, expiresAt}]` and
+  `uncertain: [{sessionId, runId, operationId, capability, revision, updatedAt}]`.
+  Times are Unix milliseconds. Open the original chat for the full request,
+  options or elicitation form. An unassociated request may have an empty run ID.
+- `_codeaw/inbox/respond {sessionId, runId, requestId, revision, optionId}` is
+  an alternative for live run permissions only. A legacy ACP reply, reviewer,
+  local policy and this request compete for the same single decision. Invalid
+  options, stale revisions and expired grants cannot authorize a dispatch.
+  Companion and interaction requests expire after two minutes; other requests
+  after 30 minutes or earlier if withdrawn. Restart invalidates pending approvals;
+  a historical request does not reattach to a new provider callback.
+- `_codeaw/inbox/reconcile {sessionId, operationId, revision}` acknowledges an
+  unknown outcome **after** checking the external result. It does not retry,
+  confirm success or undo anything. Unknown receipts survive chat deletion.
+
+Send `inbox: true` in each `_codeaw/client/state` to opt in. Refresh the list
+on connect and `_codeaw/inbox/changed {}`. `_codeaw/runs/child` carries
+`{sessionId, childSessionId, runId, parentRunId?, state}` when a delegated
+attempt returns. These notifications are hints, not durable delivery.
+
+Receipts track bridge-mediated Companion actions and permission-mediated ACP
+operations. They record identifiers, capability, a digest and lifecycle, not
+raw arguments or answers. The bridge rechecks file metadata for Companion
+writes and edits after review. Lost `prepared` operations fail closed;
+`dispatching` without a known result becomes `unknown` on interruption or
+turn end. A provider's terminal tool update can confirm or fail a dispatch.
+External agents may perform hidden actions; neither an approval nor a completed
+run proves exactly-once external execution.
+
+### Admission and quota
+
+A root shares its counters, wall deadline and cancellation with its children.
+The same SQLite transaction creates a child, checks worker slots and reserves
+its first model call. Rejections are not queued. Unknown effort costs a high
+slot. Delegation depth is one; all worker slots are bridge-wide. A legacy idle
+source uses a shared per-source/day bucket. `follow_conversation` can wait up
+to 25 seconds for a child to finish or request input, without a scheduled poll.
+
+Optional `runtime` keys in `config.yaml` (omit for defaults):
+
+| Key | Default |
+| --- | --- |
+| `workers`, `highWorkers`, `children` | 2 concurrent, 1 high concurrently, 3 cumulative per interactive root |
+| `allowBackgroundDelegation` | false; if enabled, at most one non-high child per background/scheduled root |
+| `modelCalls` | 30 interactive, 15 background, 8 scheduled |
+| `toolCalls` | 50 interactive, 25 background, 12 scheduled |
+| `minutes` | 30 interactive/background, 10 scheduled, starting at dispatch |
+| `dailyBackgroundCalls` | 100 background/scheduled model calls per bridge-local calendar day |
+
+Budget views include `models`, `tools`, `children`, `tokens`, `deadline`,
+`limits` and `usage` (`reported`, `partial` or `unknown`). Zero recorded tokens
+with unknown usage is **not** a claim of zero cost. Companion charges model
+attempts including retries and utility calls, and reserves local tool batches
+before invocation. External ACP metering is limited to prompt dispatches and
+observable top-level tool calls; cancellation is best effort. Desktop-owned
+work is observed, not governed by these limits.
+
+`managedQuota: true` tells clients not to send a second automatic continuation.
+Recovery uses the bridge's saved CPA configuration and provider-level main
+windows, not proof of availability for a specific account. A cached success
+from before a failure is not recovery evidence. Authentication, context and
+overload errors do not trigger quota recovery. A supported paused root resumes
+with its original budget and a new attempt, not a new allowance. Delegated,
+scheduled, observed and uncertain work is not automatically retried. A new
+user prompt supersedes the pending marker.
 
 ## Prompts
 
@@ -897,7 +976,7 @@ created in another folder is a project chat there, never projectless.
 | `list_conversations` | `offset?`, `cwd?` | Configured eligible ACP agents, the listed `cwd`, and a page of up to 50 conversations in that folder (default: the source chat's); reuse `nextOffset` when non-null |
 | `create_conversation` | `agentId?`, `cwd?` | Creates an empty chat (`agentId` defaults to the source agent, `cwd` to the source chat's) and returns its `sessionId` and `cwd` |
 | `continue_conversation` | `sessionId`, `message`, `permissions?` | Starts a turn in an idle chat and returns `promptId` and a cursor positioned after the sent prompt; run completion is asynchronous |
-| `follow_conversation` | `sessionId`, `cursor?` | Reads a bounded page of user/assistant text chunks with `state`, `nextCursor`, and `hasMore`. Chunks include `promptId` when known. The cursor is valid until the log is rebuilt. It excludes raw tool payloads, thoughts and image bytes. In `review` mode the source chat can see up to ten pending tool requests (title, kind, locations and available one-time decisions). |
+| `follow_conversation` | `sessionId`, `cursor?`, `waitMs?` (0–25000) | Reads a bounded page of user/assistant text chunks with `state`, `nextCursor`, and `hasMore`. Chunks include `promptId` when known. The cursor is valid until the log is rebuilt. It excludes raw tool payloads, thoughts and image bytes. In `review` mode the source chat can see up to ten pending tool requests (title, kind, locations and available one-time decisions). |
 | `respond_conversation_permission` | `sessionId`, `promptId`, `requestId`, `decision` (`allow` or `reject`) | Resolves the exact still-pending, granted tool permission with an ACP one-time option. |
 | `ask_user` | `question`, `choices?` (2–6 distinct strings) | Opens a form in the source chat, returning the selected choice or entered text; decline/cancel does not produce an answer. |
 | `get_conversation_settings` | `sessionId?` | Reads the delivered config options and modes for this chat or an eligible target. |
@@ -1239,7 +1318,7 @@ replenishment: clients keep the received percentage until refreshed.
 
 The bridge polls its saved CPA configuration every 30 seconds, including when no
 client is connected. If a session ends with a recognizable provider quota error,
-the bridge records that session and sends a `繼續` prompt after the provider's
+the bridge records that session and, for eligible runs, sends a `繼續` prompt after the provider's
 reported main windows recover. A deliberate user prompt replaces the pending
 automatic continuation. The app still shares one CPA controller between chat and
 usage screens; its foreground polling remains as a display refresh and skips
@@ -1375,7 +1454,7 @@ releases use Bun's built-in PTY support.
 | bridge → client | `_codeaw/bridge/update` | automatic update status; same shape as `initialize._meta.codeaw.bridgeUpdate` |
 | bridge → client | `_codeaw/auto_accept` | `{default, agents}` — bridge-wide auto-accept defaults changed; sent to all connections |
 | bridge → client | `_codeaw/session/auto_accept` | `{sessionId, mode, effective}` — per-chat auto-accept override changed; sent to attached clients |
-| client → bridge | `_codeaw/client/state` | `{foreground: bool, activeSessionId?, notices?: true}` — the whole state each time: `activeSessionId` is the chat on screen, omitted when none is; `notices` says the client answers `_codeaw/notify` |
+| client → bridge | `_codeaw/client/state` | `{foreground: bool, activeSessionId?, notices?: true, inbox?: true}` — the whole state each time: `activeSessionId` is the chat on screen, omitted when none is; `notices` says the client answers `_codeaw/notify` |
 | client → bridge | `_codeaw/session/detach` | `{sessionId}` — stop pushing this session's updates/requests to this connection |
 
 ## Push notifications

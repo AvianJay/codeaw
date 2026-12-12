@@ -27,7 +27,7 @@ export interface McpHost {
   mcpAskUser(source: string, question: string, choices?: string[]): Promise<unknown>;
   mcpGetSettings(source: string, target?: string): unknown;
   mcpSetSetting(source: string, id: string, value: string | boolean, target?: string): Promise<unknown>;
-  mcpFollowConversation(source: string, target: string, cursor?: string): unknown;
+  mcpFollowConversation(source: string, target: string, cursor?: string, waitMs?: number): unknown;
   notifyUser(sessionId: string, notice: { title?: string; message: string; urgent: boolean }): Promise<NotifyDelivery>;
   /** Replaces the task list shown above the composer. */
   showPlan(sessionId: string, entries: acp.PlanEntry[]): void;

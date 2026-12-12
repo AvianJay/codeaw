@@ -86,8 +86,8 @@ afterEach(async () => {
   for (const dir of temps.splice(0)) fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 });
 
-async function setup(gateway: FakeGateway, companion: Record<string, unknown> = {}, autoAccept = "off") {
-  tb = await startTestBridge({ autoAccept: { default: autoAccept }, fetchImpl: gateway.fetch, companion: { ...COMPANION, ...companion } });
+async function setup(gateway: FakeGateway, companion: Record<string, unknown> = {}, autoAccept = "off", runtime = {}) {
+  tb = await startTestBridge({ runtime, autoAccept: { default: autoAccept }, fetchImpl: gateway.fetch, companion: { ...COMPANION, ...companion } });
   fs.writeFileSync(tb.loaded.file, YAML.stringify(tb.loaded.config));
   const c = await TestClient.connect(tb.url, tb.tokenFor("phone"));
   clients.push(c);
@@ -264,9 +264,12 @@ describe("Responses client", () => {
       if (calls === 1) return new Response("overloaded secret-key", { status: 503 });
       return sseResponse([...textEvents("ok")]);
     } });
-    const result = await client.stream({ model: "m", input: [{ type: "message", role: "user", content: "hi" }] });
+    const meter = { beforeModel: vi.fn(), afterModel: vi.fn() };
+    const result = await client.stream({ meter, model: "m", input: [{ type: "message", role: "user", content: "hi" }] });
     expect(result.text).toBe("ok");
     expect(calls).toBe(2);
+    expect(meter.beforeModel).toHaveBeenCalledTimes(2);
+    expect(meter.afterModel.mock.calls).toEqual([[], [15]]);
     const failing = new ResponsesClient({ baseUrl: "http://x", apiKey: "secret-key", attempts: 1, fetchImpl: async () => new Response('{"error":{"message":"bad secret-key"}}', { status: 400 }) });
     await expect(failing.stream({ model: "m", input: [] })).rejects.toThrow(/bad \[REDACTED\]/);
   });
@@ -385,6 +388,37 @@ describe("companion agent", () => {
     expect(c.events(sessionId, "wakeup_silent")).toHaveLength(0);
     expect(fs.existsSync(file)).toBe(false);
     expect(tb!.bridge.companion.scheduler.list()).toHaveLength(1);
+  });
+
+  it("links reviewed writes to receipts and refuses a changed target or a denial", async () => {
+    const gateway = new FakeGateway();
+    const { c, sessionId } = await setup(gateway);
+    const file = path.join(tb!.bridge.manager.sessionCwd(sessionId)!, "review.txt");
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    for (const action of ["changed", "denied", "approved"]) {
+      c.permissionAnswer = () => {
+        if (action === "changed") fs.writeFileSync(file, "external edit");
+        return { outcome: { outcome: "selected", optionId: action === "denied" ? "reject_once" : "allow_once" } };
+      };
+      gateway.steps.push(call("write_file", { path: file, content: "private contents" }), say("done"));
+      await prompt(c, sessionId, "test");
+      const [run] = (await c.request("_codeaw/runs/list", { sessionId })).runs;
+      const details = await c.request("_codeaw/runs/get", { sessionId, runId: run.runId });
+      expect(details.receipts).toMatchObject([{ status: action === "approved" ? "confirmed" : "failed", requestId: expect.any(String) }]);
+      expect(JSON.stringify(details)).not.toContain("private contents");
+      expect(fs.readFileSync(file, "utf8")).toBe(action === "approved" ? "private contents" : "external edit");
+    }
+  });
+
+  it("rejects an over-budget parallel batch before either tool starts", async () => {
+    const gateway = new FakeGateway();
+    const { c, sessionId } = await setup(gateway, {}, "off", { toolCalls: 1 });
+    const items = [1, 2].map(n => ({ type: "function_call", call_id: `t${n}`, name: "now", arguments: "{}" }));
+    gateway.steps.push(() => sseResponse([...items.map((item, output_index) => ({ type: "response.output_item.done", item, output_index })),
+      { type: "response.completed", response: { status: "completed", output: items } }]));
+    await expect(prompt(c, sessionId, "test")).rejects.toThrow();
+    expect(c.updates(sessionId).some(u => u.update.sessionUpdate === "tool_call")).toBe(false);
+    expect(tb!.bridge.manager.listRuns({ sessionId }).runs[0]).toMatchObject({ state: "failed", reason: "budget" });
   });
 
   it("checks queued reminders again after the user disables them", async () => {

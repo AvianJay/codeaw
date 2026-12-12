@@ -1,4 +1,6 @@
 import crypto from "node:crypto";
+import type { RunContext } from "../runtime/context.js";
+import { RuntimeDenied } from "../runtime/budget.js";
 import { extId } from "../session/identity.js";
 import fs from "node:fs";
 import path from "node:path";
@@ -43,7 +45,7 @@ interface Chat extends SavedChat {
   /** The chat's own servers from session/new or resume (the bridge's codeaw server). Never saved. */
   servers: McpServerDef[];
   /** `hold`: updates kept back while a check-in may still turn out silent. */
-  turn?: { abort: AbortController; hold?: acp.SessionUpdate[] };
+  turn?: { runtime: RunContext; abort: AbortController; hold?: acp.SessionUpdate[] };
   allowAlways: Set<string>;
 }
 
@@ -324,7 +326,7 @@ export class CompanionBackend implements AgentBackend {
     }).join("\n").slice(-200_000);
     try {
       const result = await this.service.client().stream({
-        model: this.service.config.utilityModel || chat.model, effort: "low", instructions: compactionPrompt(),
+        meter: chat.turn?.runtime, model: this.service.config.utilityModel || chat.model, effort: "low", instructions: compactionPrompt(),
         input: [{ type: "message", role: "user", content: `${chat.summary ? `Earlier summary:\n${chat.summary}\n\n` : ""}Conversation to summarize:\n${transcript}` }],
       }, {}, signal);
       if (!result.text.trim()) return;
@@ -395,7 +397,7 @@ export class CompanionBackend implements AgentBackend {
       !["ask_user", "suggest_replies", "notify", "get_cpa_quota", "list_conversations", "follow_conversation"].includes(entry.tool);
   }
 
-  private async approve(chat: Chat, toolCallId: string, entry: ToolEntry, shown: { title: string; kind: acp.ToolKind }, args: unknown, signal: AbortSignal): Promise<boolean> {
+  private async approve(chat: Chat, toolCallId: string, entry: ToolEntry, shown: { title: string; kind: acp.ToolKind }, args: unknown, signal: AbortSignal, operationId?: string): Promise<boolean> {
     const oneShot = entry.source === "builtin" && (entry.tool.name === "schedule_cancel" || entry.tool.name === "fetch_url" ||
       (entry.tool.name === "shell" && (args as { background?: unknown } | null)?.background === true));
     if (!oneShot && (chat.mode === "full" || !this.risky(entry))) return true;
@@ -405,6 +407,7 @@ export class CompanionBackend implements AgentBackend {
     this.release(chat);
     const response = await this.handlers.onPermission(this.id, {
       sessionId: chat.id,
+      _meta: { codeaw: { operationId } },
       toolCall: { toolCallId, title: shown.title, kind: shown.kind, status: "pending", rawInput: args as any },
       options: [
         { optionId: "allow_once", name: "允許", kind: "allow_once" },
@@ -437,7 +440,12 @@ export class CompanionBackend implements AgentBackend {
     const entry = entries.get(call.name);
     const shown = this.display(entry, call.name, args, chat);
     this.emit(chat, { sessionUpdate: "tool_call", toolCallId, ...shown, status: "pending", rawInput: args });
-    const finish = (out: ToolOutput): InputItem => {
+    const runtime = chat.turn!.runtime;
+    let operation: ReturnType<RunContext["prepare"]> | undefined;
+    let finishing = false;
+    const finish = (out: ToolOutput, uncertain = false): InputItem => {
+      finishing = true;
+      operation?.finish(!out.isError, uncertain);
       this.emit(chat, { sessionUpdate: "tool_call_update", toolCallId, status: out.isError ? "failed" : "completed", content: this.toAcpContent(out), rawOutput: { text: clip(out.text, 4000) } as any });
       const text = clip(out.text, MAX_TOOL_TEXT) || (out.isError ? "Error" : "Done");
       const output: string | InputContent[] = out.images?.length
@@ -448,13 +456,16 @@ export class CompanionBackend implements AgentBackend {
     if (parseError) return finish({ text: parseError, isError: true });
     if (!entry) return finish({ text: `Unknown tool ${call.name}`, isError: true });
     try {
-      if (!await this.approve(chat, toolCallId, entry, shown, args, signal)) return finish({ text: "The user declined this action.", isError: true });
-    } catch {
-      return finish({ text: "Cancelled", isError: true });
-    }
-    if (signal.aborted) return finish({ text: "Cancelled", isError: true });
-    this.emit(chat, { sessionUpdate: "tool_call_update", toolCallId, status: "in_progress" });
-    try {
+      const builtin = entry.source === "builtin" ? entry.tool.name : undefined;
+      if (!builtin || !["now", "read_file", "list_dir", "search_files", "shell_status", "memory_read", "memory_search", "schedule_list"].includes(builtin)) {
+        const target = (builtin === "write_file" || builtin === "edit_file") && typeof args?.path === "string"
+          ? () => this.service.filePaths(chat.cwd)(args.path, true) : undefined;
+        operation = runtime.prepare(toolCallId, builtin ?? "mcp", [call.name, args], target);
+      }
+      if (!await this.approve(chat, toolCallId, entry, shown, args, signal, operation?.id)) return finish({ text: "The user declined this action.", isError: true });
+      if (signal.aborted) return finish({ text: "Cancelled", isError: true });
+      operation?.dispatch();
+      this.emit(chat, { sessionUpdate: "tool_call_update", toolCallId, status: "in_progress" });
       if (entry.source === "builtin") {
         const ctx: ToolContext = {
           cwd: chat.cwd, filePath: this.service.filePaths(chat.cwd), sessionId: extId(this.id, chat.id), signal, memory: this.service.memory, scheduler: this.service.scheduler,
@@ -475,7 +486,8 @@ export class CompanionBackend implements AgentBackend {
       const images = result.content.filter((c): c is { type: "image"; data: string; mimeType: string } => c.type === "image").map((c) => ({ data: c.data, mimeType: c.mimeType }));
       return finish({ text: text || (images.length ? `${images.length} image(s)` : "(no output)"), images, isError: result.isError });
     } catch (error) {
-      return finish({ text: signal.aborted ? "Cancelled" : (error as Error).message || "Tool failed", isError: true });
+      if (finishing) throw error;
+      return finish({ text: signal.aborted ? "Cancelled" : (error as Error).message || "Tool failed", isError: true }, true);
     }
   }
 
@@ -489,7 +501,9 @@ export class CompanionBackend implements AgentBackend {
       if (!this.service.enabled || !current || current.reviewId || current.prompt !== wakeup.prompt ||
           (wakeup.wasEnabled && !current.enabled)) return { stopReason: "cancelled" };
     }
-    chat.turn = { abort, ...(wakeup?.silentAllowed ? { hold: [] } : {}) };
+    const runtime = this.service.manager?.companionContext(extId(this.id, chat.id), meta.runId);
+    if (!runtime) throw new RuntimeDenied("No active runtime");
+    chat.turn = { runtime, abort, ...(wakeup?.silentAllowed ? { hold: [] } : {}) };
     const signal = abort.signal;
     const usage: Usage = { inputTokens: 0, outputTokens: 0, cachedTokens: 0, reasoningTokens: 0, totalTokens: 0 };
     const written = new Set<string>();
@@ -522,7 +536,7 @@ export class CompanionBackend implements AgentBackend {
         });
         let stepText = "";
         const result = await this.service.client().stream({
-          model: chat.model, instructions, input: chat.items, tools: list, effort: chat.effort, fast: chat.fast, cacheKey: `codeaw-${chat.id}`,
+          meter: runtime, model: chat.model, instructions, input: chat.items, tools: list, effort: chat.effort, fast: chat.fast, cacheKey: `codeaw-${chat.id}`,
         }, {
           onText: (delta) => {
             stepText += delta;
@@ -539,6 +553,7 @@ export class CompanionBackend implements AgentBackend {
           },
           onReasoning: (delta) => this.emit(chat, { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: delta } }),
           onServerTool: (e) => {
+            if (e.status === "in_progress") runtime.beforeTools(1);
             if (e.status === "in_progress") this.emit(chat, { sessionUpdate: "tool_call", toolCallId: `ws_${e.id}`, title: "Web search", kind: "fetch", status: "in_progress" });
             else this.emit(chat, { sessionUpdate: "tool_call_update", toolCallId: `ws_${e.id}`, status: e.status, ...(e.detail ? { title: `Web search: ${e.detail}`.slice(0, 200) } : {}) });
           },
@@ -553,8 +568,14 @@ export class CompanionBackend implements AgentBackend {
         }
         // A partial "[silent]" before tool calls is not an answer; the next step decides.
         held = "";
-        const outputs = await Promise.all(result.calls.map((call) => this.runTool(chat, call, entries, signal, written)));
-        chat.items.push(...outputs);
+        // Reserve the entire batch before launching concurrent operations. A
+        // rejected batch must not leave siblings executing past the turn.
+        runtime.beforeTools(result.calls.length);
+        const outputs = await Promise.allSettled(result.calls.map(call => this.runTool(chat, call, entries, signal, written)));
+        chat.items.push(...outputs.map(output => {
+          if (output.status === "rejected") throw output.reason;
+          return output.value;
+        }));
         this.save(chat);
         if (wakeup && result.calls.some((call) => !entries.has(call.name))) {
           // Do not let a model retry a policy denial or hide it in a silent check-in.
@@ -573,7 +594,7 @@ export class CompanionBackend implements AgentBackend {
         if (held) this.update(chat, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: held } });
       }
       if (signal.aborted) return { stopReason: "cancelled" };
-      if (!wakeup) void this.service.afterTurn(chat.id, textOf(blocks), finalText, written, chat.model);
+      if (!wakeup) void this.service.afterTurn(chat.id, textOf(blocks), finalText, written, chat.model, runtime);
       return {
         stopReason: "end_turn",
         usage: { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, totalTokens: usage.totalTokens, thoughtTokens: usage.reasoningTokens, cachedReadTokens: usage.cachedTokens },
@@ -581,6 +602,7 @@ export class CompanionBackend implements AgentBackend {
       };
     } catch (error) {
       if (signal.aborted || (error as Error)?.name === "AbortError") return { stopReason: "cancelled" };
+      if (error instanceof RuntimeDenied) throw error;
       const message = error instanceof LlmError ? error.message : `Companion error: ${(error as Error).message}`;
       throw acp.RequestError.internalError(undefined, message);
     } finally {
@@ -597,8 +619,8 @@ export class CompanionBackend implements AgentBackend {
   }
 
   /** One request without tools, for memory extraction and similar background work. */
-  async utility(model: string, instructions: string, input: string): Promise<string> {
-    const result = await this.service.client().stream({ model: this.service.config.utilityModel || model, effort: "low", instructions,
+  async utility(model: string, instructions: string, input: string, meter?: RunContext): Promise<string> {
+    const result = await this.service.client().stream({ meter, model: this.service.config.utilityModel || model, effort: "low", instructions,
       input: [{ type: "message", role: "user", content: input }] });
     return result.text;
   }

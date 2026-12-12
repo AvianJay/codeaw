@@ -7,6 +7,7 @@ import { CompanionSchema, ConfigSchema, loadConfig, type AgentConfig, type Compa
 import type { AgentHandlers } from "../backend/agent-process.js";
 import type { AgentRegistry } from "../backend/registry.js";
 import { extId, parseExtId } from "../session/identity.js";
+import type { RunContext } from "../runtime/context.js";
 import type { SessionManager } from "../session/manager.js";
 import { logger } from "../util/log.js";
 import { readJson, writeFileAtomic } from "../util/paths.js";
@@ -209,12 +210,12 @@ export class CompanionService {
 
   // ───────────────────────────── memory after a turn ─────────────────────────────
 
-  async afterTurn(backendId: string, userText: string, answer: string, written: Set<string>, model: string): Promise<void> {
+  async afterTurn(backendId: string, userText: string, answer: string, written: Set<string>, model: string, meter?: RunContext): Promise<void> {
     if (!userText.trim() || !this.backend || !this.config.utilityModel?.trim()) return;
     const sessionId = extId(COMPANION_AGENT_ID, backendId);
     try {
       const raw = await this.backend.utility(model, memoryExtractionPrompt(this.memory.index(), localNow()),
-        `User:\n${userText.slice(0, 6000)}\n\nAssistant:\n${answer.slice(0, 6000)}\n\nMemories the assistant already proposed this turn: ${[...written].join(", ") || "none"}`);
+        `User:\n${userText.slice(0, 6000)}\n\nAssistant:\n${answer.slice(0, 6000)}\n\nMemories the assistant already proposed this turn: ${[...written].join(", ") || "none"}`, meter);
       const json = raw.slice(raw.indexOf("{"), raw.lastIndexOf("}") + 1);
       if (!json) return;
       const ops = (JSON.parse(json)?.ops ?? []) as any[];

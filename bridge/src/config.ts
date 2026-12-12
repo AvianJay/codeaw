@@ -151,6 +151,16 @@ export const ConfigSchema = z.object({
   idleAgentStopMinutes: z.number().min(1).default(60),
   /** Once a day, update Codeaw-installed ACP adapters (and so their model lists) from the ACP registry. */
   autoUpdateAgents: z.boolean().default(true),
+  runtime: z.object({
+    workers: z.number().int().min(1).max(16).optional(),
+    highWorkers: z.number().int().min(0).max(16).optional(),
+    children: z.number().int().min(0).max(50).optional(),
+    modelCalls: z.number().int().min(1).max(500).optional(),
+    toolCalls: z.number().int().min(1).max(1000).optional(),
+    minutes: z.number().int().min(1).max(1440).optional(),
+    dailyBackgroundCalls: z.number().int().min(0).max(10000).optional(),
+    allowBackgroundDelegation: z.boolean().optional(),
+  }).optional(),
   companion: CompanionSchema.optional(),
   dataDir: z.string().optional(),
 });

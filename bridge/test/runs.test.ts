@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { providerFailure } from "../src/runtime/budget.js";
 import { RunLedger } from "../src/runtime/runs.js";
 import { openDatabase } from "../src/runtime/sqlite.js";
 import { extId, parseExtId } from "../src/session/identity.js";
@@ -192,6 +193,17 @@ describe("bridge run recording", () => {
     const { runs } = manager.listRuns({ sessionId });
     expect(runs).toMatchObject([{ runId: paused.runId, state: "completed", attempt: 2 }]);
     expect(runs[0].turnId).not.toBe(paused.turnId);
+    expect(manager.runDetails({ ...paused }).budget).toMatchObject({ models: 2 });
+  });
+
+  it("does not spend a fresh allowance when the quota attempt already consumed the limit", async () => {
+    const { client, sessionId, manager } = await connect({ agentId: "claude-acp", runtime: { modelCalls: 1 } });
+    await expect(client.request("session/prompt", promptText(sessionId, "quota-failure"))).rejects.toThrow();
+    const [original] = manager.listRuns({ sessionId }).runs;
+    await manager.continueQuotaBlocked("claude");
+    await manager.continueQuotaBlocked("claude");
+    expect(manager.listRuns({ sessionId }).runs).toMatchObject([{ runId: original.runId, state: "failed", reason: "budget" }]);
+    expect(manager.runDetails({ ...original }).budget).toMatchObject({ models: 1 });
   });
 
   it("ignores desktop history and repeated snapshots, but records live native state", async () => {
@@ -206,5 +218,183 @@ describe("bridge run recording", () => {
     manager.onSessionState("fake", backend, running);
     manager.onSessionState("fake", backend, { ...idle, completedTurnId: "now", stopReason: "end_turn" });
     expect(manager.listRuns({ sessionId }).runs).toMatchObject([{ kind: "observed", nativeTurnId: "now", state: "completed" }]);
+  });
+});
+
+describe("durable decisions and budgets", () => {
+  it("separates quota failures from authentication, context and overload", () => {
+    expect(["429", "RESOURCE_EXHAUSTED", "401 quota", "context_length_exceeded", "503 capacity", "offline"].map(providerFailure))
+      .toEqual(["rate_limit", "quota", "auth", "context", "overload", "provider"]);
+  });
+
+  it("reserves the last remaining model call for a queued child", () => {
+    const ledger = new RunLedger(home(), { modelCalls: 1 });
+    ledgers.push(ledger);
+    const root = ledger.create(session, "root", "interactive")!;
+    ledger.start(root, "root");
+    const child = ledger.create(session, "child", "delegated", { parentRunId: root }, false)!;
+    expect(() => ledger.create(session, "child2", "delegated", { parentRunId: root }, false)).toThrow(/model budget/);
+    expect(() => ledger.consume(root, "models")).toThrow(/exhausted/);
+    ledger.transition(child, "cancelled");
+    ledger.consume(root, "models");
+    expect(ledger.budget(root)).toMatchObject({ models: 1, children: 1 });
+  });
+
+  it("invalidates approvals on restart, never repeats a dispatch, and reconciles once", () => {
+    const dir = home(), ledger = open(dir);
+    const id = ledger.create(session, "one", "interactive")!;
+    ledger.start(id, "one");
+    const store = ledger.controls;
+    const approval = { sessionId: session.id, runId: id, requestId: "q", kind: "permission" as const, digest: "hash", expiresAt: Date.now() + 60_000 };
+    store.request(approval);
+    const expired = { ...approval, requestId: "old", expiresAt: Date.now() - 1 };
+    store.request(expired);
+    expect(store.decide(expired, "allow_once", false)).toBe(false);
+    const op = store.prepare(session.id, id, "write", "write_file", "hash")!;
+    store.prepare(session.id, id, "waiting", "write_file", "hash");
+    expect(store.dispatch(op, "changed")).toBe(false);
+    expect(store.dispatch(op, "hash")).toBe(true);
+    expect(store.dispatch(op, "hash")).toBe(false);
+    expect(() => store.prepare(session.id, id, "write", "write_file", "hash")).toThrow(/Duplicate/);
+    ledger.close();
+    const recovered = open(dir).controls;
+    expect(recovered.decide(approval, "allow_once", false)).toBe(false);
+    expect(recovered.inbox()).toMatchObject({ pending: [], uncertain: [{ operationId: op, revision: 3 }] });
+    expect(recovered.receipts(session.id, id)?.map(r => r.status)).toEqual(["unknown", "failed"]);
+    expect(recovered.reconcile(session.id, op, 2)).toBe(false);
+    expect(recovered.reconcile("other", op, 3)).toBe(false);
+    expect(recovered.reconcile(session.id, op, 3)).toBe(true);
+    expect(recovered.reconcile(session.id, op, 3)).toBe(false);
+    expect(recovered.inbox()?.uncertain).toEqual([]);
+  });
+
+  it("upgrades v1 history without inventing usage, and only allocates a paused root on resume", () => {
+    const dir = home(), ledger = open(dir);
+    const id = ledger.create(session, "one", "interactive")!;
+    ledger.start(id, "one");
+    ledger.transition(id, "paused", "quota");
+    ledger.close();
+    const db = openDatabase(dir);
+    db.exec("DROP TABLE approvals; DROP TABLE operations; DROP TABLE allocations; DROP TABLE budgets; DROP TABLE background_usage; PRAGMA user_version=1");
+    db.close();
+    const upgraded = open(dir);
+    expect(upgraded.budget(id)).toBeUndefined();
+    expect(upgraded.start(id, "retry", "one")).toBe(id);
+    expect(upgraded.budget(id)).toMatchObject({ usage: "unknown" });
+    upgraded.close();
+    expect(open(dir).get(id)).toMatchObject({ state: "interrupted", attempt: 2 });
+  });
+
+  it("charges the same root across children, restarts and quota resumes", () => {
+    const dir = home(), ledger = new RunLedger(dir, { modelCalls: 2, toolCalls: 1 });
+    ledgers.push(ledger);
+    const root = ledger.create(session, "root", "interactive")!;
+    ledger.start(root, "root");
+    ledger.consume(root, "models");
+    ledger.report(root, 15);
+    const child = ledger.create(session, "child", "delegated", { parentRunId: root })!;
+    ledger.start(child, "child");
+    ledger.consume(child, "models");
+    ledger.report(child);
+    ledger.consume(child, "tools");
+    expect(() => ledger.create(session, "nested", "delegated", { parentRunId: child })).toThrow(/depth/);
+    expect(ledger.budget(child)).toEqual(ledger.budget(root));
+    const op = ledger.controls.prepare(session.id, child, "call", "mcp", "hash")!;
+    ledger.controls.dispatch(op, "hash");
+    ledger.transition(child, "completed");
+    expect(ledger.controls.uncertain(root)).toBe(true);
+    ledger.transition(root, "paused", "quota");
+    const before = ledger.budget(root);
+    ledger.close();
+    const again = open(dir);
+    again.start(root, "resume", "root");
+    expect(again.budget(root)).toEqual(before);
+    expect(before).toMatchObject({ tokens: 15, usage: "partial", models: 2, tools: 1, children: 1 });
+    expect(() => again.consume(root, "tools")).toThrow(/exhausted/);
+    expect(() => again.consume(root, "models")).toThrow(/exhausted/);
+    expect(again.available).toBe(true);
+  });
+
+  it("blocks unattended delegation and shares the daily cap across schedules", () => {
+    const ledger = new RunLedger(home(), { dailyBackgroundCalls: 1 });
+    ledgers.push(ledger);
+    const a = ledger.create(session, "a", "scheduled")!, b = ledger.create(session, "b", "background")!;
+    ledger.start(a, "a"); ledger.start(b, "b");
+    ledger.consume(a, "models");
+    expect(() => ledger.consume(b, "models")).toThrow(/Daily/);
+    expect(() => ledger.create(session, "c", "delegated", { parentRunId: b }, false)).toThrow(/disabled/);
+    expect(ledger.find(session.id, "c")).toBeUndefined();
+    expect(ledger.budget(b)).toMatchObject({ children: 0, models: 0 });
+  });
+
+  it("exposes a redacted request to an unattached device and accepts one racing answer", async () => {
+    const { client, sessionId } = await connect();
+    const tablet = await TestClient.connect(tb!.url, tb!.tokenFor("tablet"));
+    try {
+      expect(tablet.init._meta.codeaw).toMatchObject({ inbox: true, managedQuota: true });
+      await tablet.notify("_codeaw/client/state", { inbox: true });
+      await tablet.request("_codeaw/inbox/list", {});
+      const first = client.request("session/prompt", promptText(sessionId, "perm"));
+      await tablet.waitFor(() => tablet.received.some(r => r.method === "_codeaw/inbox/changed"));
+      const { pending: [entry] } = await tablet.request("_codeaw/inbox/list", {});
+      expect(entry).toMatchObject({ sessionId, revision: 1, kind: "permission" });
+      expect(JSON.stringify(entry)).not.toContain("build");
+      const reply = { ...entry, optionId: "allow" };
+      for (const wrong of [{ revision: 2 }, { optionId: "fake" }, { runId: "other" }]) {
+        await expect(tablet.request("_codeaw/inbox/respond", { ...reply, ...wrong })).rejects.toThrow();
+      }
+      const decisions = await Promise.allSettled([client, tablet].map(c => c.request("_codeaw/inbox/respond", reply)));
+      expect(decisions.filter(d => d.status === "fulfilled")).toHaveLength(1);
+      await first;
+      expect(client.events(sessionId, "permission_resolved")).toHaveLength(1);
+      expect(await tablet.request("_codeaw/inbox/list", {})).toEqual({ pending: [], uncertain: [] });
+      expect(await tablet.request("_codeaw/runs/get", entry)).toMatchObject({ receipts: [{ status: "confirmed", requestId: entry.requestId }] });
+    } finally { tablet.close(); }
+  });
+
+  it("admits only one of nine high-cost candidates, waits for completion and caps cumulative children", async () => {
+    const { client, sessionId, manager } = await connect({ mcpHttp: true, mcp: { conversations: true } });
+    await client.notify("_codeaw/client/state", { inbox: true });
+    const targets: string[] = [];
+    for (let i = 0; i < 9; i++) targets.push((await newFakeSession(client, tb!.home)).sessionId);
+    const root = client.request("session/prompt", promptText(sessionId, "perm"));
+    await client.waitFor(() => manager.inbox().pending.length === 1);
+    const results = await Promise.allSettled(targets.map(id => manager.mcpContinueConversation(sessionId, id, "slow 10")));
+    const winners = results.filter(r => r.status === "fulfilled");
+    expect(winners).toHaveLength(1);
+    expect(targets.flatMap(id => manager.listRuns({ sessionId: id }).runs)).toHaveLength(1);
+    const child = winners[0].value;
+    await expect(manager.mcpContinueConversation(child.sessionId, targets[8], "echo no")).rejects.toThrow(/delegated/);
+    expect(await manager.mcpFollowConversation(sessionId, child.sessionId, child.cursor, 3000)).toMatchObject({ state: "idle" });
+    await client.waitFor(() => client.received.some(r => r.method === "_codeaw/runs/child" && r.params.runId === child.runId));
+    for (const id of targets.slice(1, 3)) {
+      await manager.mcpContinueConversation(sessionId, id, "echo ok");
+      await client.waitFor(() => manager.listRuns({ sessionId: id }).runs[0].state === "completed");
+    }
+    await expect(manager.mcpContinueConversation(sessionId, targets[4], "echo no")).rejects.toThrow(/child budget/);
+    const [entry] = manager.inbox().pending;
+    expect(manager.runDetails(entry).budget).toMatchObject({ children: 3, models: 4 });
+    await client.request("_codeaw/inbox/respond", { ...entry, optionId: "reject" });
+    await root;
+  });
+
+  it("cancels queued work alone, then stops a root and child but preserves another queued prompt", async () => {
+    const { client, sessionId, manager } = await connect({ mcpHttp: true, mcp: { conversations: true } });
+    const target = (await newFakeSession(client, tb!.home)).sessionId;
+    const root = client.request("session/prompt", promptText(sessionId, "slow 200"));
+    await client.waitFor(() => client.text(sessionId).length > 0);
+    const child = await manager.mcpContinueConversation(sessionId, target, "slow 200");
+    await client.waitFor(() => client.text(target).length > 0);
+    const remove = await manager.startBridgeTurn(sessionId, "echo never", {}, { queueIfBusy: true });
+    const keep = await manager.startBridgeTurn(sessionId, "echo preserved", {}, { queueIfBusy: true });
+    const [, queued, active] = manager.listRuns({ sessionId }).runs;
+    await client.request("_codeaw/runs/cancel", { sessionId, runId: queued.runId });
+    expect((await remove.done).stopReason).toBe("cancelled");
+    expect(manager.runDetails({ ...active }).run.state).toBe("running");
+    await client.request("_codeaw/runs/cancel", { sessionId, runId: active.runId });
+    expect((await root).stopReason).toBe("cancelled");
+    await keep.done;
+    await client.waitFor(() => manager.runDetails(child).run.state === "cancelled" && client.text(sessionId).includes("preserved"));
+    expect(client.text(sessionId)).not.toContain("never");
   });
 });

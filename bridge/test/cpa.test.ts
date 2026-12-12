@@ -13,6 +13,27 @@ const usage = { plan_type: "team", rate_limit: {
 } };
 
 describe("CPA read-only management adapter", () => {
+  it("does not restart a blocked provider using a cached pre-failure quota", async () => {
+    let now = 100_000;
+    const service = new CpaUsageService(async input => String(input).endsWith("/auth-files")
+      ? Response.json({ files: [{ name: "test.json", type: "codex", auth_index: "1" }] })
+      : Response.json({ status_code: 200, body: JSON.stringify(usage) }), () => now);
+    const recovered: string[] = [];
+    service.onQuotaRecovered = provider => recovered.push(provider);
+    try {
+      service.configure(params);
+      await (service as any).refreshPending;
+      expect(recovered).toEqual(["codex"]);
+      now++;
+      service.markProviderUnavailable("codex");
+      await (service as any).poll();
+      expect(recovered).toEqual(["codex"]);
+      now += 31_000;
+      await (service as any).poll();
+      expect(recovered).toEqual(["codex", "codex"]);
+    } finally { service.stop(); }
+  });
+
   it("stores bridge-owned settings without returning the management key", () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "codeaw-cpa-"));
     try {

@@ -31,7 +31,7 @@ export type Card =
 /** Bridge-synthesized events, sent to clients as `_codeaw/event` (see docs/protocol.md). */
 export type CodeawEvent =
   | { type: "card"; cardId: string; card: Card }
-  | { type: "state"; state: TurnState; stopReason?: string; queued: number; turnStartedAt?: number; turnPromptId?: string; completedTurn?: CompletedTurn; connection?: "desktop" | "acp"; desktopConnected?: boolean }
+  | { type: "state"; runId?: string; state: TurnState; stopReason?: string; queued: number; turnStartedAt?: number; turnPromptId?: string; completedTurn?: CompletedTurn; connection?: "desktop" | "acp"; desktopConnected?: boolean }
   | { type: "permission_request"; requestId: string; toolCall: acp.ToolCallUpdate; options: acp.PermissionOption[] }
   | { type: "permission_resolved"; requestId: string; outcome: acp.RequestPermissionOutcome; optionName?: string; by?: string }
   | { type: "elicitation_request"; requestId: string; request: acp.CreateElicitationRequest }

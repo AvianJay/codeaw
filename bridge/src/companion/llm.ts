@@ -43,6 +43,7 @@ export interface StreamHandlers {
 }
 
 export interface ResponsesRequest {
+  meter?: { beforeModel(): void; afterModel(tokens?: number): void };
   model: string;
   instructions?: string;
   input: InputItem[];
@@ -124,9 +125,14 @@ export class ResponsesClient {
         onReasoning: (d) => { emitted = true; handlers.onReasoning?.(d); },
         onServerTool: (e) => { emitted = true; handlers.onServerTool?.(e); },
       };
+      signal?.throwIfAborted();
+      req.meter?.beforeModel();
       try {
-        return await this.once(body, guarded, signal);
+        const result = await this.once(body, guarded, signal);
+        req.meter?.afterModel(result.usage?.totalTokens);
+        return result;
       } catch (error) {
+        req.meter?.afterModel();
         lastError = error;
         if (signal?.aborted || emitted) throw error;
         const retryable = error instanceof LlmError ? error.retryable : false;

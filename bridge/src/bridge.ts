@@ -112,6 +112,7 @@ export async function startBridge(loaded: LoadedConfig, opts: BridgeOptions = {}
     claudeProcessAlive: opts.claudeProcessAlive,
     endClaudeProcess: opts.endClaudeProcess,
     followMs: opts.followMs,
+    runtime: config.runtime,
     autoAccept,
   });
   const cpa = new CpaUsageService(opts.fetchImpl, Date.now, new FileCpaSettingsStore(dataDir));

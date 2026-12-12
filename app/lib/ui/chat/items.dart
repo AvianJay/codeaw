@@ -890,10 +890,13 @@ class PermissionCard extends StatelessWidget {
           ),
           if ((p.toolCall?['content'] as List?)?.firstOrNull case {'content': {'text': final String task}}
               when objectMap(objectMap(p.toolCall?['_meta'])['codeaw'])['mcpConfirmation'] == true)
-            ExpansionTile(
-              tilePadding: EdgeInsets.zero,
-              title: const Text('檢視授權內容', style: TextStyle(fontSize: 13)),
-              children: [SelectableText(task)],
+            Material(
+              type: MaterialType.transparency,
+              child: ExpansionTile(
+                tilePadding: EdgeInsets.zero,
+                title: const Text('檢視授權內容', style: TextStyle(fontSize: 13)),
+                children: [SelectableText(task)],
+              ),
             ),
           if (live != null) ...[
             const SizedBox(height: 8),

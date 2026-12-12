@@ -207,6 +207,7 @@ export class CpaUsageService {
   private refreshTimer?: NodeJS.Timeout;
   private refreshPending?: Promise<void>;
   private readonly availability = new Map<string, boolean>();
+  private readonly blockedAt = new Map<string, number>();
   onQuotaRecovered?: (provider: string) => void;
 
   constructor(
@@ -231,6 +232,7 @@ export class CpaUsageService {
     this.settingsStore?.save(this.settings);
     this.scopes.clear();
     this.availability.clear();
+    this.blockedAt.clear();
     this.startAutoRefresh();
     void this.poll();
     return { supported: true, configured: true, endpoint: this.settings.endpoint };
@@ -241,6 +243,7 @@ export class CpaUsageService {
     this.settingsStore?.clear();
     this.scopes.clear();
     this.availability.clear();
+    this.blockedAt.clear();
     return { supported: true, configured: false };
   }
 
@@ -257,7 +260,9 @@ export class CpaUsageService {
   }
 
   markProviderUnavailable(provider: string): void {
-    if (provider) this.availability.set(provider, false);
+    if (!provider) return;
+    this.availability.set(provider, false);
+    this.blockedAt.set(provider, this.now());
   }
 
   private params(): Json | undefined {
@@ -273,6 +278,7 @@ export class CpaUsageService {
 
   private async poll(): Promise<void> {
     if (!this.settings || this.refreshPending) return;
+    const settings = this.settings;
     const params = this.params();
     if (!params) return;
     this.refreshPending = (async () => {
@@ -280,10 +286,16 @@ export class CpaUsageService {
         const list = await this.accounts(params);
         const active = list.accounts.filter((account) => !account.disabled && !account.unavailable);
         const quotas = await Promise.all(active.map(async (account) => [account, await this.quota({ ...params, accountId: account.id })] as const));
+        // A poll from a forgotten/replaced CPA must not wake a different account pool.
+        if (this.settings !== settings) return;
         const providers = new Set(active.map((account) => account.provider));
         for (const provider of providers) {
           const before = this.availability.get(provider);
-          const after = quotas.some(([account, quota]) => account.provider === provider && quotaAvailable(provider, quota));
+          // A cached success from before the failure is not recovery evidence.
+          const since = this.blockedAt.get(provider) ?? -Infinity;
+          const after = quotas.some(([account, quota]) => account.provider === provider &&
+            Date.parse(quota.checkedAt) > since && quotaAvailable(provider, quota));
+          if (after) this.blockedAt.delete(provider);
           this.availability.set(provider, after);
           if (after && (before === false || before === undefined)) this.onQuotaRecovered?.(provider);
         }

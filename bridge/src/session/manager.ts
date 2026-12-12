@@ -1,3 +1,9 @@
+import { TurnControl } from "./turn-control.js";
+import { ClientRegistry } from "./clients.js";
+import { QuotaRecovery, quotaError, cpaProvider } from "./quota.js";
+import { Permissions, type PendingRequest } from "./permissions.js";
+import { highEffort, providerFailure, RuntimeDenied, type Policy } from "../runtime/budget.js";
+import { RunContext } from "../runtime/context.js";
 import { RunLedger } from "../runtime/runs.js";
 import { extId, parseExtId } from "./identity.js";
 export { extId, parseExtId } from "./identity.js";
@@ -55,6 +61,7 @@ export interface ClientHandle {
   activeSessionId?: string;
   /** The app reports the chat on screen reliably and can show `_codeaw/notify`. */
   notices?: boolean;
+  inbox?: boolean;
   /** Sends a notification; calls are delivered in order. */
   notify(method: string, params: unknown): Promise<void>;
   /** Sends a request after everything queued before it; resolves with the client's answer. */
@@ -63,7 +70,11 @@ export interface ClientHandle {
   flush(): Promise<void>;
 }
 
-interface Turn {
+export interface Turn {
+  control?: TurnControl;
+  dispatched?: boolean;
+  tools?: Set<string>;
+  operations?: Map<string, string>;
   runId?: string;
   cancelled?: boolean;
   delegation?: { source: string; permissions: DelegatedPermissions };
@@ -87,25 +98,7 @@ interface QueuedPrompt {
   reject: (e: unknown) => void;
 }
 
-interface PendingRequest {
-  id: string;
-  kind: "permission" | "elicitation";
-  method: string;
-  params: Record<string, any>;
-  cancelValue: unknown;
-  settled: boolean;
-  resolve: (value: any) => void;
-  dispatched: Map<string, AbortController>;
-  title?: string;
-  resolvedOnDesktop?: boolean;
-  turn?: Turn;
-  interaction?: boolean;
-  reviewable?: boolean;
-  reported?: acp.ToolCall;
-  removeAbort?: () => void;
-}
-
-class BridgeSession {
+export class BridgeSession {
   readonly work = new WorkTracker();
   workTimer?: NodeJS.Timeout;
   completedTurn?: CompletedTurn;
@@ -157,6 +150,7 @@ class BridgeSession {
 }
 
 export interface ManagerOptions {
+  runtime?: Policy;
   idleSessionCloseMs: number;
   idleAgentStopMs: number;
   hostName: string;
@@ -240,34 +234,10 @@ function modeOf(meta: SessionMeta): string | undefined {
   return meta.modes?.currentModeId ?? undefined;
 }
 
-function quotaError(message: string): boolean {
-  return /quota|rate[ -]?limit|429|too many requests|resource exhausted|insufficient (?:credit|quota)|usage limit|capacity|配額|額度|限流|用量|超過上限/i.test(message);
-}
-
-function cpaProvider(meta: SessionMeta): string | undefined {
-  // The companion talks to its own gateway; its limits say nothing about the user's agents.
-  if (meta.agentId === "companion") return undefined;
-  switch (meta.agentId.toLowerCase()) {
-    case "codex": case "codex-acp": return "codex";
-    case "claude": case "claude-acp": case "claude-code": return "claude";
-    case "antigravity": case "antigravity-acp": case "agy": return "antigravity";
-    case "grok": return "grok";
-  }
-  const option = meta.configOptions?.find((item: any) => item.category === "model" || item.id === "model");
-  const model = `${(option as any)?.currentValue ?? ""} ${(option as any)?.currentLabel ?? ""}`.toLowerCase();
-  if (/gpt|codex|chatgpt|(?:^|[^a-z])o[1-9](?:[^a-z]|$)/.test(model)) return "codex";
-  if (/claude/.test(model)) return "claude";
-  if (/gemini/.test(model)) return "antigravity";
-  if (/grok/.test(model)) return "grok";
-  return undefined;
-}
-
 export class SessionManager implements AgentHandlers, McpHost {
   private readonly sessions = new Map<string, BridgeSession>();
   private readonly deleting = new Set<string>();
-  private readonly clients = new Set<ClientHandle>();
-  private readonly attachedTo = new Map<ClientHandle, Set<BridgeSession>>();
-  private readonly history = new Map<ClientHandle, Map<string, HistoryOptions>>();
+  private readonly clients = new ClientRegistry();
   private readonly importing = new Map<string, Promise<BridgeSession>>();
   private readonly rebuilding = new Map<string, Promise<BridgeSession>>();
   /** The transcript line each chat was last brought up to date with. */
@@ -276,6 +246,7 @@ export class SessionManager implements AgentHandlers, McpHost {
   private readonly nativeInfo = new Map<string, acp.SessionInfo>();
   private readonly forking = new Map<string, Promise<Record<string, unknown>>>();
   private readonly quotaContinuations = new Map<string, Promise<void>>();
+  private readonly recovery = new QuotaRecovery();
   private readonly quotaAvailable = new Set<string>();
   private readonly native = new NativeActivity();
   /** Activity times recovered from logs saved before `activityAt` existed; null = none found. */
@@ -303,13 +274,16 @@ export class SessionManager implements AgentHandlers, McpHost {
   notifyAckMs = 5000;
   private readonly autoAccept: AutoAcceptStore;
   private readonly runs: RunLedger;
+  private readonly permissions: Permissions;
 
   constructor(
     private readonly registry: AgentRegistry,
     private readonly store: SessionStore,
     private readonly opts: ManagerOptions,
   ) {
-    this.runs = new RunLedger(store.dataDir);
+    this.runs = new RunLedger(store.dataDir, opts.runtime);
+    this.permissions = new Permissions(this.runs.controls, (s,e) => this.appendEvent(s,e), s => this.emitState(s),
+      () => this.inboxChanged(), (s,title,relevant) => this.push(s, "permission", title, relevant));
     this.autoAccept = opts.autoAccept ?? new AutoAcceptStore();
   }
 
@@ -321,6 +295,41 @@ export class SessionManager implements AgentHandlers, McpHost {
       this.followTimer = setInterval(() => void this.follow(), followMs);
       this.followTimer.unref();
     }
+  }
+
+  companionContext(sessionId: string, runId: string): RunContext {
+    const s = this.sessions.get(sessionId);
+    if (!runId || s?.turn?.runId !== runId || s.turn.cancelled || s.meta.agentId !== "companion") {
+      throw new RuntimeDenied("No matching Companion run");
+    }
+    return new RunContext(this.runs, sessionId, runId);
+  }
+
+  private inboxChanged(): void {
+    for (const c of this.clients) if (c.inbox) void c.notify("_codeaw/inbox/changed", {});
+  }
+
+  inbox() { return this.recorded(this.runs.controls.inbox()); }
+
+  respond(c: ClientHandle, params: Record<string, unknown>) {
+    return this.permissions.respond(this.requireLoaded(params.sessionId), c, params);
+  }
+
+  reconcile(params: Record<string, unknown>) {
+    const { sessionId, operationId, revision } = params;
+    if (typeof sessionId !== "string" || typeof operationId !== "string" || typeof revision !== "number" ||
+        !this.runs.controls.reconcile(sessionId, operationId, revision)) {
+      throw acp.RequestError.invalidRequest(undefined, "Invalid or stale operation");
+    }
+    this.inboxChanged();
+    return { reconciled: true };
+  }
+
+  runDetails(params: Record<string, unknown>) {
+    const s = this.requireLoaded(params.sessionId);
+    const run = typeof params.runId === "string" && this.runs.get(params.runId);
+    if (!run || run.sessionId !== s.id) throw acp.RequestError.invalidParams(undefined, "Unknown run");
+    return { run, receipts: this.recorded(this.runs.controls.receipts(s.id, run.runId)), budget: this.runs.budget(run.runId) };
   }
 
   private requireRuntime(): void {
@@ -360,7 +369,11 @@ export class SessionManager implements AgentHandlers, McpHost {
   }
 
   /** Called by the bridge-owned CPA watcher whenever a provider recovers. */
-  async continueQuotaBlocked(provider: string): Promise<void> {
+  continueQuotaBlocked(provider: string): Promise<void> {
+    return this.recovery.run(provider, () => this.recoverProvider(provider));
+  }
+
+  private async recoverProvider(provider: string): Promise<void> {
     if (this.shuttingDown) return;
     this.quotaAvailable.add(provider);
     const metas = new Map<string, SessionMeta>();
@@ -377,6 +390,7 @@ export class SessionManager implements AgentHandlers, McpHost {
       const operation = this.autoContinue(s).finally(() => this.quotaContinuations.delete(s.id));
       this.quotaContinuations.set(s.id, operation);
       await operation;
+      if (!this.quotaAvailable.has(provider) || this.shuttingDown) break;
     }
     if (!found) this.quotaAvailable.delete(provider);
   }
@@ -434,6 +448,8 @@ export class SessionManager implements AgentHandlers, McpHost {
       this.saveMeta(s, true);
       return;
     }
+    if (previous && (previous.kind === "delegated" || previous.kind === "scheduled" || previous.kind === "observed" ||
+        this.runs.controls.uncertain(previous.runId) !== false || cpaProvider(s.meta) !== blocked.provider)) return;
     const runId = previous?.runId ?? this.runs.create(s.meta, promptId, "background");
     if (!runId) return;
     s.meta.quotaBlocked = undefined;
@@ -453,6 +469,8 @@ export class SessionManager implements AgentHandlers, McpHost {
     if (this.followTimer) clearInterval(this.followTimer);
     for (const s of this.sessions.values()) {
       if (s.workTimer) clearTimeout(s.workTimer);
+      s.turn?.control?.close();
+      for (const pr of [...s.pending.values()]) this.permissions.settle(s, pr, pr.cancelValue, undefined);
       if (s.turn?.autonomous) {
         s.turn.autonomous.reject(new Error("Bridge stopped"));
         s.turn = undefined;
@@ -476,21 +494,10 @@ export class SessionManager implements AgentHandlers, McpHost {
 
   addClient(c: ClientHandle): void {
     this.clients.add(c);
-    this.attachedTo.set(c, new Set());
   }
 
   removeClient(c: ClientHandle): void {
-    this.clients.delete(c);
-    for (const s of this.attachedTo.get(c) ?? []) {
-      s.subscribers.delete(c);
-      s.lastActivity = Date.now();
-      for (const pr of s.pending.values()) {
-        pr.dispatched.get(c.id)?.abort();
-        pr.dispatched.delete(c.id);
-      }
-    }
-    this.attachedTo.delete(c);
-    this.history.delete(c);
+    this.clients.remove(c);
     // Anything still waiting for an answer now may need a push.
     if (this.clients.size === 0) {
       for (const s of this.sessions.values()) {
@@ -499,24 +506,13 @@ export class SessionManager implements AgentHandlers, McpHost {
     }
   }
 
-  /** Stops pushing a session's updates to this client (it closed the screen). */
   detach(c: ClientHandle, sessionId: unknown): void {
     const s = typeof sessionId === "string" ? this.sessions.get(sessionId) : undefined;
-    if (!s) return;
-    s.subscribers.delete(c);
-    this.attachedTo.get(c)?.delete(s);
-    this.history.get(c)?.delete(s.id);
-    for (const pr of s.pending.values()) {
-      pr.dispatched.get(c.id)?.abort();
-      pr.dispatched.delete(c.id);
-    }
-    s.lastActivity = Date.now();
+    if (s) this.clients.detach(c, s);
   }
 
-  setClientState(c: ClientHandle, params: { foreground?: unknown; activeSessionId?: unknown; notices?: unknown }): void {
-    if (typeof params.foreground === "boolean") c.foreground = params.foreground;
-    c.activeSessionId = typeof params.activeSessionId === "string" ? params.activeSessionId : undefined;
-    c.notices = params.notices === true;
+  setClientState(c: ClientHandle, params: Parameters<ClientRegistry["setClientState"]>[1]) {
+    this.clients.setClientState(c, params);
   }
 
   initializeResponse(): acp.InitializeResponse {
@@ -531,7 +527,7 @@ export class SessionManager implements AgentHandlers, McpHost {
       agentInfo: { name: "codeaw-bridge", title: "codeaw", version: VERSION },
       authMethods: [],
       _meta: { codeaw: { version: 1, host: this.opts.hostName, agents: this.registry.describe(), projectless: true, editPrompts: true, fileArchives: true,
-        runEvents: this.runs.available ? 1 : false,
+        runEvents: this.runs.available ? 1 : false, inbox: this.runs.available, managedQuota: true,
         autoAccept: this.autoAcceptState(),
         ...(this.mcp ? { agentTools: this.mcp.toolNames } : {}) } },
     };
@@ -593,7 +589,7 @@ export class SessionManager implements AgentHandlers, McpHost {
       if (pr.settled || pr.kind !== "permission" || pr.interaction || !pr.reviewable) continue;
       const option = autoAcceptOption(mode, pr.params as acp.RequestPermissionRequest, pr.reported);
       if (option) {
-        this.settle(s, pr, { outcome: { outcome: "selected", optionId: option.optionId } }, undefined, "Bridge 自動接受");
+        this.permissions.settle(s, pr, { outcome: { outcome: "selected", optionId: option.optionId } }, undefined, "Bridge 自動接受");
       }
     }
   }
@@ -837,7 +833,7 @@ export class SessionManager implements AgentHandlers, McpHost {
       return fresh;
     } finally {
       for (const c of subscribers) {
-        if (!this.attachedTo.has(c)) continue; // disconnected meanwhile
+        if (!this.clients.attachedTo.has(c)) continue; // disconnected meanwhile
         // After a failed import they keep what they show; their next open imports again.
         if (fresh) await this.attach(c, fresh, { mode: "full", complete: true });
         else s.subscribers.add(c);
@@ -890,6 +886,14 @@ export class SessionManager implements AgentHandlers, McpHost {
     if (s.meta.connection === "desktop" || !this.registry.has(s.meta.agentId) || !this.givesTools(this.registry.get(s.meta.agentId))) {
       throw new ToolError("This chat cannot use conversation tools");
     }
+    if (writing && !s.turn) {
+      // An idle legacy tool connection cannot act for a finished worker.
+      const latest = this.runs.list(s.id)?.runs[0];
+      if (latest?.kind === "delegated" || latest?.state === "paused" || latest?.state === "cancelled" || latest?.state === "interrupted") {
+        throw new ToolError("Start a new source turn before delegating");
+      }
+    }
+    if (writing && s.turn?.cancelled) throw new ToolError("The source turn is stopping");
     if (writing && s.turn?.delegation) throw new ToolError("A delegated turn cannot start another conversation or turn");
     return s;
   }
@@ -980,10 +984,16 @@ export class SessionManager implements AgentHandlers, McpHost {
       await this.confirmMcpAction(parent, `${permissions === "review" ? "讓主 Agent 逐筆審查工具" : "自動允許工具請求（不解除沙箱）"}，只限一回合`, `目標：${targetName.slice(0, 100)}（${chat.id}）\n\n${message}`);
     }
     await this.ensureActive(chat);
-    if (check() !== chat || (permissions !== "user" && (parent.turn !== parentTurn || parentTurn?.cancelled))) throw new ToolError("The authorized turn is no longer active");
+    if (check() !== chat || parent.turn !== parentTurn || parentTurn?.cancelled) throw new ToolError("The authorized turn is no longer active");
     const blocks: acp.ContentBlock[] = [{ type: "text", text: message }];
     const promptId = crypto.randomUUID();
-    const runId = this.recorded(this.runs.create(chat.meta, promptId, "delegated", { parentRunId: parentTurn?.runId }));
+    let runId: string;
+    try {
+      runId = this.recorded(this.runs.create(chat.meta, promptId, "delegated", { parentRunId: parentTurn?.runId }, highEffort(chat.meta), source));
+    } catch (error) {
+      if (error instanceof RuntimeDenied) throw new ToolError(error.message);
+      throw error;
+    }
     this.supersedeQuota(chat);
     this.logUserMessage(chat, blocks, promptId, { sourceSessionId: source, delegatedPermissions: permissions });
     this.receipt(chat, promptId, "received");
@@ -991,10 +1001,16 @@ export class SessionManager implements AgentHandlers, McpHost {
     // runTurn owns the work, broadcasts real approvals and logs the result even if the caller disconnects.
     void this.runTurn(chat, runId, promptId, blocks, { source, permissions }).catch(() => undefined);
     this.showCard(source, { kind: "conversation", sessionId: chat.id, title: chat.meta.title ?? chat.meta.agentId });
-    return { sessionId: chat.id, promptId, cursor, permissions, state: chat.state };
+    return { sessionId: chat.id, runId, promptId, cursor, permissions, state: chat.state, budget: this.runs.budget(runId) };
   }
 
-  mcpFollowConversation(source: string, target: string, cursor?: string) {
+  async mcpFollowConversation(source: string, target: string, cursor?: string, waitMs = 0) {
+    const initial = this.conversationTarget(this.conversationSource(source), target);
+    const active = initial.turn;
+    if (waitMs && active?.delegation?.source === source && initial.state === "running") {
+      // The provider's terminal callback wakes the caller; never start a new model turn to poll.
+      await active.control?.wait(waitMs);
+    }
     const chat = this.conversationTarget(this.conversationSource(source), target);
     const turn = chat.turn;
     const permissions = turn && !turn.cancelled && turn.delegation?.source === source && turn.delegation.permissions === "review"
@@ -1017,7 +1033,7 @@ export class SessionManager implements AgentHandlers, McpHost {
     }
     const option = (pr.params.options as acp.PermissionOption[]).find(o => o.kind === (decision === "allow" ? "allow_once" : "reject_once"));
     if (!option) throw new ToolError("The target did not offer this one-time option; let the user decide in Codeaw");
-    this.settle(chat, pr, { outcome: { outcome: "selected", optionId: option.optionId } }, undefined, "主 Agent");
+    this.permissions.settle(chat, pr, { outcome: { outcome: "selected", optionId: option.optionId } }, undefined, "主 Agent");
     return { requestId, decision };
   }
 
@@ -1035,7 +1051,7 @@ export class SessionManager implements AgentHandlers, McpHost {
       { optionId: "confirm", kind: "allow_once", name: "確認這次授權" },
       { optionId: "reject", kind: "reject_once", name: "拒絕" },
     ];
-    const { outcome } = await this.openRequest<acp.RequestPermissionResponse>(s, {
+    const { outcome } = await this.permissions.open<acp.RequestPermissionResponse>(s, {
       kind: "permission", method: "session/request_permission", params: { sessionId: s.id, toolCall, options },
       cancelValue: { outcome: { outcome: "cancelled" } }, event: requestId => ({ type: "permission_request", requestId, toolCall, options }),
       signal: AbortSignal.timeout(120_000), interaction: true,
@@ -1054,7 +1070,7 @@ export class SessionManager implements AgentHandlers, McpHost {
         ? { type: "string" as const, title: "回答", enum: choices }
         : { type: "string" as const, title: "回答", minLength: 1, maxLength: 2000 } }, required: ["answer"] },
     };
-    const answer = await this.openRequest<acp.CreateElicitationResponse>(s, {
+    const answer = await this.permissions.open<acp.CreateElicitationResponse>(s, {
       kind: "elicitation", method: "elicitation/create", params: request, cancelValue: { action: "cancel" },
       event: requestId => ({ type: "elicitation_request", requestId, request }), title: question,
       signal: AbortSignal.timeout(120_000), interaction: true,
@@ -1213,6 +1229,15 @@ export class SessionManager implements AgentHandlers, McpHost {
     }
     if (s.suppressUpdates) return;
     this.observeAutonomousTurn(s, params.update);
+    const tool = params.update;
+    if (!s.replaying && s.meta.connection !== "desktop" && s.turn?.runId && !s.turn.autonomous && agentId !== "companion" &&
+        (tool.sessionUpdate === "tool_call" || tool.sessionUpdate === "tool_call_update") && !parentToolCallId(tool)) {
+      if (tool.sessionUpdate === "tool_call") this.countProviderTool(s, tool.toolCallId);
+      const operation = s.turn?.operations?.get(tool.toolCallId);
+      if (operation && (tool.status === "completed" || tool.status === "failed")) {
+        this.runs.controls.finish(operation, tool.status === "completed" ? "confirmed" : "failed");
+      }
+    }
     if (s.meta.connection !== "desktop" && s.turn && !s.turn.autonomous && ["agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update"].includes(params.update.sessionUpdate)) {
       this.receipt(s, s.turn.promptId, "read");
     }
@@ -1433,6 +1458,19 @@ export class SessionManager implements AgentHandlers, McpHost {
     if (update.sessionUpdate === "session_info_update") this.activity(s);
   }
 
+  private countProviderTool(s: BridgeSession, id: string): boolean {
+    const turn = s.turn;
+    if (!turn?.runId || turn.autonomous) return true;
+    const seen = turn.tools ??= new Set();
+    if (seen.has(id)) return !turn.cancelled;
+    seen.add(id);
+    try { this.runs.consume(turn.runId, "tools"); return true; }
+    catch {
+      void this.stopTurn(s, turn).catch(() => log.warn("Tool budget stop not confirmed"));
+      return false;
+    }
+  }
+
   async onPermission(agentId: string, params: acp.RequestPermissionRequest, signal: AbortSignal): Promise<acp.RequestPermissionResponse> {
     const s = this.sessions.get(extId(agentId, params.sessionId));
     if (!s) return { outcome: { outcome: "cancelled" } };
@@ -1445,6 +1483,7 @@ export class SessionManager implements AgentHandlers, McpHost {
     // Companion policy has already decided a human must answer this request.
     // Never infer consent from a tool title, a delegation or generic auto-accept.
     const companion = this.registry.get(agentId).config.transport === "companion";
+    if (!companion && !this.countProviderTool(s, id)) return { outcome: { outcome: "cancelled" } };
     if (!companion && this.mcp && isOwnToolCall(params.toolCall, reported)) {
       const allow = allowOnce ?? params.options.find(o => o.kind === "allow_always");
       if (allow) return { outcome: { outcome: "selected", optionId: allow.optionId } };
@@ -1457,7 +1496,7 @@ export class SessionManager implements AgentHandlers, McpHost {
     const bridgeAuto = !delegatedAuto && reviewable ? autoAcceptOption(this.effectiveAutoAccept(s), params, reported) : undefined;
     const auto = delegatedAuto ?? bridgeAuto;
     const autoBy = delegatedAuto ? "本回合自動批准" : bridgeAuto ? "Bridge 自動接受" : undefined;
-    return this.openRequest(s, {
+    return this.permissions.open(s, {
       kind: "permission",
       method: "session/request_permission",
       params: { ...params, sessionId: s.id, toolCall },
@@ -1477,7 +1516,7 @@ export class SessionManager implements AgentHandlers, McpHost {
     const s = backendSession ? this.sessions.get(extId(agentId, backendSession)) : undefined;
     if (!s) return { action: "decline" } as acp.CreateElicitationResponse;
     if (s.turn && !s.turn.autonomous) this.receipt(s, s.turn.promptId, "read");
-    return this.openRequest(s, {
+    return this.permissions.open(s, {
       kind: "elicitation",
       method: "elicitation/create",
       params: { ...params, sessionId: s.id },
@@ -1493,7 +1532,7 @@ export class SessionManager implements AgentHandlers, McpHost {
       if (s.meta.connection === "desktop") continue;
       if (s.meta.agentId !== agentId || s.backendGen !== generation) continue;
       s.backendGen = 0;
-      for (const pr of [...s.pending.values()]) this.settle(s, pr, pr.cancelValue, undefined);
+      for (const pr of [...s.pending.values()]) this.permissions.settle(s, pr, pr.cancelValue, undefined);
       const queued = s.queue.splice(0);
       for (const q of queued) {
         this.runs.transition(q.runId, "cancelled");
@@ -1506,97 +1545,6 @@ export class SessionManager implements AgentHandlers, McpHost {
   }
 
   // ───────────────────────────── permission / elicitation ─────────────────────────────
-
-  private openRequest<T>(
-    s: BridgeSession,
-    spec: {
-      kind: PendingRequest["kind"];
-      method: string;
-      params: Record<string, any>;
-      cancelValue: unknown;
-      event: (requestId: string) => CodeawEvent;
-      title?: string;
-      signal: AbortSignal;
-      interaction?: boolean;
-      autoAllow?: string;
-      autoAllowBy?: string;
-      reviewable?: boolean;
-      reported?: acp.ToolCall;
-    },
-  ): Promise<T> {
-    return new Promise<T>((resolve) => {
-      const pr: PendingRequest = {
-        id: "r_" + crypto.randomBytes(6).toString("hex"),
-        kind: spec.kind,
-        method: spec.method,
-        params: spec.params,
-        cancelValue: spec.cancelValue,
-        settled: false,
-        resolve,
-        dispatched: new Map(),
-        title: spec.title,
-        turn: s.turn,
-        interaction: spec.interaction,
-        reviewable: spec.reviewable,
-        reported: spec.reported,
-      };
-      s.pending.set(pr.id, pr);
-      this.appendEvent(s, spec.event(pr.id));
-      if (spec.autoAllow !== undefined && !spec.signal.aborted) {
-        this.settle(s, pr, { outcome: { outcome: "selected", optionId: spec.autoAllow } }, undefined, spec.autoAllowBy ?? "本回合自動批准");
-        return;
-      }
-      this.emitState(s);
-      for (const c of s.subscribers) this.dispatch(s, pr, c);
-      const cancelled = () => {
-        pr.resolvedOnDesktop = spec.signal.reason === "desktop-resolved";
-        this.settle(s, pr, pr.cancelValue, undefined);
-      };
-      if (spec.signal.aborted) cancelled();
-      else {
-        spec.signal.addEventListener("abort", cancelled, { once: true });
-        pr.removeAbort = () => spec.signal.removeEventListener("abort", cancelled);
-      }
-      this.push(s, "permission", spec.title, () => !pr.settled);
-    });
-  }
-
-  private dispatch(s: BridgeSession, pr: PendingRequest, c: ClientHandle): void {
-    if (pr.settled || pr.dispatched.has(c.id)) return;
-    const ac = new AbortController();
-    pr.dispatched.set(c.id, ac);
-    const params = withCodeawMeta(pr.params as any, { requestId: pr.id });
-    c.request<any>(pr.method, params, ac.signal).then(
-      (answer) => {
-        if (ac.signal.aborted || pr.settled) return;
-        this.settle(s, pr, answer, c);
-      },
-      () => {
-        // client disconnected or the request was withdrawn
-        pr.dispatched.delete(c.id);
-      },
-    );
-  }
-
-  private settle(s: BridgeSession, pr: PendingRequest, answer: any, by: ClientHandle | undefined, reviewedBy?: string): void {
-    if (pr.settled) return;
-    pr.settled = true;
-    pr.removeAbort?.();
-    s.pending.delete(pr.id);
-    for (const [clientId, ac] of pr.dispatched) if (clientId !== by?.id) ac.abort();
-    pr.dispatched.clear();
-    if (pr.kind === "permission") {
-      const outcome = answer?.outcome ?? { outcome: "cancelled" };
-      const option = (pr.params.options as acp.PermissionOption[] | undefined)?.find((o) => o.optionId === outcome.optionId);
-      this.appendEvent(s, { type: "permission_resolved", requestId: pr.id, outcome, optionName: pr.resolvedOnDesktop ? "已在桌面處理" : option?.name, by: pr.resolvedOnDesktop ? "桌面" : reviewedBy ?? by?.deviceName });
-      pr.resolve({ outcome });
-    } else {
-      const action = typeof answer?.action === "string" ? answer.action : "cancel";
-      this.appendEvent(s, { type: "elicitation_resolved", requestId: pr.id, action, by: by?.deviceName });
-      pr.resolve(answer?.action ? answer : { action: "cancel" });
-    }
-    this.emitState(s);
-  }
 
   // ───────────────────────────── log & broadcast ─────────────────────────────
 
@@ -1695,12 +1643,12 @@ export class SessionManager implements AgentHandlers, McpHost {
   }
 
   private historyEntry(c: ClientHandle, s: BridgeSession, entry: LogEntry): LogEntry {
-    return projectEntry(entry, this.history.get(c)?.get(s.id));
+    return projectEntry(entry, this.clients.history.get(c)?.get(s.id));
   }
 
   /** Clients that negotiated paging get the newest part of a full replay first. */
   private replayPage(c: ClientHandle, s: BridgeSession, groups: CompactGroup[]): HistoryPage {
-    const options = this.history.get(c)?.get(s.id);
+    const options = this.clients.history.get(c)?.get(s.id);
     return options?.pageBytes ? tailPage(groups, { ...options, pageBytes: options.pageBytes }) : { entries: groups.flatMap((g) => g.entries) };
   }
 
@@ -1714,7 +1662,7 @@ export class SessionManager implements AgentHandlers, McpHost {
     if (!s.subscribers.has(c)) throw acp.RequestError.invalidParams(undefined, "Load the session before paging its history");
     const before = params.before;
     if (typeof before !== "number" || !Number.isInteger(before) || before < 1) throw acp.RequestError.invalidParams(undefined, "before is required");
-    const options = this.history.get(c)?.get(s.id);
+    const options = this.clients.history.get(c)?.get(s.id);
     const pageBytes = historyOptions({ pageBytes: params.pageBytes })?.pageBytes ?? options?.pageBytes ?? DEFAULT_PAGE_BYTES;
     const page = olderPage(compactGroups(this.ensureEntries(s)), before, { ...options, pageBytes });
     void c.notify("_codeaw/history/page", {
@@ -1741,6 +1689,7 @@ export class SessionManager implements AgentHandlers, McpHost {
 
   private emitState(s: BridgeSession, stopReason?: string, completedTurn?: CompletedTurn): void {
     const state = s.state;
+    if (state === "requires_action") s.turn?.control?.wake();
     const runId = s.turn?.runId ?? s.observedDesktopRun;
     if (runId && state !== s.emitted?.state) {
       const blocking = [...s.pending.values()].find(p => codeawMeta(p.params).async !== true);
@@ -1756,6 +1705,7 @@ export class SessionManager implements AgentHandlers, McpHost {
     if (state === "idle") s.stopReason = stopReason;
     this.appendEvent(s, {
       type: "state", state, queued,
+      ...(!s.turn?.autonomous && s.turn?.runId ? { runId: s.turn.runId } : {}),
       ...(s.desktop?.connected && s.desktop.turnId ? { turnStartedAt: s.desktop.startedAt, turnPromptId: s.desktop.turnId } : s.turn ? { turnStartedAt: s.turn.startedAt, turnPromptId: s.turn.promptId } : {}),
       ...(s.meta.connection === "desktop" ? { connection: "desktop", desktopConnected: desktopConnected === true } : {}),
       ...(completedTurn ? { completedTurn } : {}),
@@ -1951,6 +1901,7 @@ export class SessionManager implements AgentHandlers, McpHost {
           epoch: s.meta.epoch,
           state: s.state,
           queued: s.queue.length,
+          ...(!s.turn?.autonomous && s.turn?.runId ? { runId: s.turn.runId } : {}),
           ...(s.desktop?.connected && s.desktop.turnId ? { turnStartedAt: s.desktop.startedAt, turnPromptId: s.desktop.turnId } : s.turn ? { turnStartedAt: s.turn.startedAt, turnPromptId: s.turn.promptId } : {}),
           ...(s.meta.connection === "desktop" ? { connection: "desktop", desktopConnected: s.desktop?.connected === true } : {}),
           title: s.meta.title,
@@ -2172,7 +2123,7 @@ export class SessionManager implements AgentHandlers, McpHost {
   private attach(c: ClientHandle, s: BridgeSession, replay?: { mode: "full"; complete?: boolean } | { mode: "delta"; afterSeq: number }): Promise<void> {
     const entries = this.ensureEntries(s);
     s.subscribers.add(c);
-    this.attachedTo.get(c)?.add(s);
+    this.clients.attachedTo.get(c)?.add(s);
     s.lastActivity = Date.now();
     if (replay) {
       const page = replay.mode === "delta" ? { entries: entries.filter((e) => e.seq > replay.afterSeq) } : this.replayPage(c, s, compactGroups(entries));
@@ -2184,7 +2135,7 @@ export class SessionManager implements AgentHandlers, McpHost {
     }
     // Open requests go out after the response to load/resume (and after the replay).
     setImmediate(() => {
-      for (const pr of s.pending.values()) this.dispatch(s, pr, c);
+      for (const pr of s.pending.values()) this.permissions.dispatch(s, pr, c);
     });
     return c.flush();
   }
@@ -2276,8 +2227,8 @@ export class SessionManager implements AgentHandlers, McpHost {
   async loadSession(c: ClientHandle, params: acp.LoadSessionRequest): Promise<acp.LoadSessionResponse> {
     const s = await this.sessionForAttach(params.sessionId, params.cwd);
     const m = codeawMeta(params as any);
-    let history = this.history.get(c);
-    if (!history) this.history.set(c, history = new Map());
+    let history = this.clients.history.get(c);
+    if (!history) this.clients.history.set(c, history = new Map());
     const options = historyOptions(m);
     if (options) history.set(s.id, options); else history.delete(s.id);
     const delta =
@@ -2480,7 +2431,8 @@ export class SessionManager implements AgentHandlers, McpHost {
       rejectDone = rej;
     });
     done.catch(() => undefined);
-    const turn: Turn = { runId, promptId, startedAt: Date.now(), done, delegation };
+    const control = new TurnControl();
+    const turn: Turn = { runId, promptId, startedAt: Date.now(), done, delegation, control };
     s.turn = turn;
     s.work.reset();
     s.completedTurn = undefined;
@@ -2491,15 +2443,29 @@ export class SessionManager implements AgentHandlers, McpHost {
       let error: unknown;
       try {
         this.recorded(this.runs.start(runId, promptId, retryOf));
+        const { deadline } = this.recorded(this.runs.budget(runId));
+        control.arm(Number(deadline), () => {
+          if (s.turn !== turn) return;
+          void this.cancelRun({ sessionId: s.id, runId }).catch(() => log.warn("Provider did not confirm timeout cancellation"));
+        });
         const agent = await this.activeForSend(s);
         this.requireRuntime();
         if (turn.cancelled) result = { stopReason: "cancelled" };
-        else result = await agent.request<acp.PromptResponse>("session/prompt", { sessionId: s.meta.backendId, prompt: this.withImageData(blocks), _meta: { codeaw: { ...promptMeta, promptId } } });
+        else {
+          const native = agent.config.transport === "companion";
+          if (!native) this.runs.consume(runId, "models");
+          turn.dispatched = true;
+          result = await agent.request<acp.PromptResponse>("session/prompt", { sessionId: s.meta.backendId, prompt: this.withImageData(blocks),
+            _meta: { codeaw: { ...promptMeta, promptId, ...(native ? { runId } : {}) } } });
+          if (!native) this.runs.report(runId, result.usage?.totalTokens);
+        }
       } catch (err) {
         error = err;
       }
+      if (error && turn.dispatched && s.meta.agentId !== "companion") this.runs.report(runId);
+      control.close();
       const completedTurn = { promptId: turn.promptId, startedAt: turn.startedAt, endedAt: Date.now() };
-      for (const pr of [...s.pending.values()]) if (pr.turn === turn && pr.interaction) this.settle(s, pr, pr.cancelValue, undefined);
+      for (const pr of [...s.pending.values()]) if (pr.turn === turn && codeawMeta(pr.params).async !== true) this.permissions.settle(s, pr, pr.cancelValue, undefined);
       s.turn = undefined;
       if (this.shuttingDown) { rejectDone(toRequestError(error ?? new Error("Bridge stopped"))); return; }
       if (result) {
@@ -2508,7 +2474,7 @@ export class SessionManager implements AgentHandlers, McpHost {
         const silent = codeawMeta(result as any).silent === true;
         const blocked = codeawMeta(result as any).blocked === true;
         const state = result.stopReason === "cancelled" ? "cancelled" : blocked ? "failed" : "completed";
-        this.runs.transition(runId, state, blocked ? "blocked" : undefined, silent && state === "completed");
+        this.runs.transition(runId, state, control.timedOut ? "timeout" : blocked ? "blocked" : undefined, silent && state === "completed");
         if (silent) this.appendEvent(s, { type: "wakeup_silent", promptId });
         this.emitState(s, result.stopReason, completedTurn);
         if (!silent) this.push(s, "turn_end", undefined, () => !s.turn);
@@ -2526,12 +2492,19 @@ export class SessionManager implements AgentHandlers, McpHost {
           this.saveMeta(s, true);
         }
         if (s.meta.quotaBlocked?.promptId === promptId) this.runs.transition(runId, "paused", "quota");
-        else this.runs.transition(runId, "failed");
+        else this.runs.transition(runId, "failed", control.timedOut ? "timeout" : error instanceof RuntimeDenied ? "budget" : providerFailure(message));
         this.appendEvent(s, { type: "error", message, code: e.code });
         this.emitState(s, "error", completedTurn);
         this.push(s, "error", message, () => true);
         rejectDone(e);
       }
+      if (delegation) {
+        const run = this.runs.get(runId);
+        for (const client of this.clients) if (client.inbox) void client.notify("_codeaw/runs/child", {
+          sessionId: delegation.source, childSessionId: s.id, runId, parentRunId: run?.parentRunId, state: run?.state,
+        });
+      }
+      if (this.runs.controls.uncertain(runId)) this.inboxChanged();
       this.startNext(s);
       // A turn that failed may still have written the message it was given.
       if (!s.turn) void this.handBack(s);
@@ -2755,20 +2728,48 @@ export class SessionManager implements AgentHandlers, McpHost {
     });
   }
 
+  async cancelRun(params: Record<string, unknown>) {
+    const { sessionId, runId } = params;
+    const run = typeof runId === "string" && this.runs.get(runId);
+    if (!run || run.sessionId !== sessionId || run.kind === "observed") throw acp.RequestError.invalidRequest(undefined, "Not a managed run in this session");
+    // Mark the root before the first await. A racing delegation cannot reserve a slot afterwards.
+    const tree = this.recorded(this.runs.cancelTree(run.runId));
+    await Promise.all(tree.map(async item => {
+      const s = this.sessions.get(item.sessionId) ?? this.fromDisk(item.sessionId);
+      if (!s) return;
+      if (s.turn?.runId === item.runId) return this.stopTurn(s, s.turn);
+      const queued = s.queue.find(q => q.runId === item.runId);
+      if (queued) this.removePrompt({ sessionId: s.id, promptId: queued.promptId });
+      if (item.state === "paused") {
+        this.runs.transition(item.runId, "cancelled");
+        if (s.meta.quotaBlocked?.promptId === item.promptId) {
+          s.meta.quotaBlocked = undefined;
+          this.saveMeta(s, true);
+        }
+      }
+    }));
+    return { runId, state: this.runs.get(run.runId)?.state };
+  }
+
   async cancel(_c: ClientHandle, params: acp.CancelNotification): Promise<void> {
     const s = this.sessions.get(params.sessionId);
     if (!s) return;
-    const turn = s.turn;
-    if (turn) turn.cancelled = true;
-    this.runs.transition(turn?.runId ?? s.observedDesktopRun, "cancelling");
-    for (const pr of [...s.pending.values()]) this.settle(s, pr, pr.cancelValue, undefined);
     for (const q of s.queue.splice(0)) {
       this.runs.transition(q.runId, "cancelled");
       this.appendEvent(s, { type: "dequeued", promptId: q.promptId, cancelled: true });
       q.resolve({ stopReason: "cancelled" });
     }
+    if (s.turn?.runId && !s.turn.autonomous && this.runs.available) {
+      await this.cancelRun({ sessionId: s.id, runId: s.turn.runId });
+    } else await this.stopTurn(s, s.turn);
+  }
+
+  private async stopTurn(s: BridgeSession, turn?: Turn): Promise<void> {
+    if (turn) turn.cancelled = true;
+    this.runs.transition(turn?.runId ?? s.observedDesktopRun, "cancelling");
+    for (const pr of [...s.pending.values()]) if (!turn || pr.turn === turn) this.permissions.settle(s, pr, pr.cancelValue, undefined);
     this.emitState(s);
-    if ((s.turn || (s.desktop?.connected && s.desktop.state !== "idle")) && this.registry.has(s.meta.agentId)) {
+    if ((!turn || turn.autonomous || turn.dispatched) && (s.turn || (s.desktop?.connected && s.desktop.state !== "idle")) && this.registry.has(s.meta.agentId)) {
       const agent = this.requireAgent(s.meta.agentId);
       if (s.meta.connection === "desktop" || s.backendGen === agent.generation) {
         try { await agent.notify("session/cancel", { sessionId: s.meta.backendId }); }
@@ -2798,6 +2799,7 @@ export class SessionManager implements AgentHandlers, McpHost {
 
   async setConfigOption(_c: ClientHandle, params: acp.SetSessionConfigOptionRequest): Promise<acp.SetSessionConfigOptionResponse> {
     const s = this.requireLoaded(params.sessionId);
+    if (s.turn?.delegation) throw acp.RequestError.invalidRequest(undefined, "Cannot change a delegated worker's settings mid-run");
     const agent = await this.ensureActive(s, false, { configId: params.configId, value: (params as any).value });
     const r = await this.applyConfigOption(s, agent, params.configId, (params as any).value);
     this.saveMeta(s, true);
@@ -2887,7 +2889,7 @@ export class SessionManager implements AgentHandlers, McpHost {
       if (s) {
         if (s.metaTimer) clearTimeout(s.metaTimer);
         if (s.workTimer) clearTimeout(s.workTimer);
-        for (const sub of s.subscribers) this.attachedTo.get(sub)?.delete(s);
+        for (const sub of s.subscribers) this.clients.attachedTo.get(sub)?.delete(s);
       }
       this.store.delete(id);
       this.runs.forget(id);
