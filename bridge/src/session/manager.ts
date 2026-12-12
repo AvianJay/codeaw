@@ -1378,14 +1378,17 @@ export class SessionManager implements AgentHandlers, McpHost {
     const logged = this.ensureEntries(s).findLast((e) => e.kind === "update" && e.update.sessionUpdate === "tool_call" && e.update.toolCallId === id);
     const reported = logged?.kind === "update" && logged.update.sessionUpdate === "tool_call" ? logged.update : undefined;
     const allowOnce = params.options.find(o => o.kind === "allow_once");
-    if (this.mcp && isOwnToolCall(params.toolCall, reported)) {
+    // Companion policy has already decided a human must answer this request.
+    // Never infer consent from a tool title, a delegation or generic auto-accept.
+    const companion = this.registry.get(agentId).config.transport === "companion";
+    if (!companion && this.mcp && isOwnToolCall(params.toolCall, reported)) {
       const allow = allowOnce ?? params.options.find(o => o.kind === "allow_always");
       if (allow) return { outcome: { outcome: "selected", optionId: allow.optionId } };
     }
     const toolCall = normalizeToolCallPaths({ ...params.toolCall, title: params.toolCall.title ?? reported?.title,
       kind: params.toolCall.kind ?? reported?.kind, locations: params.toolCall.locations ?? reported?.locations });
     const toolTitle = toolCall.title ?? undefined;
-    const reviewable = codeawMeta(params).async !== true;
+    const reviewable = !companion && codeawMeta(params).async !== true;
     const delegatedAuto = reviewable && s.turn?.delegation?.permissions === "auto_approve" ? allowOnce : undefined;
     const bridgeAuto = !delegatedAuto && reviewable ? autoAcceptOption(this.effectiveAutoAccept(s), params, reported) : undefined;
     const auto = delegatedAuto ?? bridgeAuto;

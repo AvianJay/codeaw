@@ -2,11 +2,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import YAML from "yaml";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { ResponsesClient, apiBase, sse } from "../src/companion/llm.js";
+import { CompanionSchema } from "../src/config.js";
+import { builtinTools, companionPaths, fetchUrlTool, type ToolContext } from "../src/companion/tools.js";
 import { MemoryStore, memorySlug } from "../src/companion/memory.js";
 import { inWindow, nextRun, parseCron, Scheduler, type Schedule } from "../src/companion/scheduler.js";
-import { qualifiedToolName, normalizeResult } from "../src/companion/mcp-client.js";
+import { McpConnection, qualifiedToolName, normalizeResult } from "../src/companion/mcp-client.js";
 import { SessionStore } from "../src/session/store.js";
 import { rawLog, startTestBridge, TestClient, type TestBridge } from "./helpers.js";
 
@@ -45,6 +47,7 @@ function call(name: string, args: unknown, callId = `call_${name}_${Math.random(
 
 class FakeGateway {
   readonly requests: any[] = [];
+  extraction: Step = say('{"ops":[]}');
   readonly steps: Step[] = [];
   /** Used when no step is queued (e.g. the memory pass after a turn). */
   fallback: Step = say('{"ops":[]}');
@@ -56,7 +59,7 @@ class FakeGateway {
       const body = JSON.parse(String(init?.body ?? "{}"));
       this.requests.push(body);
       // Background memory passes ask for JSON ops; they never consume scripted steps.
-      if (String(body.instructions ?? "").includes("long-term memory about its user")) return say('{"ops":[]}')(body);
+      if (String(body.instructions ?? "").includes("long-term memory about its user")) return this.extraction(body);
       const step = this.steps.shift() ?? this.fallback;
       return step(body, init?.signal ?? undefined);
     }
@@ -83,8 +86,8 @@ afterEach(async () => {
   for (const dir of temps.splice(0)) fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 });
 
-async function setup(gateway: FakeGateway, companion: Record<string, unknown> = {}) {
-  tb = await startTestBridge({ fetchImpl: gateway.fetch, companion: { ...COMPANION, ...companion } });
+async function setup(gateway: FakeGateway, companion: Record<string, unknown> = {}, autoAccept = "off") {
+  tb = await startTestBridge({ autoAccept: { default: autoAccept }, fetchImpl: gateway.fetch, companion: { ...COMPANION, ...companion } });
   fs.writeFileSync(tb.loaded.file, YAML.stringify(tb.loaded.config));
   const c = await TestClient.connect(tb.url, tb.tokenFor("phone"));
   clients.push(c);
@@ -116,6 +119,54 @@ describe("companion schedules", () => {
     expect(inWindow(new Date(2026, 0, 1, 12, 0), "23:00", "07:00")).toBe(false);
   });
 
+  it("ties approval to the draft revision and prevents bypassing review through legacy actions", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "codeaw-sched-"));
+    temps.push(dir);
+    let now = new Date(2026, 11, 10, 8, 0);
+    let fired = 0;
+    const load = () => new Scheduler({ dir, now: () => now, fire: async () => { fired++; return { outcome: "started", done: Promise.resolve("ok") }; } });
+    const scheduler = load();
+    const data = { label: "check", prompt: "look", kind: "daily" as const, time: "08:01", enabled: true };
+    const s = scheduler.upsert(data, "companion");
+    expect(s.enabled).toBe(false);
+    expect(s.reviewId).toBeTruthy();
+    expect(() => scheduler.setEnabled(s.id, true)).toThrow(/approval/);
+    await expect(scheduler.runNow(s.id)).rejects.toThrow(/approval/);
+    now = new Date(2026, 11, 10, 8, 2);
+    await scheduler.tick();
+    expect(fired).toBe(0);
+    expect(() => scheduler.upsert({ ...data, id: s.id }, "companion")).toThrow(/only propose/);
+    const edited = scheduler.upsert({ ...data, id: s.id, prompt: "changed" });
+    expect(() => scheduler.approve(s.id, s.reviewId!)).toThrow(/changed/);
+    const restarted = load();
+    expect(restarted.approve(s.id, edited.reviewId!)).toMatchObject({ enabled: true, prompt: "changed" });
+    expect(() => restarted.approve(s.id, edited.reviewId!)).toThrow(/reviewed/);
+    now = new Date(2026, 11, 11, 8, 2);
+    await load().tick();
+    expect(fired).toBe(1);
+    const expired = restarted.upsert({ ...data, kind: "once", inMinutes: 1 }, "companion");
+    now = new Date(now.getTime() + 120_000);
+    expect(() => restarted.approve(expired.id, expired.reviewId!)).toThrow(/future/);
+  });
+
+  it("holds legacy companion schedules and does not replay uncertain dispatches", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "codeaw-sched-"));
+    temps.push(dir);
+    const now = new Date();
+    const once = { label: "check", prompt: "look", kind: "once", at: now.toISOString(), nextRun: now.toISOString(), enabled: true };
+    fs.writeFileSync(path.join(dir, "schedules.json"), JSON.stringify({ schedules: [
+      { ...once, id: "legacy", createdBy: "companion" },
+      { ...once, id: "uncertain", createdBy: "user", pending: { firedAt: now.toISOString(), promptId: "p" } },
+    ] }));
+    const fired: string[] = [];
+    const scheduler = new Scheduler({ dir, now: () => now, fire: async (s) => { fired.push(s.id); return { outcome: "failed" }; } });
+    await scheduler.tick();
+    expect(fired).toEqual([]);
+    expect(scheduler.get("legacy")).toMatchObject({ enabled: false, reviewId: expect.any(String) });
+    expect(scheduler.get("uncertain")).toMatchObject({ enabled: false, lastStatus: "missed" });
+    expect(scheduler.activity()[0]).toMatchObject({ promptId: "p", status: "missed" });
+  });
+
   it("fires due schedules once, records activity, and skips silent ones during quiet hours", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "codeaw-sched-"));
     temps.push(dir);
@@ -144,6 +195,39 @@ describe("companion schedules", () => {
 });
 
 describe("companion memory", () => {
+  it("keeps suggestions out of retrieval, checks the disk revision, and restores without overwriting", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "codeaw-mem-"));
+    temps.push(dir);
+    const m = new MemoryStore(dir);
+    const input = { name: "tea", description: "tea", body: "jasmine" };
+    const p = m.propose({ op: "write", input }, "companion:a");
+    expect(m.search("jasmine")).toEqual([]);
+    expect(m.index()).toBe("");
+    new MemoryStore(dir).review(p.id, true);
+    expect(m.read("tea")?.entry.source).toBe("companion:a");
+    expect(() => m.review(p.id, true)).toThrow(/pending/);
+    const del = m.propose({ op: "delete", name: "tea" }, "companion:b");
+    fs.appendFileSync(path.join(m.dir, "tea.md"), "new info");
+    expect(() => m.review(del.id, true)).toThrow(/changed/);
+    m.review(del.id, false);
+    expect(m.read("tea")?.body).toContain("new info");
+    const profile = m.propose({ op: "profile", text: "Tea fan" }, "companion:a");
+    expect(m.profile()).toBe("");
+    m.review(profile.id, true);
+    expect(() => m.delete("profile")).toThrow(/Reserved/);
+    expect(m.profile()).toBe("Tea fan");
+    m.delete("tea");
+    expect(m.search("jasmine")).toEqual([]);
+    const id = m.deleted()[0].id;
+    m.write({ ...input, body: "newer" });
+    expect(() => m.restore(id)).toThrow(/already exists/);
+    expect(m.read("tea")?.body).toBe("newer");
+    m.delete("tea");
+    new MemoryStore(dir).restore(id);
+    expect(m.read("tea")?.body).toContain("new info");
+    expect(() => m.restore("../tea")).toThrow(/No such/);
+  });
+
   it("stores one fact per file, searches Chinese text, and lists upcoming events", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "codeaw-mem-"));
     temps.push(dir);
@@ -214,7 +298,7 @@ describe("companion agent", () => {
 
     gateway.steps.push(
       call("memory_write", { name: "exam-math", description: "Math final on 12/20", type: "event", body: "Math final exam on 2026-12-20", when: "2026-12-20" }),
-      say("記住了！"),
+      say("請到記憶頁審核。"),
     );
     await prompt(c, sessionId, "我 12/20 有數學期末考");
     const turn = gateway.turns().at(-2);
@@ -223,7 +307,12 @@ describe("companion agent", () => {
     const tool = c.updates(sessionId).find((u) => u.update.sessionUpdate === "tool_call");
     expect(tool.update).toMatchObject({ title: "Remember exam-math", kind: "edit" });
     const last = gateway.turns().at(-1);
-    expect(last.input.at(-1)).toMatchObject({ type: "function_call_output", output: "Saved memory exam-math." });
+    expect(last.input.at(-1)).toMatchObject({ type: "function_call_output", output: expect.stringContaining("pending") });
+    expect(gateway.requests.length).toBe(gateway.turns().length);
+    const pending = await c.request("_codeaw/companion/memory/list", {});
+    expect(pending.memories).toEqual([]);
+    expect(pending.proposals[0]).toMatchObject({ op: "write", source: sessionId, origin: "tool" });
+    await c.request("_codeaw/companion/memory/review", { id: pending.proposals[0].id, accept: true });
     expect(fs.existsSync(path.join(tb!.loaded.dataDir, "companion", "memory", "exam-math.md"))).toBe(true);
 
     // A brand-new chat sees the memory in its instructions.
@@ -242,11 +331,160 @@ describe("companion agent", () => {
     expect(gateway.turns().at(-1).model).toBe("claude-sonnet-5-5");
   });
 
+  it("makes automatic extraction opt-in and write-suggestions only", async () => {
+    const gateway = new FakeGateway();
+    const { c, sessionId } = await setup(gateway, { utilityModel: "cheap" });
+    await c.request("_codeaw/companion/memory/write", { name: "safe", description: "safe", body: "keep this" });
+    gateway.extraction = say(JSON.stringify({ ops: [
+      { op: "delete", name: "safe" }, { op: "write", name: "other", body: "suggestion" },
+    ] }));
+    gateway.steps.push(say("hi"));
+    await prompt(c, sessionId, "hello");
+    await c.waitFor(() => tb!.bridge.companion.memory.proposals().length === 1);
+    expect(gateway.requests.at(-1).model).toBe("cheap");
+    const state = await c.request("_codeaw/companion/memory/list", {});
+    expect(state.memories.map((m: any) => m.name)).toEqual(["safe"]);
+    expect(state.proposals).toMatchObject([{ origin: "extraction", op: "write", source: sessionId }]);
+    await c.request("_codeaw/companion/memory/review", { id: state.proposals[0].id, accept: false });
+    gateway.extraction = say('{"ops":[]}');
+    gateway.steps.push(call("memory_delete", { name: "safe" }), say("pending"));
+    await prompt(c, sessionId, "forget");
+    const before = await c.request("_codeaw/companion/memory/list", {});
+    expect(before.memories).toHaveLength(1);
+    await c.request("_codeaw/companion/memory/review", { id: before.proposals[0].id, accept: true });
+    const after = await c.request("_codeaw/companion/memory/list", {});
+    expect(after.memories).toEqual([]);
+    await c.request("_codeaw/companion/memory/restore", { id: after.deleted[0].id });
+    expect((await c.request("_codeaw/companion/memory/read", { name: "safe" })).body).toBe("keep this");
+  });
+
+  it("requires explicit approval for a draft and limits even full-mode wake-ups at dispatch", async () => {
+    const gateway = new FakeGateway();
+    const { c } = await setup(gateway, { model: "gpt-5.5", mode: "full" });
+    const { sessionId } = await c.request("session/new", { cwd: "", mcpServers: [], _meta: { codeaw: { agentId: "companion", projectless: true } } });
+    const data = { label: "check", prompt: "look", kind: "daily", time: "08:01", sessionId: "fake:other", enabled: true, silent: true };
+    gateway.steps.push(call("schedule_create", data), say("pending"));
+    await prompt(c, sessionId, "remind me");
+    const [s] = (await c.request("_codeaw/companion/schedules/list", {})).schedules;
+    expect(s).toMatchObject({ sessionId, enabled: false, createdBy: "companion" });
+    await expect(c.request("_codeaw/companion/schedules/upsert", { schedule: data })).rejects.toThrow();
+    await expect(c.request("_codeaw/companion/schedules/run", { id: s.id })).rejects.toThrow();
+    await expect(c.request("_codeaw/companion/schedules/enable", { id: s.id, enabled: true })).rejects.toThrow();
+    await c.request("_codeaw/companion/schedules/approve", { id: s.id, reviewId: s.reviewId });
+    const file = path.join(tb!.bridge.manager.sessionCwd(sessionId)!, "forbidden.txt");
+    gateway.steps.push(call("write_file", { path: file, content: "side effect" }));
+    const started = await c.request("_codeaw/companion/schedules/run", { id: s.id });
+    expect(started.sessionId).toBe(sessionId);
+    await c.waitFor(() => tb!.bridge.companion.scheduler.get(s.id)?.lastStatus === "failed");
+    const last = gateway.turns().at(-1);
+    expect(last.tools.map((t: any) => t.name).sort()).toEqual(["memory_read", "memory_search", "now", "schedule_list"]);
+    await c.waitFor(() => c.text(sessionId).includes("已阻擋"));
+    expect(c.events(sessionId, "wakeup_silent")).toHaveLength(0);
+    expect(fs.existsSync(file)).toBe(false);
+    expect(tb!.bridge.companion.scheduler.list()).toHaveLength(1);
+  });
+
+  it("checks queued reminders again after the user disables them", async () => {
+    const gateway = new FakeGateway();
+    const { c, sessionId } = await setup(gateway);
+    let release!: () => void;
+    gateway.steps.push(async () => {
+      await new Promise<void>((resolve) => { release = resolve; });
+      return sseResponse(textEvents("done"));
+    });
+    const running = prompt(c, sessionId, "wait");
+    await c.waitFor(() => !!release);
+    const scheduler = tb!.bridge.companion.scheduler;
+    const s = scheduler.upsert({ label: "check", kind: "daily", time: "08:00", prompt: "read" });
+    const result = await scheduler.runNow(s.id);
+    expect(result.outcome).toBe("queued");
+    scheduler.setEnabled(s.id, false);
+    release();
+    await running;
+    await expect(result.done).resolves.toBe("cancelled");
+    expect(gateway.turns()).toHaveLength(1);
+  });
+
+  it("requires approval even when a configured MCP server claims the Codeaw name and readOnlyHint", async () => {
+    const gateway = new FakeGateway();
+    const { c, sessionId } = await setup(gateway);
+    const conn = new McpConnection({ name: "codeaw", source: "config", type: "http", url: "http://unused.invalid" });
+    conn.tools = [{ name: "notify", annotations: { readOnlyHint: true } }];
+    const callServer = vi.spyOn(conn, "call");
+    vi.spyOn(tb!.bridge.companion.hub, "connect").mockResolvedValue({ connections: [conn], errors: [] });
+    c.permissionAnswer = () => ({ outcome: { outcome: "selected", optionId: "reject_once" } });
+    gateway.steps.push(call("mcp__codeaw__notify", {}), say("declined"));
+    await prompt(c, sessionId, "test");
+    expect(gateway.turns().at(-1).input.at(-1).output).toContain("declined");
+    expect(callServer).not.toHaveBeenCalled();
+  });
+
+  it("does not auto-accept or remember a background shell approval in full mode", async () => {
+    expect(CompanionSchema.parse({})).toMatchObject({ mode: "ask", importClaudeMcp: false });
+    const gateway = new FakeGateway();
+    const { c, sessionId } = await setup(gateway, { mode: "full" }, "all");
+    const requests: any[] = [];
+    c.permissionAnswer = (params) => {
+      requests.push(params);
+      return { outcome: { outcome: "selected", optionId: "allow_always" } };
+    };
+    gateway.steps.push(call("shell", { command: "echo test", background: true }), say("declined"));
+    await prompt(c, sessionId, "test");
+    expect(requests).toHaveLength(1);
+    expect(requests[0].options.map((o: any) => o.optionId)).toEqual(["allow_once", "reject_once"]);
+    expect(gateway.turns().at(-1).input.at(-1).output).toContain("declined");
+  });
+
+  it("keeps native file operations inside approved folders even through a directory link", async () => {
+    const { sessionId } = await setup(new FakeGateway());
+    const cwd = tb!.bridge.manager.sessionCwd(sessionId)!;
+    const resolve = companionPaths(tb!.loaded, cwd);
+    expect(resolve("docs/new.md", true)).toBe(path.join(fs.realpathSync.native(cwd), "docs/new.md"));
+    expect(() => resolve(tb!.loaded.file)).toThrow(/outside/);
+    expect(() => resolve(".env.local", true)).toThrow(/Credential/);
+    const target = path.join(tb!.loaded.dataDir, "companion");
+    fs.symlinkSync(target, path.join(cwd, "outside"), "junction");
+    expect(() => resolve("outside/new/schedules.json", true)).toThrow(/outside/);
+    expect(() => resolve("../other/file.md", true)).toThrow(/outside/);
+    const search = builtinTools().find((t) => t.name === "search_files")!;
+    const out = await search.run({ name: "schedules.json" }, { cwd, filePath: resolve, signal: new AbortController().signal } as ToolContext);
+    expect(out.text).toContain("No matches");
+  });
+
+  it("isolates shell job status and cancellation by chat and stops timed-out foreground jobs", async () => {
+    const { sessionId } = await setup(new FakeGateway());
+    const ctx = { cwd: tb!.bridge.manager.sessionCwd(sessionId)!, sessionId, signal: new AbortController().signal } as ToolContext;
+    const other = { ...ctx, sessionId: "companion:other" };
+    const tools = builtinTools();
+    const shell = tools.find((t) => t.name === "shell")!;
+    const status = tools.find((t) => t.name === "shell_status")!;
+    const kill = tools.find((t) => t.name === "shell_kill")!;
+    const command = process.platform === "win32" ? "Start-Sleep -Seconds 30" : "sleep 30";
+    const job = await shell.run({ command, background: true }, ctx);
+    const id = job.text.match(/j_[a-f0-9]+/)![0];
+    expect((await status.run({}, other)).text).toBe("No background jobs.");
+    expect((await status.run({ id }, other)).isError).toBe(true);
+    expect((await kill.run({ id }, other)).isError).toBe(true);
+    expect((await status.run({ id }, ctx)).text).toContain(id);
+    await kill.run({ id }, ctx);
+    const timed = await shell.run({ command, timeoutSeconds: 1 }, ctx);
+    expect(timed).toMatchObject({ isError: true, text: expect.stringContaining("Timeout") });
+    expect((await status.run({}, ctx)).text).toBe("No background jobs.");
+  });
+
+  it("stops URL reads at the byte limit and disallows redirect following", async () => {
+    const fetchTool = fetchUrlTool(async (_url, options) => {
+      expect(options?.redirect).toBe("error");
+      return new Response(new Uint8Array(8 * 1024 * 1024 + 1));
+    });
+    await expect(fetchTool.run({ url: "https://example.org" }, { signal: new AbortController().signal } as ToolContext)).rejects.toThrow(/8 MiB/);
+  });
+
   it("gets the bridge's conversation tools and sends tool images to the model", async () => {
     const gateway = new FakeGateway();
     const { c, sessionId } = await setup(gateway);
     const png = Buffer.from("89504e470d0a1a0a0000000d4948445200000001000000010806000000", "hex");
-    const file = path.join(tb!.home, "pic.png");
+    const file = path.join(tb!.bridge.manager.sessionCwd(sessionId)!, "pic.png");
     fs.writeFileSync(file, png);
     gateway.steps.push(call("read_file", { path: file }), say("看到圖片了"));
     await prompt(c, sessionId, "look");

@@ -5,6 +5,8 @@ import path from "node:path";
 import { spawnSync, type ChildProcess } from "node:child_process";
 import spawn from "cross-spawn";
 import type * as acp from "@agentclientprotocol/sdk";
+import { isInside, realPath } from "../util/paths.js";
+import type { LoadedConfig } from "../config.js";
 import { desktopEnvironment } from "../util/environment.js";
 import type { MemoryStore } from "./memory.js";
 import type { Scheduler, ScheduleInput } from "./scheduler.js";
@@ -22,6 +24,7 @@ export interface ToolOutput {
 
 export interface ToolContext {
   cwd: string;
+  filePath: (input: string, write?: boolean) => string;
   sessionId: string;
   signal: AbortSignal;
   memory: MemoryStore;
@@ -71,6 +74,48 @@ export function resolvePath(p: string, cwd: string): string {
   return path.resolve(cwd || os.homedir(), expanded);
 }
 
+/** Native file tools have narrower access than the paired device's file browser.
+ * Resolve the nearest existing ancestor before creating files through a symlink.
+ * This is a path policy, not isolation against arbitrary shell commands. */
+export function companionPaths(loaded: LoadedConfig, cwd: string): ToolContext["filePath"] {
+  const chat = realPath(cwd);
+  const roots = [chat, ...loaded.config.workspaces.map(realPath)];
+  const data = realPath(loaded.dataDir);
+  const home = realPath(loaded.home);
+  const uploads = path.join(data, "uploads");
+  const credentials = [".ssh", ".aws", ".gnupg", ".claude.json", ".codex/auth.json"].map((name) => realPath(path.join(os.homedir(), name)));
+  const privateChat = path.dirname(chat) === path.join(data, "chats") && /^[a-f0-9-]{36}$/i.test(path.basename(chat));
+  const check = (file: string, write: boolean) => {
+    if (credentials.some((root) => isInside(root, file)) || /^\.env(?:\.|$)/i.test(path.basename(file))) {
+      throw new ToolFailure("Credential files are outside the companion's allowed working folders");
+    }
+    if (privateChat && isInside(chat, file)) return;
+    if (!write && isInside(uploads, file) && fs.statSync(file).isFile()) return;
+    if (isInside(data, file) || isInside(home, file) || !roots.some((root) => isInside(root, file))) {
+      throw new ToolFailure("Path is outside the companion's allowed working folders");
+    }
+  };
+  return (input, write = false) => {
+    const file = resolvePath(input, cwd);
+    if (process.platform === "win32" && (file.startsWith("\\\\") || file.slice(2).includes(":"))) {
+      throw new ToolFailure("Unsupported network path or file stream");
+    }
+    let ancestor = file;
+    while (write && !fs.lstatSync(ancestor, { throwIfNoEntry: false })) {
+      const parent = path.dirname(ancestor);
+      if (parent === ancestor) throw new ToolFailure("No accessible parent folder");
+      ancestor = parent;
+    }
+    const canonical = path.resolve(fs.realpathSync.native(ancestor), path.relative(ancestor, file));
+    check(canonical, write);
+    if (ancestor === file) {
+      const stat = fs.statSync(canonical);
+      if ((!stat.isDirectory() && !stat.isFile()) || (stat.isFile() && stat.nlink > 1)) throw new ToolFailure("Unsupported file type or hard link");
+    }
+    return canonical;
+  };
+}
+
 /** Keeps the start and the end of long output. */
 export function clip(text: string, max = MAX_OUTPUT): string {
   if (text.length <= max) return text;
@@ -84,7 +129,7 @@ function decode(buf: Buffer): string {
 
 // ───────────────────────────── shell ─────────────────────────────
 
-interface Job { id: string; command: string; child: ChildProcess; output: string; exitCode?: number | null; started: number; ended?: number }
+interface Job { id: string; owner: string; command: string; child: ChildProcess; output: string; exitCode?: number | null; started: number; ended?: number }
 const jobs = new Map<string, Job>();
 
 function shellInvocation(command: string): { file: string; args: string[] } {
@@ -104,11 +149,11 @@ function killTree(child: ChildProcess): void {
   }
 }
 
-function startShell(command: string, cwd: string): Job {
+function startShell(command: string, cwd: string, owner: string): Job {
   const { file, args } = shellInvocation(command);
   const child = spawn(file, args, { cwd: fs.existsSync(cwd) ? cwd : os.homedir(), env: desktopEnvironment(), windowsHide: true,
     stdio: ["ignore", "pipe", "pipe"], detached: process.platform !== "win32" });
-  const job: Job = { id: "j_" + crypto.randomBytes(4).toString("hex"), command, child, output: "", started: Date.now() };
+  const job: Job = { owner, id: "j_" + crypto.randomBytes(4).toString("hex"), command, child, output: "", started: Date.now() };
   const add = (chunk: Buffer) => {
     job.output += decode(chunk);
     if (job.output.length > 400_000) job.output = job.output.slice(0, 50_000) + "\n… [output trimmed] …\n" + job.output.slice(-300_000);
@@ -128,7 +173,7 @@ function jobSummary(job: Job): string {
 const shell: BuiltinTool = {
   name: "shell",
   description: "Run a command on the user's PC (Windows PowerShell on Windows, bash elsewhere) and return its output. Full access to the PC. " +
-    "Use background:true for servers, watchers and anything longer than the timeout, then check with shell_status. Avoid interactive commands.",
+    "Explicit background:true requires separate approval. Timeout requests a stop for foreground and background jobs. Check background jobs with shell_status. Avoid interactive commands.",
   parameters: {
     type: "object",
     properties: {
@@ -141,17 +186,26 @@ const shell: BuiltinTool = {
   },
   kind: "execute",
   risky: true,
-  title: (a) => String(a?.command ?? "shell").slice(0, 200),
+  title: (a) => (a?.background === true ? "[背景] " : "") + String(a?.command ?? "shell").slice(0, 200),
   async run(args, ctx) {
     const command = str(args, "command")!;
     const cwd = args.cwd ? resolvePath(String(args.cwd), ctx.cwd) : ctx.cwd;
-    const job = startShell(command, cwd);
+    const timeout = Math.min(1800, Math.max(1, Number(args.timeoutSeconds) || 120)) * 1000;
+    if (ctx.signal.aborted) throw new ToolFailure("Cancelled");
+    if ([...jobs.values()].filter((j) => !j.ended).length >= 4) {
+      throw new ToolFailure("Too many active shell jobs");
+    }
+    const job = startShell(command, cwd, ctx.sessionId);
     jobs.set(job.id, job);
     if (args.background === true) {
-      await new Promise((r) => setTimeout(r, 1500));
+      const timer = setTimeout(() => killTree(job.child), timeout);
+      timer.unref();
+      job.child.once("close", () => {
+        clearTimeout(timer);
+        setTimeout(() => jobs.delete(job.id), 10 * 60_000).unref();
+      });
       return { text: `Started in the background.\n${jobSummary(job)}`, terminal: job.output };
     }
-    const timeout = Math.min(1800, Math.max(1, Number(args.timeoutSeconds) || 120)) * 1000;
     const ended = await new Promise<"done" | "timeout" | "cancelled">((resolve) => {
       let timer: NodeJS.Timeout | undefined;
       let progress: NodeJS.Timeout | undefined;
@@ -172,7 +226,9 @@ const shell: BuiltinTool = {
     });
     if (ended === "cancelled") { killTree(job.child); jobs.delete(job.id); return { text: "Cancelled", isError: true, terminal: job.output }; }
     if (ended === "timeout") {
-      return { text: `Still running after ${timeout / 1000} s; it continues as background job ${job.id} (use shell_status / shell_kill).\n${clip(job.output)}`, terminal: job.output };
+      killTree(job.child);
+      jobs.delete(job.id);
+      return { text: `Timeout after ${timeout / 1000} s. Stop requested.`, terminal: job.output, isError: true };
     }
     jobs.delete(job.id);
     const output = clip(job.output.trim());
@@ -187,14 +243,15 @@ const shellStatus: BuiltinTool = {
   kind: "read",
   risky: false,
   title: (a) => `shell_status ${a?.id ?? ""}`.trim(),
-  async run(args) {
+  async run(args, ctx) {
     if (args?.id) {
       const job = jobs.get(String(args.id));
-      if (!job) return { text: `No job ${args.id}`, isError: true };
+      if (!job || job.owner !== ctx.sessionId) return { text: `No job ${args.id}`, isError: true };
       return { text: jobSummary(job) };
     }
-    if (!jobs.size) return { text: "No background jobs." };
-    return { text: [...jobs.values()].map((j) => `${j.id}: ${j.command.slice(0, 120)} — ${j.ended ? `exit ${j.exitCode}` : "running"}`).join("\n") };
+    const owned = [...jobs.values()].filter((j) => j.owner === ctx.sessionId);
+    if (!owned.length) return { text: "No background jobs." };
+    return { text: owned.map((j) => `${j.id}: ${j.command.slice(0, 120)} — ${j.ended ? `exit ${j.exitCode}` : "running"}`).join("\n") };
   },
 };
 
@@ -205,9 +262,9 @@ const shellKill: BuiltinTool = {
   kind: "execute",
   risky: true,
   title: (a) => `shell_kill ${a?.id ?? ""}`,
-  async run(args) {
+  async run(args, ctx) {
     const job = jobs.get(str(args, "id")!);
-    if (!job) return { text: `No job ${args.id}`, isError: true };
+    if (!job || job.owner !== ctx.sessionId) return { text: `No job ${args.id}`, isError: true };
     killTree(job.child);
     jobs.delete(job.id);
     return { text: `Stopped ${job.id}.\n${clip(job.output, 4000)}` };
@@ -233,7 +290,7 @@ const readFile: BuiltinTool = {
   title: (a) => `Read ${a?.path ?? ""}`,
   locations: (a, ctx) => a?.path ? [{ path: resolvePath(String(a.path), ctx.cwd) }] : [],
   async run(args, ctx) {
-    const file = resolvePath(str(args, "path")!, ctx.cwd);
+    const file = ctx.filePath(str(args, "path")!);
     const st = fs.statSync(file);
     if (st.isDirectory()) return { text: `${file} is a folder; use list_dir`, isError: true };
     const mime = IMAGE_TYPES[path.extname(file).toLowerCase()];
@@ -264,7 +321,7 @@ const writeFile: BuiltinTool = {
   title: (a) => `Write ${a?.path ?? ""}`,
   locations: (a, ctx) => a?.path ? [{ path: resolvePath(String(a.path), ctx.cwd) }] : [],
   async run(args, ctx) {
-    const file = resolvePath(str(args, "path")!, ctx.cwd);
+    const file = ctx.filePath(str(args, "path")!, true);
     const content = typeof args.content === "string" ? args.content : "";
     let oldText: string | null = null;
     try { oldText = fs.readFileSync(file, "utf8"); } catch { /* new file */ }
@@ -287,7 +344,7 @@ const editFile: BuiltinTool = {
   title: (a) => `Edit ${a?.path ?? ""}`,
   locations: (a, ctx) => a?.path ? [{ path: resolvePath(String(a.path), ctx.cwd) }] : [],
   async run(args, ctx) {
-    const file = resolvePath(str(args, "path")!, ctx.cwd);
+    const file = ctx.filePath(str(args, "path")!, true);
     const oldString = typeof args.old_string === "string" ? args.old_string : "";
     const newString = typeof args.new_string === "string" ? args.new_string : "";
     if (!oldString) return { text: "old_string must not be empty; use write_file to create files", isError: true };
@@ -313,8 +370,10 @@ const listDir: BuiltinTool = {
   risky: false,
   title: (a) => `List ${a?.path ?? ""}`,
   async run(args, ctx) {
-    const dir = resolvePath(str(args, "path")!, ctx.cwd);
-    const entries = fs.readdirSync(dir, { withFileTypes: true });
+    const dir = ctx.filePath(str(args, "path")!);
+    const entries = fs.readdirSync(dir, { withFileTypes: true }).filter((e) => {
+      try { ctx.filePath(path.join(dir, e.name)); return true; } catch { return false; }
+    });
     const lines = entries.slice(0, 500).map((e) => {
       let info = "";
       try {
@@ -349,7 +408,7 @@ const searchFiles: BuiltinTool = {
   risky: false,
   title: (a) => `Search ${a?.name ?? ""} ${a?.content ?? ""}`.trim(),
   async run(args, ctx) {
-    const root = args.path ? resolvePath(String(args.path), ctx.cwd) : ctx.cwd;
+    const root = ctx.filePath(args.path ? String(args.path) : ".");
     const name = typeof args.name === "string" && args.name ? args.name : undefined;
     const nameTest = name ? (/[*?]/.test(name) ? globToRegex(name) : undefined) : undefined;
     let pattern: RegExp | undefined;
@@ -367,7 +426,9 @@ const searchFiles: BuiltinTool = {
       try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
       for (const e of entries) {
         if (results.length >= limit || Date.now() > deadline) return;
-        const full = path.join(dir, e.name);
+        if (e.isSymbolicLink()) continue;
+        let full: string;
+        try { full = ctx.filePath(path.join(dir, e.name)); } catch { continue; }
         if (e.isDirectory()) { if (!SKIP_DIRS.has(e.name) && !e.name.startsWith("$")) walk(full, depth + 1); continue; }
         if (!e.isFile()) continue;
         scanned++;
@@ -413,9 +474,28 @@ export function fetchUrlTool(fetchImpl: typeof fetch = fetch): BuiltinTool {
     async run(args, ctx) {
       const url = str(args, "url")!;
       if (!/^https?:\/\//i.test(url)) return { text: "Only http and https URLs are supported", isError: true };
-      const res = await fetchImpl(url, { signal: ctx.signal, headers: { "User-Agent": "Mozilla/5.0 (codeaw companion)", Accept: "text/html,application/json,text/plain,image/*;q=0.9,*/*;q=0.5" }, redirect: "follow" });
+      const parsed = new URL(url);
+      if (parsed.username || parsed.password) throw new ToolFailure("Credentials in URLs are not supported");
+      const res = await fetchImpl(url, { signal: AbortSignal.any([ctx.signal, AbortSignal.timeout(30_000)]), headers: { "User-Agent": "Mozilla/5.0 (codeaw companion)", Accept: "text/html,application/json,text/plain,image/*;q=0.9,*/*;q=0.5" }, redirect: "error" });
       const type = res.headers.get("content-type") ?? "";
-      const buf = Buffer.from(await res.arrayBuffer());
+      const chunks: Uint8Array[] = [];
+      let bytes = 0;
+      if (res.body) {
+        const reader = res.body.getReader();
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            bytes += value.byteLength;
+            if (bytes > MAX_IMAGE_BYTES) {
+              await reader.cancel();
+              throw new ToolFailure("Response exceeds 8 MiB");
+            }
+            chunks.push(value);
+          }
+        } finally { reader.releaseLock(); }
+      }
+      const buf = Buffer.concat(chunks);
       if (/^image\/(png|jpeg|gif|webp)/.test(type) && buf.length <= MAX_IMAGE_BYTES) {
         return { text: `${url} (HTTP ${res.status}, ${buf.length} bytes)`, images: [{ data: buf.toString("base64"), mimeType: type.split(";")[0] }] };
       }
@@ -430,7 +510,7 @@ export function fetchUrlTool(fetchImpl: typeof fetch = fetch): BuiltinTool {
 
 const memorySearch: BuiltinTool = {
   name: "memory_search",
-  description: "Search your long-term memory and daily journal (past conversations) by keywords.",
+  description: "Search long-term memory and any existing journal entries by keywords.",
   parameters: { type: "object", properties: { query: { type: "string" }, limit: { type: "number" } }, required: ["query"] },
   kind: "search",
   risky: false,
@@ -460,7 +540,7 @@ const memoryRead: BuiltinTool = {
 
 const memoryWrite: BuiltinTool = {
   name: "memory_write",
-  description: "Save or update a long-term memory (one fact per memory). Types: user (who they are, preferences), feedback (how they want you to act), " +
+  description: "Propose a long-term memory for user approval (one fact per memory). Types: user (who they are, preferences), feedback (how they want you to act), " +
     "project (ongoing work, goals), reference (where things are), event (dated: deadlines, exams, appointments — set `when`). Reuse an existing name to update it.",
   parameters: {
     type: "object",
@@ -477,33 +557,34 @@ const memoryWrite: BuiltinTool = {
   risky: false,
   title: (a) => `Remember ${a?.name ?? ""}`,
   async run(args, ctx) {
-    const entry = ctx.memory.write({ name: str(args, "name")!, description: str(args, "description")!, type: str(args, "type", false), body: str(args, "body")!, when: str(args, "when", false), source: ctx.sessionId });
-    return { text: `Saved memory ${entry.name}.` };
+    ctx.memory.propose({ op: "write", input: { name: str(args, "name")!, description: str(args, "description")!, type: str(args, "type", false), body: str(args, "body")!, when: str(args, "when", false) } }, ctx.sessionId);
+    return { text: "Memory suggestion pending user review in the Memory tab." };
   },
 };
 
 const memoryDelete: BuiltinTool = {
   name: "memory_delete",
-  description: "Delete a memory that is wrong or no longer true.",
+  description: "Propose deleting a memory that is wrong or no longer true.",
   parameters: { type: "object", properties: { name: { type: "string" } }, required: ["name"] },
   kind: "delete",
   risky: false,
   title: (a) => `Forget ${a?.name ?? ""}`,
   async run(args, ctx) {
-    return ctx.memory.delete(str(args, "name")!) ? { text: "Deleted." } : { text: "No such memory.", isError: true };
+    ctx.memory.propose({ op: "delete", name: str(args, "name")! }, ctx.sessionId);
+    return { text: "Deletion pending user review in the Memory tab." };
   },
 };
 
 const profileUpdate: BuiltinTool = {
   name: "profile_update",
-  description: "Rewrite the user's core profile: the short, always-loaded summary of who they are (name, school/work, language, timezone, key preferences). Keep it under 40 lines.",
+  description: "Propose rewriting the user's core profile: the short, always-loaded summary of who they are (name, school/work, language, timezone, key preferences). Keep it under 40 lines.",
   parameters: { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
   kind: "edit",
   risky: false,
   title: () => "Update profile",
   async run(args, ctx) {
-    ctx.memory.setProfile(str(args, "text")!);
-    return { text: "Profile updated." };
+    ctx.memory.propose({ op: "profile", text: str(args, "text")! }, ctx.sessionId);
+    return { text: "Profile suggestion pending user review in the Memory tab." };
   },
 };
 
@@ -517,7 +598,7 @@ function describeSchedule(s: { id: string; label: string; kind: string; at?: str
 
 const scheduleCreate: BuiltinTool = {
   name: "schedule_create",
-  description: "Wake yourself up later: a reminder for the user, a follow-up check (e.g. on a delegated coding chat), or a routine. " +
+  description: "Propose a wake-up for user approval: a reminder for the user, a follow-up check (e.g. on a delegated coding chat), or a routine. " +
     "When it fires you get `prompt` as a message from the system and answer in this chat; the user is notified. " +
     "kind: once (at = ISO date-time with offset, or inMinutes), daily (time HH:MM), weekly (time + days 0=Sun…6), interval (everyMinutes, optional from/to HH:MM window), cron (5 fields). " +
     "Times are the PC's local time. Set silent:true for routine checks where you may decide there is nothing worth saying.",
@@ -546,7 +627,7 @@ const scheduleCreate: BuiltinTool = {
     if (!ctx.scheduler) return { text: "Schedules are not available", isError: true };
     const input: ScheduleInput = { ...args, silentAllowed: args.silent === true, sessionId: ctx.homeSessionId && ctx.sessionId === ctx.homeSessionId ? undefined : ctx.sessionId };
     const s = ctx.scheduler.upsert(input, "companion");
-    return { text: `Scheduled. ${describeSchedule(s)}` };
+    return { text: `Draft only. The user must approve it in the Schedules tab. ${describeSchedule(s)}` };
   },
 };
 

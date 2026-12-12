@@ -341,7 +341,7 @@ export class McpHub {
   constructor(private readonly fetchImpl: typeof fetch = fetch) {}
 
   private key(def: McpServerDef): string {
-    return crypto.createHash("sha256").update(JSON.stringify([def.name, def.type, def.command, def.args, def.env, def.url, def.headers])).digest("hex");
+    return crypto.createHash("sha256").update(JSON.stringify([def.source, def.name, def.type, def.cwd, def.command, def.args, def.env, def.url, def.headers])).digest("hex");
   }
 
   connection(def: McpServerDef): McpConnection {

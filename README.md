@@ -21,7 +21,7 @@
 - **Claude Code Workflow**：Workflow 卡片顯示名稱、說明、各階段進度，以及每個 agent 的狀態、任務與回傳值；回合結束後，背景執行的 workflow 仍會持續更新，完成後可展開結果、logs 與腳本，也會列在子代理面板。進度來自 bridge 讀取 Claude Code 在電腦上的 workflow 紀錄，App 與 bridge 都需更新；在終端機執行、事後才載入的對話沒有 agent 進度，只依完成通知顯示最後狀態。還有 workflow 在背景執行的對話不會因閒置而被關閉。
 - **agent 主動在 App 呈現內容**：bridge 會把自己的 `codeaw` 工具交給 agent，並告訴它「你正透過 codeaw 被使用，使用者通常在手機上、看不到電腦畫面」。agent 可以把電腦上的圖片與檔案直接放進聊天（圖片內嵌預覽，其他檔案可點開、下載、分享）、在輸入框上方提供可點的快速回覆、在回合進行中通知你的裝置。不需要改任何 agent 設定，也可以加上自己的提示詞；詳見[讓 agent 使用 codeaw](#讓-agent-使用-codeaw工具與提示詞)。App 與 bridge 都需更新。
 - **互動終端機**：從首頁、對話或檔案頁的終端機按鈕，在電腦上的工作目錄操作 shell。支援彩色輸出、中文輸入、貼上、Ctrl+C、Tab 與方向鍵；可在同一目錄新增多個獨立分頁，每個配對裝置最多八個。離開畫面、關閉瀏覽器或斷線不會停止 shell，重新開啟會恢復分頁與近期輸出；手動關閉或 bridge 停止時才結束。網頁版內附等寬字型，讓 Edge 等瀏覽器的字距一致。
-- **夥伴（喵喵）**：住在電腦 bridge 裡的個人 AI 夥伴，類似 ChatGPT Dots、Devin Bot、Grok Bot。首頁置頂的卡片打開它自己的畫面（可用 Codex 寵物當動態頭像）。它能執行指令、讀寫檔案、使用你給 Claude Code 設定的 MCP 伺服器（例如 winuse 操作電腦、pinky 操作手機），把寫程式的工作交給 Claude Code／Codex 並追蹤進度；有長期記憶、會自己排程喚醒（提醒、追蹤、每日簡報、沒事不打擾的例行關心），模型可在聊天中切換。詳見[夥伴](#夥伴喵喵)。App 與 bridge 都需更新。
+- **夥伴（喵喵）**：住在電腦 bridge 裡的個人 AI 夥伴，類似 ChatGPT Dots、Devin Bot、Grok Bot。首頁置頂的卡片打開它自己的畫面（可用 Codex 寵物當動態頭像）。它能執行指令、讀寫檔案、選擇性載入 Claude Code 的 MCP 伺服器（例如 winuse 操作電腦、pinky 操作手機），把寫程式的工作交給 Claude Code／Codex 並追蹤進度；可以提議記憶和提醒供你審核，並提供每日簡報與例行關心，模型可在聊天中切換。詳見[夥伴](#夥伴喵喵)。App 與 bridge 都需更新。
 - **長按「＋」選最近的照片**：Android／iOS 在輸入框長按「＋」，上方會出現最近的照片，點一下附加、再點一下取消；網頁與電腦版改開相簿選擇器。
 - **遠端桌面**：Android／iOS／Web 可查看及操作 Windows 桌面、輸入中文與切換螢幕，提供一般、高流暢、低流量與極省流量四種模式。電腦端啟用後沿用現有配對；可選安裝進階服務，支援登入前連線、解鎖與 UAC。詳見 [遠端桌面設定與模式](docs/remote-desktop.md)。
 
@@ -226,19 +226,22 @@ companion:
   model: claude-sonnet-5-5               # 聊天中可切換；清單來自 /v1/models
   effort: medium                         # default / low / medium / high / xhigh / max
   fast: false                            # service_tier: priority
-  mode: full                             # full：完全自主；ask：指令、改檔、操作電腦前先問
+  mode: ask                              # 新對話預設先詢問
+  # utilityModel: gpt-5-mini              # 選填。啟用回合後的記憶建議，也用於對話摘要
   persona: { name: 喵喵, petId: miu-meo } # petId：~/.codex/pets 下的 Codex 寵物
   briefing: { enabled: true, time: "07:30" }
   checkins: { enabled: true, everyHours: 3, from: "09:00", to: "22:00" }
   quietHours: { from: "23:00", to: "07:00" }
-  importClaudeMcp: true                  # 一併使用 ~/.claude.json 的 MCP 伺服器
+  importClaudeMcp: false                 # 開啟後會讀取 ~/.claude.json 的個人與專案設定
   disabledMcpServers: []
 ```
 
 - **工具**：`shell`（Windows 用 PowerShell）、讀寫與編輯檔案、搜尋、`fetch_url`、GPT 模型的網路搜尋、記憶與排程工具，加上 bridge 自己的 codeaw 工具（`show_files`、`suggest_replies`、`notify`、`ask_user` 與對話工具；夥伴的聊天一律可用對話工具，把工作交給 Claude Code／Codex）。MCP 截圖等圖片會直接交給模型看。
-- **記憶**：存在 `<資料目錄>/companion/memory/`，一件事一個 Markdown 檔，另有核心檔案與每日日誌。每回合結束後會自動整理值得記住的事，聊天中出現「已記住…」。在夥伴畫面的「記憶」可查看、編輯、刪除。
-- **主動找你**：夥伴可以自己排程喚醒；時間到時 bridge 在夥伴的主聊天開一個回合（顯示「⏰ 名稱」），回覆會推播到手機。每日簡報與例行關心是內建排程；例行關心沒事時會保持沉默，不留訊息也不推播，並遵守勿擾時段。電腦關機錯過的排程，12 小時內的會在開機後補跑。
-- **權限**：預設完全自主；刪除你的資料、代你傳訊息或發文前仍會先問。夥伴的錯誤（例如 429）不會讓其他 agent 的聊天被標成額度用完。
+- **升級**時請一併更新 App 與 bridge。舊版由夥伴建立的排程會停用，請到「夥伴 → 排程」逐筆核准。手動建立的排程與內建簡報、例行關心沿用原設定。已儲存的對話模式和明確設定的 MCP 匯入選項會保留，請檢查舊對話是否仍使用 `full`。
+- **記憶**保存在 `<資料目錄>/companion/memory/`。夥伴提出的寫入、刪除或核心檔案更新會先出現在「記憶」頁。只有接受後才會生效。手動編輯直接生效，忘記的記憶可在 30 天內復原。舊日誌仍可搜尋。填入 `utilityModel` 會額外送出對話片段和記憶索引，產生建議並消耗模型額度。
+- **排程**由電腦端執行。夥伴建立的草稿要先核准，修改後需重新審核。喚醒時只能查時間、記憶和排程，無法查網頁、操作檔案、呼叫 MCP 或追蹤其他對話。一般提醒在 12 小時內可補跑，允許靜默的排程限 30 分鐘並遵守勿擾時段。重啟時若上次已開始派送、結果不明，會在「動態」記錄錯過，不會自動重送。
+- **權限**預設為 `ask`。背景指令、`fetch_url` 和取消排程需要單次核准。夥伴的權限請求不套用 Bridge 自動接受。背景指令預設 120 秒、最長 30 分鐘，逾時會嘗試停止。只在信任設定來源時啟用 MCP，連線本身就可能啟動本機程式。
+- **風險**包括 `full` 允許直接執行前景指令和 MCP 呼叫。原生檔案工具限制在對話目錄、工作區與唯讀上傳檔案，保護 Bridge 狀態。Shell、MCP 與受委派的外部 agent 仍有各自的系統權限，可能讀取、修改或傳送資料。
 
 ### ACP agent 安裝器
 

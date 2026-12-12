@@ -996,19 +996,38 @@ so chats reopen after a restart or idle stop), `session/set_config_option`
 (`model` from the gateway's `/v1/models`, `effort`, boolean `fast`), `session/set_mode`
 (`full`, `ask`), `session/close`, `session/prompt` and `session/cancel`. Each turn calls
 `POST <baseUrl>/responses` (OpenAI Responses API, streamed, `store: false`) in a tool
-loop. In `ask` mode shell, file-changing and non-read-only MCP tools go through
-`session/request_permission`, so bridge-side auto-accept applies.
+loop. New chats default to `ask`. Saved modes survive upgrades. In `ask`, shell,
+file changes, external MCP tools (including those with `readOnlyHint`) and privileged
+Codeaw MCP tools require `session/request_permission`. Generic auto-accept and
+delegated approval never answer companion requests. Background shell starts,
+`schedule_cancel` and `fetch_url` require `allow_once` even in `full`. Requests expire
+after two minutes. URL fetch rejects redirects and limits responses to 8 MiB.
+Shell jobs belong to their originating chat. Both foreground and background jobs
+have a default 120-second timeout, capped at 1800 seconds. Timeout requests a process
+tree stop. Native file tools check resolved paths against chat and workspace roots,
+protect bridge state and allow read-only access to device uploads. Shell and external
+processes retain their OS privileges.
 
 Its chats get the codeaw MCP server with the conversation tools and `ask_user`, whatever
 `mcp.conversations` says; companion chats are never targets of conversation tools.
 It also connects to the MCP servers of Claude Code (`~/.claude.json`, user level and the
-project matching the chat's cwd) unless `importClaudeMcp: false`, and to
+project matching the chat's cwd) only with `importClaudeMcp: true`, and to
 `companion.mcpServers`, minus `disabledMcpServers`. Images in tool results go to the
 model and are stored in the log as `codeaw-blob:` references (for every agent).
 
 `initialize._meta.codeaw.companion` is `{supported: true, enabled, configured, agentId,
 name, petId?, homeSessionId?}`. The home chat is the companion's own projectless chat;
-scheduled wake-ups run there unless the schedule names another chat.
+scheduled wake-ups run there unless the schedule names another companion chat.
+
+**Schedule review.** `schedule_create` can only create disabled drafts. A paired
+client reviews the entire prompt, timing, target and silent flag. Send the current
+`reviewId` to `schedules/approve` to enable a draft. The bridge consumes that ID and
+sets `approvedAt`. Editing a companion-created schedule invalidates approval and
+rotates the review ID. Legacy companion schedules require review on upgrade.
+Pending drafts reject both enable and manual run. Every wake-up, including manual
+runs, gets at most eight model steps and only `now`, `memory_read`, `memory_search`
+and `schedule_list`. The bridge skips MCP startup and hosted search. A disallowed
+tool call stops the wake-up with a visible warning even during a silent check-in.
 
 **Wake-ups.** Schedules live in `<dataDir>/companion/schedules.json` and run in the
 bridge, not in the agent. When one fires, the bridge starts a turn without any client:
@@ -1018,13 +1037,21 @@ A busy chat queues reminders and skips check-ins (`silentAllowed`). A check-in t
 nothing to say returns `_meta.codeaw.silent: true`: the agent sends none of that turn's
 updates, the bridge appends `{type: "wakeup_silent", promptId}` and sends no turn-end push;
 clients hide that wake-up message. Missed runs less than 12 hours late (30 minutes for
-check-ins) run once when the bridge starts.
+check-ins) run once when the bridge starts. A persisted `pending` dispatch has an
+unknown outcome after restart. The scheduler records it as `missed` and skips replay.
 
 **Memory.** `<dataDir>/companion/memory/` holds one Markdown file per fact (YAML front
 matter: name, description, type `user|feedback|project|reference|event`, `when` for
-dated events), `profile.md` and `journal/`. After a turn with user text the bridge may
-update memory and logs a `memory` card: `{kind: "memory", saved: [{name, description}],
-removed: [name]}`.
+dated events) and `profile.md`. Existing `journal/` entries are searchable.
+Model tools propose changes in `proposals.json` (up to 32 outstanding). Each has
+`id`, `source` (public session ID), `origin` (`tool` or `extraction`), `created`,
+`baseRevision` (SHA-256 of the file or null), and a payload of `{op:"write",input}`,
+`{op:"delete",name}` or `{op:"profile",text}`. Only a configured `utilityModel`
+enables after-turn extraction, which may only propose writes. Approval checks the
+current revision and fails on conflict. Rejecting a suggestion removes it. Paired
+clients may still edit directly. Deletion moves a fact to `.trash/`, excluded from
+retrieval, with 30-day recovery. Listing or restoring deleted entries prunes expired
+files. Restoration by opaque ID never replaces an existing fact.
 
 | method | params | result |
 |---|---|---|
@@ -1032,11 +1059,14 @@ removed: [name]}`.
 | `_codeaw/companion/configure` | `{settings}` (any of `enabled`, `baseUrl`, `apiKey`, `model`, `effort`, `fast`, `utilityModel`, `mode`, `persona`, `briefing`, `checkins`, `quietHours` (null clears), `importClaudeMcp`, `disabledMcpServers`) | like `get`; written to `config.yaml` keeping comments |
 | `_codeaw/companion/home` | – | `{sessionId}` of the home chat, created on first use |
 | `_codeaw/companion/pets` | – | `{pets: [{id, displayName, description, mimeType, size}]}` from `$CODEX_HOME/pets` |
-| `_codeaw/companion/memory/list` | – | `{profile, memories}` |
+| `_codeaw/companion/memory/list` | – | `{profile, memories, proposals, deleted: [{id, name, deletedAt}]}` |
+| `_codeaw/companion/memory/review` | `{id, accept: boolean}` | `{}` |
+| `_codeaw/companion/memory/restore` | `{id}` | `{}` |
 | `_codeaw/companion/memory/read` / `write` / `delete` | `{name}` / `{name, description, type, body, when?}` / `{name}` | entry and body / `{entry}` / `{deleted}` |
 | `_codeaw/companion/profile/set` | `{text}` | `{}` |
 | `_codeaw/companion/schedules/list` | – | `{schedules}` |
-| `_codeaw/companion/schedules/upsert` | `{schedule: {id?, label, prompt, kind: once\|daily\|weekly\|interval\|cron, at?, inMinutes?, time?, days?, everyMinutes?, from?, to?, cron?, silentAllowed?}}` | `{schedule}`; built-in briefing and check-ins change through `configure` |
+| `_codeaw/companion/schedules/upsert` | `{schedule: {id?, label, prompt, kind: once\|daily\|weekly\|interval\|cron, at?, inMinutes?, time?, days?, everyMinutes?, from?, to?, cron?, silentAllowed?, sessionId?}}` | `{schedule}`; built-in briefing and check-ins change through `configure` |
+| `_codeaw/companion/schedules/approve` | `{id, reviewId}` | `{schedule}` |
 | `_codeaw/companion/schedules/enable` / `delete` / `run` | `{id, enabled}` / `{id}` / `{id}` | `{schedule}` / `{deleted}` / `{outcome, sessionId}` |
 | `_codeaw/companion/activity` | `{limit?}` | `{activity: [{at, scheduleId, label, status, sessionId?, promptId?, note?}]}`, newest first |
 

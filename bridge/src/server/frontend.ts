@@ -147,7 +147,16 @@ export class FrontendConnection implements ClientHandle {
         return { sessionId: await c.ensureHome() };
       }))
       .onRequest("_codeaw/companion/pets", passthrough, () => companionCall((c) => ({ pets: c.pets() })))
-      .onRequest("_codeaw/companion/memory/list", passthrough, () => companionCall((c) => ({ profile: c.memory.profile(), memories: c.memory.list() })))
+      .onRequest("_codeaw/companion/memory/list", passthrough, () => companionCall((c) => ({ profile: c.memory.profile(), memories: c.memory.list(), proposals: c.memory.proposals(), deleted: c.memory.deleted() })))
+      .onRequest("_codeaw/companion/memory/review", passthrough, (ctx) => companionCall((c) => {
+        if (typeof ctx.params.accept !== "boolean") throw new Error("A review decision is required");
+        c.memory.review(String(ctx.params.id ?? ""), ctx.params.accept);
+        return {};
+      }))
+      .onRequest("_codeaw/companion/memory/restore", passthrough, (ctx) => companionCall((c) => {
+        c.memory.restore(String(ctx.params.id ?? ""));
+        return {};
+      }))
       .onRequest("_codeaw/companion/memory/read", passthrough, (ctx) => companionCall((c) => {
         const found = c.memory.read(String(ctx.params.name ?? ""));
         if (!found) throw new Error("No such memory");
@@ -160,6 +169,7 @@ export class FrontendConnection implements ClientHandle {
       .onRequest("_codeaw/companion/profile/set", passthrough, (ctx) => companionCall((c) => { c.memory.setProfile(String(ctx.params.text ?? "")); return {}; }))
       .onRequest("_codeaw/companion/schedules/list", passthrough, () => companionCall((c) => ({ schedules: c.scheduler.list() })))
       .onRequest("_codeaw/companion/schedules/upsert", passthrough, (ctx) => companionCall((c) => ({ schedule: c.upsertSchedule(ctx.params.schedule ?? {}) })))
+      .onRequest("_codeaw/companion/schedules/approve", passthrough, (ctx) => companionCall((c) => ({ schedule: c.scheduler.approve(String(ctx.params.id ?? ""), String(ctx.params.reviewId ?? "")) })))
       .onRequest("_codeaw/companion/schedules/enable", passthrough, (ctx) => companionCall((c) => ({ schedule: c.scheduler.setEnabled(String(ctx.params.id ?? ""), ctx.params.enabled === true) })))
       .onRequest("_codeaw/companion/schedules/delete", passthrough, (ctx) => companionCall((c) => {
         const id = String(ctx.params.id ?? "");

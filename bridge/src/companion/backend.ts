@@ -17,6 +17,8 @@ const log = logger("companion");
 
 export const COMPANION_AGENT_ID = "companion";
 const EFFORTS = ["default", "none", "minimal", "low", "medium", "high", "xhigh", "max"];
+const WAKEUP_TOOLS = new Set(["now", "memory_read", "memory_search", "schedule_list"]);
+
 /** Rough budget (in characters of model input) before old turns are summarized. */
 const CONTEXT_CHARS = 360_000;
 /** Images are kept for the model only in the newest user turns. */
@@ -44,7 +46,7 @@ interface Chat extends SavedChat {
   allowAlways: Set<string>;
 }
 
-interface WakeupMeta { scheduleId?: string; label?: string; prompt?: string; silentAllowed?: boolean }
+interface WakeupMeta { scheduleId?: string; wasEnabled?: boolean; label?: string; prompt?: string; silentAllowed?: boolean }
 
 type ToolEntry =
   | { source: "builtin"; tool: BuiltinTool; fn: FunctionTool }
@@ -169,7 +171,7 @@ export class CompanionBackend implements AgentBackend {
 
   private modes(chat: Chat): acp.SessionModeState {
     return { currentModeId: chat.mode, availableModes: [
-      { id: "full", name: "完全自主", description: "Runs commands, edits files and controls the PC without asking" },
+      { id: "full", name: "完全自主", description: "Allows foreground commands, file edits and MCP calls without asking" },
       { id: "ask", name: "先問我", description: "Shell commands, file changes and PC-control tools need your approval" },
     ] };
   }
@@ -214,6 +216,7 @@ export class CompanionBackend implements AgentBackend {
       }
       if (method === "session/set_mode") {
         if (p.modeId !== "full" && p.modeId !== "ask") throw acp.RequestError.invalidParams(undefined, "Unknown mode");
+        chat.allowAlways.clear();
         chat.mode = p.modeId;
         this.save(chat);
         return {} as T;
@@ -335,18 +338,23 @@ export class CompanionBackend implements AgentBackend {
     }
   }
 
-  private async tools(chat: Chat): Promise<{ entries: Map<string, ToolEntry>; list: Tool[]; servers: Array<{ name: string; tools: number; instructions?: string }>; errors: string[] }> {
+  private async tools(chat: Chat, wakeup: boolean): Promise<{ entries: Map<string, ToolEntry>; list: Tool[]; servers: Array<{ name: string; tools: number; instructions?: string }>; errors: string[] }> {
     const cfg = this.service.config;
     const disabled = new Set(cfg.disabledMcpServers);
     const defs = new Map<string, McpServerDef>();
-    if (cfg.importClaudeMcp) for (const d of claudeMcpServers(chat.cwd)) defs.set(d.name, d);
-    for (const d of fromConfigServers(cfg.mcpServers)) defs.set(d.name, d);
-    for (const d of chat.servers) defs.set(d.name, d);
+    // Never start a configured MCP process on behalf of a timer. Dispatch uses the
+    // same allowlist as discovery, even if a model calls a tool from chat history.
+    if (!wakeup) {
+      if (cfg.importClaudeMcp) for (const d of claudeMcpServers(chat.cwd)) defs.set(d.name, d);
+      for (const d of fromConfigServers(cfg.mcpServers)) defs.set(d.name, d);
+      for (const d of chat.servers) defs.set(d.name, d);
+    }
     const wanted = [...defs.values()].filter((d) => !disabled.has(d.name));
-    const { connections, errors } = await this.service.hub.connect(wanted);
+    const { connections, errors } = wakeup ? { connections: [], errors: [] } : await this.service.hub.connect(wanted);
     const entries = new Map<string, ToolEntry>();
     const list: Tool[] = [];
     for (const tool of this.builtins) {
+      if (wakeup && !WAKEUP_TOOLS.has(tool.name)) continue;
       const fn: FunctionTool = { type: "function", name: tool.name, description: tool.description, parameters: tool.parameters };
       entries.set(tool.name, { source: "builtin", tool, fn });
       list.push(fn);
@@ -365,7 +373,7 @@ export class CompanionBackend implements AgentBackend {
         list.push(fn);
       }
     }
-    if (supportsWebSearch(chat.model)) list.push({ type: "web_search" });
+    if (!wakeup && supportsWebSearch(chat.model)) list.push({ type: "web_search" });
     return { entries, list, servers, errors };
   }
 
@@ -380,26 +388,35 @@ export class CompanionBackend implements AgentBackend {
 
   private risky(entry: ToolEntry): boolean {
     if (entry.source === "builtin") return entry.tool.risky;
-    return entry.server !== "codeaw" && !entry.readOnly;
+    // Only SessionManager supplies the chat-scoped loopback credential. A server
+    // name or the server's readOnlyHint is insufficient for authorization.
+    return entry.conn.def.source !== "chat" || entry.server !== "codeaw" ||
+      !["ask_user", "suggest_replies", "notify", "get_cpa_quota", "list_conversations", "follow_conversation"].includes(entry.tool);
   }
 
   private async approve(chat: Chat, toolCallId: string, entry: ToolEntry, shown: { title: string; kind: acp.ToolKind }, args: unknown, signal: AbortSignal): Promise<boolean> {
-    if (chat.mode !== "ask" || !this.risky(entry)) return true;
+    const oneShot = entry.source === "builtin" && (entry.tool.name === "schedule_cancel" || entry.tool.name === "fetch_url" ||
+      (entry.tool.name === "shell" && (args as { background?: unknown } | null)?.background === true));
+    if (!oneShot && (chat.mode === "full" || !this.risky(entry))) return true;
+    const remember = !oneShot && entry.source === "builtin";
     const key = entry.source === "builtin" ? entry.tool.name : `${entry.server}/${entry.tool}`;
-    if (chat.allowAlways.has(key)) return true;
+    if (remember && chat.allowAlways.has(key)) return true;
     this.release(chat);
     const response = await this.handlers.onPermission(this.id, {
       sessionId: chat.id,
       toolCall: { toolCallId, title: shown.title, kind: shown.kind, status: "pending", rawInput: args as any },
       options: [
         { optionId: "allow_once", name: "允許", kind: "allow_once" },
-        { optionId: "allow_always", name: "這個聊天都允許", kind: "allow_always" },
+        ...(remember ? [{ optionId: "allow_always", name: "這個聊天都允許", kind: "allow_always" as const }] : []),
         { optionId: "reject_once", name: "拒絕", kind: "reject_once" },
       ],
-    }, signal);
+    }, AbortSignal.any([signal, AbortSignal.timeout(120_000)]));
     if (response.outcome.outcome !== "selected") return false;
-    if (response.outcome.optionId === "allow_always") chat.allowAlways.add(key);
-    return response.outcome.optionId.startsWith("allow");
+    if (remember && response.outcome.optionId === "allow_always") {
+      chat.allowAlways.add(key);
+      return true;
+    }
+    return response.outcome.optionId === "allow_once";
   }
 
   private toAcpContent(out: ToolOutput): acp.ToolCallContent[] {
@@ -439,14 +456,18 @@ export class CompanionBackend implements AgentBackend {
     try {
       if (entry.source === "builtin") {
         const ctx: ToolContext = {
-          cwd: chat.cwd, sessionId: chat.id, signal, memory: this.service.memory, scheduler: this.service.scheduler,
-          homeSessionId: this.service.homeBackendId(),
+          cwd: chat.cwd, filePath: this.service.filePaths(chat.cwd), sessionId: `${this.id}:${chat.id}`, signal, memory: this.service.memory, scheduler: this.service.scheduler,
+          homeSessionId: this.service.homeSessionId(),
           progress: (text) => this.emit(chat, { sessionUpdate: "tool_call_update", toolCallId, content: [{ type: "content", content: { type: "text", text: "```\n" + clip(text.trim(), 8000) + "\n```" } }] }),
         };
         const out = await entry.tool.run(args, ctx);
         if (entry.tool.name === "memory_write" && !out.isError && typeof args.name === "string") written.add(args.name);
         if (entry.tool.name.startsWith("schedule_") && !out.isError) this.service.schedulesChanged();
         return finish(out);
+      }
+      if (entry.conn.def.source === "chat" && entry.server === "codeaw" && entry.tool === "show_files" && Array.isArray(args?.files)) {
+        const resolve = this.service.filePaths(chat.cwd);
+        for (const file of args.files) resolve(typeof file === "string" ? file : file?.path);
       }
       const result = await entry.conn.call(entry.tool, args && typeof args === "object" ? args : {}, signal);
       const text = result.content.filter((c) => c.type === "text").map((c) => (c as any).text).join("\n");
@@ -461,6 +482,12 @@ export class CompanionBackend implements AgentBackend {
     if (chat.turn) throw acp.RequestError.invalidRequest(undefined, "The companion is already answering in this chat");
     const abort = new AbortController();
     const wakeup: WakeupMeta | undefined = meta.wakeup && typeof meta.wakeup === "object" ? meta.wakeup : undefined;
+    if (wakeup?.scheduleId) {
+      // A queued reminder can outlive its schedule or be disabled while waiting.
+      const current = this.service.scheduler.get(wakeup.scheduleId);
+      if (!this.service.enabled || !current || current.reviewId || current.prompt !== wakeup.prompt ||
+          (wakeup.wasEnabled && !current.enabled)) return { stopReason: "cancelled" };
+    }
     chat.turn = { abort, ...(wakeup?.silentAllowed ? { hold: [] } : {}) };
     const signal = abort.signal;
     const usage: Usage = { inputTokens: 0, outputTokens: 0, cachedTokens: 0, reasoningTokens: 0, totalTokens: 0 };
@@ -469,6 +496,7 @@ export class CompanionBackend implements AgentBackend {
     let silentGate = wakeup?.silentAllowed === true;
     let held = "";
     let silent = false;
+    let blocked = false;
     const isHome = this.service.homeBackendId() === chat.id;
     try {
       if (!chat.titled) {
@@ -480,16 +508,16 @@ export class CompanionBackend implements AgentBackend {
       await this.compact(chat, signal);
       chat.items.push({ type: "message", role: "user", content: this.userContent(blocks, wakeup) });
       this.save(chat);
-      const { entries, list, servers, errors } = await this.tools(chat);
+      const { entries, list, servers, errors } = await this.tools(chat, !!wakeup);
       const canDelegate = [...entries.keys()].some((n) => n.endsWith("__create_conversation"));
-      const maxSteps = this.service.config.maxSteps;
+      const maxSteps = wakeup ? Math.min(8, this.service.config.maxSteps) : this.service.config.maxSteps;
       for (let step = 0; step < maxSteps; step++) {
         if (signal.aborted) break;
         const memory = this.service.memory;
         const instructions = systemPrompt({
           config: this.service.config, profile: memory.profile(), memoryIndex: memory.index(),
           upcoming: this.service.upcomingText(), cwd: chat.cwd, hostName: this.service.hostName, isHome,
-          servers, serverErrors: errors, summary: chat.summary, canDelegate, webSearch: supportsWebSearch(chat.model),
+          servers, serverErrors: errors, summary: chat.summary, canDelegate, wakeup: !!wakeup, webSearch: !wakeup && supportsWebSearch(chat.model),
         });
         let stepText = "";
         const result = await this.service.client().stream({
@@ -527,6 +555,14 @@ export class CompanionBackend implements AgentBackend {
         const outputs = await Promise.all(result.calls.map((call) => this.runTool(chat, call, entries, signal, written)));
         chat.items.push(...outputs);
         this.save(chat);
+        if (wakeup && result.calls.some((call) => !entries.has(call.name))) {
+          // Do not let a model retry a policy denial or hide it in a silent check-in.
+          this.release(chat);
+          this.update(chat, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "\n排程要求使用未授權的工具，已阻擋並停止本次執行。" } });
+          blocked = true;
+          silentGate = false;
+          break;
+        }
         if (step === maxSteps - 1) this.emit(chat, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "\n\n（已達到這個回合的步驟上限，先停在這裡。）" } });
       }
       if (silentGate && held.trim().toLowerCase() === SILENT) silent = true;
@@ -540,7 +576,7 @@ export class CompanionBackend implements AgentBackend {
       return {
         stopReason: "end_turn",
         usage: { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, totalTokens: usage.totalTokens, thoughtTokens: usage.reasoningTokens, cachedReadTokens: usage.cachedTokens },
-        ...(silent ? { _meta: { codeaw: { silent: true } } } : {}),
+        ...(blocked || silent ? { _meta: { codeaw: blocked ? { blocked: true } : { silent: true } } } : {}),
       };
     } catch (error) {
       if (signal.aborted || (error as Error)?.name === "AbortError") return { stopReason: "cancelled" };

@@ -85,10 +85,10 @@ export const CompanionSchema = z.object({
   effort: z.enum(["default", "none", "minimal", "low", "medium", "high", "xhigh", "max"]).default("medium"),
   /** Ask for priority processing (`service_tier: "priority"`). */
   fast: z.boolean().default(false),
-  /** Cheaper model for memory extraction and compaction; the chat model when unset. */
+  /** Opt in to memory suggestions. Compaction alone falls back to the chat model. */
   utilityModel: z.string().optional(),
-  /** `full`: never ask. `ask`: shell, writes and PC-control tools go through the app's approval. */
-  mode: z.enum(["full", "ask"]).default("full"),
+  /** Interactive permissions. Wake-ups always use a restricted tool set. */
+  mode: z.enum(["full", "ask"]).default("ask"),
   persona: z.object({
     name: z.string().min(1).max(40).default("喵喵"),
     personality: z.string().max(4000).default("一隻溫暖、貼心又有點愛撒嬌的貓咪助理。說話簡短自然，像朋友傳訊息，偶爾用「喵」結尾，但做事認真可靠。"),
@@ -108,7 +108,7 @@ export const CompanionSchema = z.object({
   /** No proactive messages in this window (reminders the user asked for still fire). */
   quietHours: z.object({ from: ClockSchema, to: ClockSchema }).optional(),
   /** Also use the MCP servers configured for Claude Code (~/.claude.json). */
-  importClaudeMcp: z.boolean().default(true),
+  importClaudeMcp: z.boolean().default(false),
   mcpServers: z.record(z.string().regex(/^[A-Za-z0-9_-]+$/), McpServerSpecSchema).default({}),
   /** MCP servers (by name) the companion must not use. */
   disabledMcpServers: z.array(z.string()).default([]),

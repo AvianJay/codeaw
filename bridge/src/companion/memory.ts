@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import YAML from "yaml";
@@ -26,6 +27,21 @@ export interface MemoryWrite {
   source?: string;
   when?: string;
 }
+
+type MemoryChange =
+  | { op: "write"; input: MemoryWrite }
+  | { op: "delete"; name: string }
+  | { op: "profile"; text: string };
+
+type Proposal = MemoryChange & {
+  id: string;
+  source: string;
+  origin: "tool" | "extraction";
+  created: string;
+  baseRevision: string | null;
+};
+
+const TRASH_TTL = 30 * 86_400_000;
 
 export interface SearchHit { kind: "memory" | "journal"; name: string; description: string; excerpt: string; score: number }
 
@@ -86,6 +102,7 @@ export class MemoryStore {
   }
 
   private file(name: string): string {
+    if (name === PROFILE || name === "memory") throw new Error("Reserved memory name");
     if (!NAME.test(name)) throw new Error(`Invalid memory name "${name}": use lower-case letters, digits and dashes`);
     return path.join(this.dir, `${name}.md`);
   }
@@ -116,7 +133,7 @@ export class MemoryStore {
     for (const file of names) {
       if (!file.endsWith(".md") || file === "MEMORY.md") continue;
       const name = file.slice(0, -3);
-      if (name === PROFILE || !NAME.test(name)) continue;
+      if (name === PROFILE || name === "memory" || !NAME.test(name)) continue;
       try {
         const parsed = this.parse(name, fs.readFileSync(path.join(this.dir, file), "utf8"));
         if (parsed) entries.push(parsed.entry);
@@ -130,12 +147,19 @@ export class MemoryStore {
     catch { return undefined; }
   }
 
-  write(input: MemoryWrite): MemoryEntry {
+  private normalize(input: MemoryWrite): MemoryWrite {
     const name = NAME.test(input.name) ? input.name : memorySlug(input.name);
-    if (name === PROFILE) throw new Error("Use the profile to change the core profile");
+    this.file(name);
     const body = String(input.body ?? "").trim();
     if (!body) throw new Error("A memory needs a body");
     if (body.length > MAX_BODY) throw new Error(`A memory body is limited to ${MAX_BODY} characters`);
+    return { ...input, name, body, description: String(input.description ?? "").slice(0, 300),
+      type: MEMORY_TYPES.includes(input.type as MemoryType) ? input.type : undefined, when: input.when?.slice(0, 64) };
+  }
+
+  write(raw: MemoryWrite): MemoryEntry {
+    const input = this.normalize(raw);
+    const { name, body } = input;
     const previous = this.read(name);
     const now = new Date().toISOString();
     const type: MemoryType = MEMORY_TYPES.includes(input.type as MemoryType) ? input.type as MemoryType : previous?.entry.type ?? "user";
@@ -153,10 +177,87 @@ export class MemoryStore {
     return entry;
   }
 
+  private revision(change: MemoryChange): string | null {
+    const file = change.op === "profile" ? path.join(this.dir, "profile.md")
+      : this.file(change.op === "write" ? change.input.name : change.name);
+    try {
+      return crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw error;
+    }
+  }
+
+  // Pending suggestions are deliberately absent from list, index, search and model context.
+  private get queueFile(): string { return path.join(this.dir, "proposals.json"); }
+
+  proposals(): Proposal[] {
+    if (!fs.existsSync(this.queueFile)) return [];
+    const items = JSON.parse(fs.readFileSync(this.queueFile, "utf8"));
+    if (!Array.isArray(items)) throw new Error("Invalid memory proposal queue");
+    return items;
+  }
+
+  propose(change: MemoryChange, source: string, origin: Proposal["origin"] = "tool"): Proposal {
+    if (origin === "extraction" && change.op !== "write") throw new Error("Extraction can only suggest writes");
+    if (change.op === "write") change = { op: "write", input: this.normalize({ ...change.input, source }) };
+    if (change.op === "profile" && (!change.text.trim() || change.text.length > MAX_BODY)) throw new Error("Invalid profile length");
+    const baseRevision = this.revision(change);
+    if (change.op === "delete" && !baseRevision) throw new Error("No such memory");
+    const items = this.proposals();
+    if (items.length >= 32) throw new Error("Review pending memory suggestions first");
+    const item = { ...change, id: crypto.randomUUID(), source, origin, created: new Date().toISOString(), baseRevision };
+    writeFileAtomic(this.queueFile, JSON.stringify([...items, item]));
+    return item;
+  }
+
+  review(id: string, accept: boolean): void {
+    const items = this.proposals();
+    const item = items.find((p) => p.id === id);
+    if (!item) throw new Error("No such pending suggestion");
+    if (accept) {
+      if (this.revision(item) !== item.baseRevision) throw new Error("The original changed. Discard this suggestion and review the current memory.");
+      if (item.op === "write") this.write(item.input);
+      else if (item.op === "profile") this.setProfile(item.text);
+      else this.delete(item.name);
+    }
+    writeFileAtomic(this.queueFile, JSON.stringify(items.filter((p) => p.id !== id)));
+  }
+
+  private get trashDir(): string { return path.join(this.dir, ".trash"); }
+
+  deleted(): Array<{ id: string; name: string; deletedAt: string }> {
+    if (!fs.existsSync(this.trashDir)) return [];
+    const result = [];
+    for (const file of fs.readdirSync(this.trashDir, { withFileTypes: true })) {
+      const match = /^([a-z0-9-]+)\.(\d{13})\.([a-f0-9-]{36})\.md$/.exec(file.name);
+      if (!file.isFile() || !match) continue;
+      const [, name, stamp, id] = match;
+      if (Date.now() - Number(stamp) >= TRASH_TTL) {
+        fs.rmSync(path.join(this.trashDir, file.name), { force: true });
+        continue;
+      }
+      result.push({ id, name, deletedAt: new Date(Number(stamp)).toISOString() });
+    }
+    return result.sort((a, b) => b.deletedAt.localeCompare(a.deletedAt));
+  }
+
+  restore(id: string): void {
+    const item = this.deleted().find((d) => d.id === id);
+    if (!item) throw new Error("No such deleted memory");
+    const from = path.join(this.trashDir, `${item.name}.${Date.parse(item.deletedAt)}.${item.id}.md`);
+    const dest = this.file(item.name);
+    if (fs.existsSync(dest)) throw new Error("A memory with this name already exists");
+    fs.copyFileSync(from, dest, fs.constants.COPYFILE_EXCL);
+    fs.unlinkSync(from);
+    this.writeIndex();
+  }
+
   delete(name: string): boolean {
     const file = this.file(name);
     if (!fs.existsSync(file)) return false;
-    fs.rmSync(file);
+    fs.mkdirSync(this.trashDir, { recursive: true });
+    fs.renameSync(file, path.join(this.trashDir, `${name}.${Date.now()}.${crypto.randomUUID()}.md`));
     this.writeIndex();
     return true;
   }

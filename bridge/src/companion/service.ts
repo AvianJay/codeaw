@@ -15,18 +15,17 @@ import { McpHub } from "./mcp-client.js";
 import { MemoryStore, MEMORY_TYPES } from "./memory.js";
 import { memoryExtractionPrompt } from "./prompt.js";
 import { Scheduler, type FireResult, type Schedule, type ScheduleInput } from "./scheduler.js";
-import { localNow, stopAllJobs } from "./tools.js";
+import { companionPaths, localNow, stopAllJobs } from "./tools.js";
 
 const log = logger("companion");
 const MODELS_TTL_MS = 10 * 60_000;
 
 export const BRIEFING_PROMPT = `Daily briefing. Prepare the user's morning message:
 1. Check the "Coming up" list and memory_search for today's and this week's deadlines, exams and appointments.
-2. Check schedule_list for reminders due today, and whether any delegated coding chats (list_conversations / follow_conversation) finished or are waiting for the user.
-3. If you can search the web, add anything clearly relevant to the user's plans (weather for an outdoor plan, an announcement they follow). Skip news otherwise.
+2. Check schedule_list for reminders due today.
 Then send one short good-morning message: what is due today, what is coming soon, what needs their decision, and at most three suggestions. Leave out empty sections.`;
 
-export const CHECKIN_PROMPT = `Routine check-in. Look at the "Coming up" list, pending follow-ups you promised, your schedules, and any delegated chats that may have finished or are waiting.
+export const CHECKIN_PROMPT = `Routine check-in. Look at the "Coming up" list, pending follow-ups you promised, and your schedules. Do not infer the state of other chats.
 If something deserves the user's attention right now (a deadline within about a day they may not be ready for, a finished or failed task, something they asked you to watch), send a brief message about it.
 Otherwise stay silent.`;
 
@@ -93,6 +92,8 @@ export class CompanionService {
   static wanted(loaded: LoadedConfig): boolean {
     return !!loaded.config.companion && loaded.config.companion.enabled;
   }
+
+  filePaths(cwd: string) { return companionPaths(this.loaded, cwd); }
 
   get config(): CompanionConfig {
     return this.loaded.config.companion ?? CompanionSchema.parse({});
@@ -171,13 +172,19 @@ export class CompanionService {
 
   /** Called by the scheduler: starts (or queues) a wake-up turn in the target chat. */
   private async fire(s: Schedule): Promise<FireResult> {
-    if (!this.config.apiKey || !this.manager) return { outcome: "failed", error: "The companion is not configured" };
-    const sessionId = s.sessionId ?? await this.ensureHome();
+    if (!this.enabled || !this.config.apiKey || !this.manager) return { outcome: "failed", error: "The companion is not configured" };
+    // Older schedules stored the backend UUID without the public agent prefix.
+    const target = s.sessionId ?? await this.ensureHome();
+    const sessionId = target.includes(":") ? target : `${COMPANION_AGENT_ID}:${target}`;
+    if (!sessionId.startsWith(`${COMPANION_AGENT_ID}:`) || !this.manager.hasSession(sessionId)) {
+      return { outcome: "failed", error: "A wake-up needs an existing companion chat" };
+    }
     const started = await this.manager.startBridgeTurn(sessionId, `⏰ ${s.label}`, {
-      wakeup: { scheduleId: s.id, label: s.label, prompt: s.prompt, silentAllowed: s.silentAllowed },
+      wakeup: { scheduleId: s.id, wasEnabled: s.enabled, label: s.label, prompt: s.prompt, silentAllowed: s.silentAllowed },
     }, { queueIfBusy: !s.silentAllowed });
     if (started.outcome === "busy") return { outcome: "busy", sessionId };
     const done = started.done.then((r) => {
+      if ((r._meta as any)?.codeaw?.blocked) return "failed" as const;
       if (r.stopReason === "cancelled") return "cancelled" as const;
       return (r._meta as any)?.codeaw?.silent ? "silent" as const : "ok" as const;
     }, () => "failed" as const);
@@ -198,28 +205,21 @@ export class CompanionService {
   // ───────────────────────────── memory after a turn ─────────────────────────────
 
   async afterTurn(backendId: string, userText: string, answer: string, written: Set<string>, model: string): Promise<void> {
-    if (!userText.trim() || !this.backend) return;
+    if (!userText.trim() || !this.backend || !this.config.utilityModel?.trim()) return;
     const sessionId = `${COMPANION_AGENT_ID}:${backendId}`;
     try {
       const raw = await this.backend.utility(model, memoryExtractionPrompt(this.memory.index(), localNow()),
-        `User:\n${userText.slice(0, 6000)}\n\nAssistant:\n${answer.slice(0, 6000)}\n\nMemories the assistant already saved this turn: ${[...written].join(", ") || "none"}`);
+        `User:\n${userText.slice(0, 6000)}\n\nAssistant:\n${answer.slice(0, 6000)}\n\nMemories the assistant already proposed this turn: ${[...written].join(", ") || "none"}`);
       const json = raw.slice(raw.indexOf("{"), raw.lastIndexOf("}") + 1);
       if (!json) return;
       const ops = (JSON.parse(json)?.ops ?? []) as any[];
-      const saved: Array<{ name: string; description: string }> = [];
-      const removed: string[] = [];
+      if (!Array.isArray(ops)) return;
       for (const op of ops.slice(0, 6)) {
-        if (op?.op === "write" && typeof op.name === "string" && typeof op.body === "string" && !written.has(op.name)) {
-          const entry = this.memory.write({ name: op.name, description: String(op.description ?? ""), type: MEMORY_TYPES.includes(op.type) ? op.type : "user",
-            body: op.body, when: typeof op.when === "string" && op.when ? op.when : undefined, source: sessionId });
-          saved.push({ name: entry.name, description: entry.description });
-        } else if (op?.op === "delete" && typeof op.name === "string" && this.memory.delete(op.name)) removed.push(op.name);
+        if (op?.op !== "write" || typeof op.name !== "string" || typeof op.body !== "string" || written.has(op.name)) continue;
+        this.memory.propose({ op: "write", input: { name: op.name, description: String(op.description ?? ""),
+          type: MEMORY_TYPES.includes(op.type) ? op.type : "user", body: op.body,
+          when: typeof op.when === "string" && op.when ? op.when : undefined } }, sessionId, "extraction");
       }
-      for (const name of written) {
-        const m = this.memory.read(name);
-        if (m && !saved.some((s) => s.name === name)) saved.push({ name, description: m.entry.description });
-      }
-      if ((saved.length || removed.length) && this.manager?.hasSession(sessionId)) this.manager.showCard(sessionId, { kind: "memory", saved, removed });
     } catch (error) {
       log.warn(`memory update failed: ${(error as Error).message}`);
     }
@@ -331,6 +331,9 @@ export class CompanionService {
 
   // Schedule helpers for the app.
   upsertSchedule(input: ScheduleInput): Schedule {
+    if (input.sessionId && (!input.sessionId.startsWith(`${COMPANION_AGENT_ID}:`) || !this.manager?.hasSession(input.sessionId))) {
+      throw new Error("A wake-up needs an existing companion chat");
+    }
     const existing = input.id ? this.scheduler.get(input.id) : undefined;
     if (existing?.builtin) throw new Error("Change the briefing and check-ins in the companion settings");
     return this.scheduler.upsert(input, "user");

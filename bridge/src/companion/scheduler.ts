@@ -39,7 +39,10 @@ export interface Schedule {
   nextRun?: string;
   lastRun?: string;
   lastStatus?: RunStatus;
-  /** Fired, but the turn has not been confirmed as read yet (retried after a restart). */
+  /** A paired client must approve the exact draft before it can run. */
+  reviewId?: string;
+  approvedAt?: string;
+  /** Dispatch was attempted. After a crash its outcome is unknown. */
   pending?: { firedAt: string; promptId?: string };
 }
 
@@ -268,6 +271,26 @@ export class Scheduler {
     this.now = opts.now ?? (() => new Date());
     const saved = readJson<{ schedules?: Schedule[] }>(this.file, {});
     this.schedules = Array.isArray(saved.schedules) ? saved.schedules.filter((s) => s && typeof s.id === "string") : [];
+    let changed = false;
+    for (const s of this.schedules) {
+      if (s.pending) {
+        this.record({ at: this.now().toISOString(), scheduleId: s.id, label: s.label, status: "missed",
+          promptId: s.pending.promptId, note: "Interrupted dispatch. Outcome unknown, no automatic retry." });
+        delete s.pending;
+        s.lastStatus = "missed";
+        if (s.kind === "once") s.enabled = false;
+        else s.nextRun = nextRun(s, this.now())?.toISOString();
+        changed = true;
+      }
+      // Legacy assistant-created schedules predate review. Never grandfather them in.
+      if (s.createdBy === "companion" && !s.approvedAt && (!s.reviewId || s.enabled || s.nextRun)) {
+        s.reviewId ||= crypto.randomUUID();
+        s.enabled = false;
+        delete s.nextRun;
+        changed = true;
+      }
+    }
+    if (changed) this.save();
   }
 
   start(): void {
@@ -316,9 +339,11 @@ export class Scheduler {
 
   upsert(input: ScheduleInput, createdBy: Schedule["createdBy"] = "user", builtin?: Schedule["builtin"]): Schedule {
     const now = this.now();
+    if (createdBy === "companion" && input.id) throw new Error("The companion can only propose new schedules");
     const valid = validateSchedule(input, now);
     const existing = input.id ? this.schedules.find((s) => s.id === input.id) : undefined;
     if (input.id && !existing) throw new Error(`Unknown schedule ${input.id}`);
+    if (existing && !builtin && this.live.has(existing.id)) throw new Error("This schedule is already running");
     if (!existing && this.schedules.length >= MAX_SCHEDULES) throw new Error("Too many schedules; cancel some first");
     const s: Schedule = {
       ...(existing ?? {}),
@@ -333,15 +358,43 @@ export class Scheduler {
     // Keys a kind does not use must not linger from an earlier kind.
     for (const key of ["at", "time", "days", "everyMinutes", "from", "to", "cron"] as const) if (!(key in valid)) delete s[key];
     s.nextRun = nextRun(s, new Date(now.getTime() - 1000))?.toISOString();
-    if (existing) Object.assign(existing, s);
+    if (s.createdBy === "companion") {
+      s.enabled = false;
+      delete s.nextRun;
+      delete s.approvedAt;
+      s.reviewId = crypto.randomUUID();
+    }
+    if (existing) this.schedules[this.schedules.indexOf(existing)] = s;
     else this.schedules.push(s);
     this.save();
     return { ...s };
   }
 
+  approve(id: string, reviewId: string): Schedule {
+    const s = this.schedules.find((x) => x.id === id);
+    if (!s || s.createdBy !== "companion" || !reviewId || s.reviewId !== reviewId) {
+      throw new Error("This draft has changed or was already reviewed. Refresh schedules.");
+    }
+    const now = this.now();
+    const next = nextRun(s, now);
+    if (!next) throw new Error("No future run. Edit the schedule first.");
+    const approved = { ...s, nextRun: next.toISOString(), enabled: true, approvedAt: now.toISOString() };
+    delete approved.reviewId;
+    const index = this.schedules.indexOf(s);
+    this.schedules[index] = approved;
+    try {
+      this.save();
+    } catch (error) {
+      this.schedules[index] = s;
+      throw error;
+    }
+    return { ...approved };
+  }
+
   setEnabled(id: string, enabled: boolean): Schedule {
     const s = this.schedules.find((x) => x.id === id);
     if (!s) throw new Error(`Unknown schedule ${id}`);
+    if (enabled && s.reviewId) throw new Error("Schedule needs approval");
     s.enabled = enabled;
     s.nextRun = enabled ? nextRun(s, this.now())?.toISOString() : s.nextRun;
     this.save();
@@ -375,34 +428,25 @@ export class Scheduler {
     try {
       const now = this.now();
       for (const s of [...this.schedules]) {
-        if (!s.enabled || this.live.has(s.id)) continue;
-        if (s.pending) {
-          // A run from before a restart never reached the model: try it once more while it is fresh.
-          const age = now.getTime() - new Date(s.pending.firedAt).getTime();
-          if (!(age < (s.silentAllowed ? SILENT_LATE_LIMIT_MS : LATE_LIMIT_MS))) {
-            this.finish(s, "missed", undefined, "The bridge stopped before this ran");
-            continue;
-          }
-        } else {
-          if (!s.nextRun) {
-            s.nextRun = nextRun(s, new Date(now.getTime() - 1000))?.toISOString();
-            if (!s.nextRun) continue;
-            this.save();
-          }
-          const due = new Date(s.nextRun);
-          if (due.getTime() > now.getTime()) continue;
-          const late = now.getTime() - due.getTime();
-          if (late > (s.silentAllowed ? SILENT_LATE_LIMIT_MS : LATE_LIMIT_MS)) {
-            this.record({ at: now.toISOString(), scheduleId: s.id, label: s.label, status: "missed", note: "The PC was off or the bridge was not running" });
-            this.advance(s, now, "missed");
-            continue;
-          }
-          const quiet = this.opts.quietHours?.();
-          if (s.silentAllowed && quiet && inWindow(now, quiet.from, quiet.to)) {
-            this.record({ at: now.toISOString(), scheduleId: s.id, label: s.label, status: "skipped", note: "quiet hours" });
-            this.advance(s, now, "skipped");
-            continue;
-          }
+        if (!this.schedules.includes(s) || !s.enabled || s.reviewId || this.live.has(s.id)) continue;
+        if (!s.nextRun) {
+          s.nextRun = nextRun(s, new Date(now.getTime() - 1000))?.toISOString();
+          if (!s.nextRun) continue;
+          this.save();
+        }
+        const due = new Date(s.nextRun);
+        if (due.getTime() > now.getTime()) continue;
+        const late = now.getTime() - due.getTime();
+        if (late > (s.silentAllowed ? SILENT_LATE_LIMIT_MS : LATE_LIMIT_MS)) {
+          this.record({ at: now.toISOString(), scheduleId: s.id, label: s.label, status: "missed", note: "The PC was off or the bridge was not running" });
+          this.advance(s, now, "missed");
+          continue;
+        }
+        const quiet = this.opts.quietHours?.();
+        if (s.silentAllowed && quiet && inWindow(now, quiet.from, quiet.to)) {
+          this.record({ at: now.toISOString(), scheduleId: s.id, label: s.label, status: "skipped", note: "quiet hours" });
+          this.advance(s, now, "skipped");
+          continue;
         }
         await this.fire(s, now);
       }
@@ -415,6 +459,7 @@ export class Scheduler {
   async runNow(id: string): Promise<FireResult> {
     const s = this.schedules.find((x) => x.id === id);
     if (!s) throw new Error(`Unknown schedule ${id}`);
+    if (s.reviewId) throw new Error("Schedule needs approval");
     if (this.live.has(s.id)) throw new Error("This schedule is already running");
     return this.fire(s, this.now(), false);
   }
@@ -467,13 +512,13 @@ export class Scheduler {
     void result.done.then((end) => {
       this.live.delete(s.id);
       const current = this.schedules.find((x) => x.id === s.id);
-      if (!current) return;
+      if (current !== s) return;
       if (end === "cancelled" && !timetable) return;
       this.finish(current, end === "silent" ? "silent" : end === "ok" ? "ok" : end === "cancelled" ? "skipped" : "failed", result);
     }, () => {
       this.live.delete(s.id);
       const current = this.schedules.find((x) => x.id === s.id);
-      if (current) this.finish(current, "failed", result);
+      if (current === s) this.finish(current, "failed", result);
     });
     return result;
   }

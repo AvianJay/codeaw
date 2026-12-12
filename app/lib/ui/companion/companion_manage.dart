@@ -66,7 +66,7 @@ class _MemoryTab extends StatefulWidget {
 }
 
 class _MemoryTabState extends State<_MemoryTab> {
-  Future<({String profile, List<CompanionMemory> memories})>? _load;
+  Future<CompanionMemories>? _load;
 
   @override
   void initState() {
@@ -74,7 +74,54 @@ class _MemoryTabState extends State<_MemoryTab> {
     _load = widget.api.memories();
   }
 
-  void _reload() => setState(() => _load = widget.api.memories());
+  void _reload() {
+    if (!mounted) return;
+    setState(() {
+      _load = widget.api.memories();
+    });
+  }
+
+  Future<void> _review(MemoryProposal p, String profile) async {
+    String? current;
+    if (p.op == 'profile') {
+      current = profile;
+    } else if (p.replacing) {
+      current = (await _guard(context, () => widget.api.readMemory(p.name)))?.body;
+    }
+    if (!mounted) return;
+    final input = p.input;
+    final accept = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(p.action),
+        content: SingleChildScrollView(
+          child: SelectableText([
+            p.name,
+            '${p.automatic ? '對話後整理' : '夥伴提議'} · ${p.source}',
+            if (p.replacing) '目前內容\n${current ?? '無法讀取'}',
+            if (input != null) ...[
+              '${_memoryTypes[input['type']] ?? input['type'] ?? '記憶'} · ${input['description']}',
+              if (input['when'] != null) '日期 ${input['when']}',
+              '建議內容\n${input['body']}',
+            ],
+            if (p.op == 'profile') '建議內容\n${p.json['text']}',
+            if (p.op == 'delete') '忘記後可在 30 天內復原。',
+          ].join('\n\n')),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('稍後')),
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('捨棄')),
+          FilledButton(
+            onPressed: p.replacing && current == null ? null : () => Navigator.pop(ctx, true),
+            child: Text(p.op == 'delete' ? '確認忘記' : '接受'),
+          ),
+        ],
+      ),
+    );
+    if (accept == null || !mounted) return;
+    await _guard(context, () => widget.api.reviewMemory(p.id, accept));
+    _reload();
+  }
 
   Future<void> _editProfile(String current) async {
     final text = await _textDialog(context, title: '核心檔案', initial: current, hint: '名字、學校／工作、語言、時區、重要偏好…', lines: 10);
@@ -134,15 +181,46 @@ class _MemoryTabState extends State<_MemoryTab> {
           final data = snap.data;
           if (data == null) return const Center(child: CircularProgressIndicator());
           return RefreshIndicator(
-            onRefresh: () async => _reload(),
+            onRefresh: () async {
+              _reload();
+              await _load;
+            },
             child: ListView(
+              physics: const AlwaysScrollableScrollPhysics(),
               padding: const EdgeInsets.fromLTRB(12, 12, 12, 88),
               children: [
+                for (final p in data.proposals)
+                  ListTile(
+                    leading: const Icon(Icons.rate_review_outlined),
+                    title: Text('待審核 · ${p.action}'),
+                    subtitle: Text(p.name),
+                    trailing: const Icon(Icons.chevron_right),
+                    onTap: () => _review(p, data.profile),
+                  ),
+                if (data.deleted.isNotEmpty)
+                  ExpansionTile(
+                    leading: const Icon(Icons.delete_outline),
+                    title: const Text('最近忘記的記憶（保留 30 天）'),
+                    children: [
+                      for (final d in data.deleted)
+                        ListTile(
+                          title: Text(d.name),
+                          subtitle: Text(_short(d.deletedAt)),
+                          trailing: TextButton(
+                            onPressed: () async {
+                              await _guard(context, () => widget.api.restoreMemory(d.id));
+                              _reload();
+                            },
+                            child: const Text('復原'),
+                          ),
+                        ),
+                    ],
+                  ),
                 Card(
                   child: ListTile(
                     leading: const Icon(Icons.badge_outlined),
                     title: const Text('核心檔案'),
-                    subtitle: Text(data.profile.isEmpty ? '還沒有內容，聊天時夥伴會自己補上' : data.profile, maxLines: 4, overflow: TextOverflow.ellipsis),
+                    subtitle: Text(data.profile.isEmpty ? '點一下填寫你的偏好' : data.profile, maxLines: 4, overflow: TextOverflow.ellipsis),
                     onTap: () => _editProfile(data.profile),
                   ),
                 ),
@@ -150,7 +228,7 @@ class _MemoryTabState extends State<_MemoryTab> {
                 if (data.memories.isEmpty)
                   Padding(
                     padding: const EdgeInsets.all(24),
-                    child: Text('還沒有記憶。聊天時說「記住…」，或讓夥伴自己記下重要的事。', textAlign: TextAlign.center, style: TextStyle(color: scheme.outline)),
+                    child: Text('還沒有記憶。可以手動新增，或在聊天時說「記住…」後，來這裡審核。', textAlign: TextAlign.center, style: TextStyle(color: scheme.outline)),
                   ),
                 for (final m in data.memories)
                   ListTile(
@@ -278,7 +356,38 @@ class _SchedulesTabState extends State<_SchedulesTab> {
     _load = widget.api.schedules();
   }
 
-  void _reload() => setState(() => _load = widget.api.schedules());
+  void _reload() {
+    if (!mounted) return;
+    setState(() {
+      _load = widget.api.schedules();
+    });
+  }
+
+  Future<void> _review(CompanionSchedule s) async {
+    final approved = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('審核夥伴排程'),
+        content: SingleChildScrollView(
+          child: SelectableText([
+            s.label,
+            if (s.kind == 'once') '${s.when}（本地時間，${s.json['at']}）' else '${s.when}（電腦時間）',
+            '對話 · ${s.json['sessionId'] ?? '夥伴主對話'}',
+            s.silentAllowed ? '可保持安靜，遵守勿擾時段' : '將傳送提醒',
+            '喚醒後只能查時間、記憶和排程。每次執行都會使用模型額度。',
+            '完整指示\n${s.prompt}',
+          ].join('\n\n')),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('稍後')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('批准並啟用')),
+        ],
+      ),
+    );
+    if (approved != true || !mounted) return;
+    await _guard(context, () => widget.api.approveSchedule(s.id, s.reviewId!));
+    _reload();
+  }
 
   Future<void> _toggle(CompanionSchedule s, bool on) async {
     if (s.builtin != null) {
@@ -303,8 +412,13 @@ class _SchedulesTabState extends State<_SchedulesTab> {
   Future<void> _menu(CompanionSchedule s, String action) async {
     switch (action) {
       case 'run':
-        await _guard(context, () => widget.api.runSchedule(s.id));
-        if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('已喚醒夥伴')));
+        final result = await _guard(context, () => widget.api.runSchedule(s.id));
+        if (mounted && result != null) {
+          final message = switch (result) {'busy' => '對話忙碌，已略過', 'queued' => '已排隊', _ => '已喚醒夥伴'};
+          ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+        }
+      case 'edit':
+        await _edit(s);
       case 'delete':
         await _guard(context, () => widget.api.deleteSchedule(s.id));
     }
@@ -323,12 +437,17 @@ class _SchedulesTabState extends State<_SchedulesTab> {
           final list = snap.data;
           if (list == null) return const Center(child: CircularProgressIndicator());
           final sorted = [...list]..sort((a, b) {
+              if (a.needsReview != b.needsReview) return a.needsReview ? -1 : 1;
               if ((a.builtin != null) != (b.builtin != null)) return a.builtin != null ? -1 : 1;
               return (a.nextRun ?? DateTime(9999)).compareTo(b.nextRun ?? DateTime(9999));
             });
           return RefreshIndicator(
-            onRefresh: () async => _reload(),
+            onRefresh: () async {
+              _reload();
+              await _load;
+            },
             child: ListView(
+              physics: const AlwaysScrollableScrollPhysics(),
               padding: const EdgeInsets.fromLTRB(8, 8, 8, 88),
               children: [
                 if (sorted.isEmpty)
@@ -351,13 +470,17 @@ class _SchedulesTabState extends State<_SchedulesTab> {
                       if (s.enabled && s.nextRun != null) '下次 ${_short(s.nextRun!)}',
                       if (s.lastStatus != null) '上次：${_status[s.lastStatus] ?? s.lastStatus}',
                     ].join(' · ')),
-                    onTap: () => _edit(s),
+                    onTap: () => s.needsReview ? _review(s) : _edit(s),
                     trailing: Row(mainAxisSize: MainAxisSize.min, children: [
-                      Switch(value: s.enabled, onChanged: (v) => _toggle(s, v)),
+                      if (s.needsReview)
+                        TextButton(onPressed: () => _review(s), child: const Text('待審核'))
+                      else
+                        Switch(value: s.enabled, onChanged: (v) => _toggle(s, v)),
                       PopupMenuButton<String>(
                         onSelected: (v) => _menu(s, v),
                         itemBuilder: (_) => [
-                          const PopupMenuItem(value: 'run', child: Text('立即執行')),
+                          if (s.needsReview) const PopupMenuItem(value: 'edit', child: Text('編輯')),
+                          if (!s.needsReview) const PopupMenuItem(value: 'run', child: Text('立即執行')),
                           if (s.builtin == null) const PopupMenuItem(value: 'delete', child: Text('刪除')),
                         ],
                       ),
@@ -394,7 +517,8 @@ class _ScheduleDialog extends StatefulWidget {
 class _ScheduleDialogState extends State<_ScheduleDialog> {
   late final _label = TextEditingController(text: widget.schedule?.label ?? '');
   late final _prompt = TextEditingController(text: widget.schedule?.prompt ?? '');
-  late String _kind = widget.schedule?.kind == 'cron' ? 'daily' : (widget.schedule?.kind ?? 'once');
+  late String _kind = widget.schedule?.kind ?? 'once';
+  late final _cron = TextEditingController(text: widget.schedule?.json['cron'] as String?);
   late TimeOfDay _time = _parseTime(widget.schedule?.json['time'] as String?) ?? const TimeOfDay(hour: 8, minute: 0);
   late DateTime _at = DateTime.tryParse(widget.schedule?.json['at'] as String? ?? '')?.toLocal() ?? DateTime.now().add(const Duration(hours: 1));
   late final Set<int> _days = {...((widget.schedule?.json['days'] as List?) ?? const [1, 2, 3, 4, 5]).map((d) => (d as num).toInt())};
@@ -412,6 +536,7 @@ class _ScheduleDialogState extends State<_ScheduleDialog> {
     _label.dispose();
     _prompt.dispose();
     _every.dispose();
+    _cron.dispose();
     super.dispose();
   }
 
@@ -421,7 +546,14 @@ class _ScheduleDialogState extends State<_ScheduleDialog> {
   }
 
   Future<void> _pickDateTime() async {
-    final d = await showDatePicker(context: context, initialDate: _at, firstDate: DateTime.now().subtract(const Duration(days: 1)), lastDate: DateTime.now().add(const Duration(days: 730)));
+    final today = DateTime.now();
+    final last = today.add(const Duration(days: 730));
+    final d = await showDatePicker(
+      context: context,
+      initialDate: _at.isBefore(today) ? today : _at,
+      firstDate: today,
+      lastDate: _at.isAfter(last) ? _at : last,
+    );
     if (d == null || !mounted) return;
     final t = await showTimePicker(context: context, initialTime: TimeOfDay.fromDateTime(_at));
     if (t == null) return;
@@ -439,16 +571,19 @@ class _ScheduleDialogState extends State<_ScheduleDialog> {
           const SizedBox(height: 8),
           TextField(controller: _prompt, minLines: 2, maxLines: 5, decoration: const InputDecoration(labelText: '到時候要夥伴做什麼', hintText: '提醒我喝水，順便問我今天進度')),
           const SizedBox(height: 12),
-          SegmentedButton<String>(
-            segments: const [
-              ButtonSegment(value: 'once', label: Text('一次')),
-              ButtonSegment(value: 'daily', label: Text('每天')),
-              ButtonSegment(value: 'weekly', label: Text('每週')),
-              ButtonSegment(value: 'interval', label: Text('間隔')),
-            ],
-            selected: {_kind},
-            onSelectionChanged: (v) => setState(() => _kind = v.first),
-          ),
+          if (_kind == 'cron')
+            TextField(controller: _cron, decoration: const InputDecoration(labelText: 'Cron（分、時、日、月、星期）'))
+          else
+            SegmentedButton<String>(
+              segments: const [
+                ButtonSegment(value: 'once', label: Text('一次')),
+                ButtonSegment(value: 'daily', label: Text('每天')),
+                ButtonSegment(value: 'weekly', label: Text('每週')),
+                ButtonSegment(value: 'interval', label: Text('間隔')),
+              ],
+              selected: {_kind},
+              onSelectionChanged: (v) => setState(() => _kind = v.first),
+            ),
           const SizedBox(height: 8),
           if (_kind == 'once')
             ListTile(contentPadding: EdgeInsets.zero, leading: const Icon(Icons.event_rounded), title: Text('${_at.month}/${_at.day} ${_at.hour.toString().padLeft(2, '0')}:${_at.minute.toString().padLeft(2, '0')}'), onTap: _pickDateTime),
@@ -476,7 +611,12 @@ class _ScheduleDialogState extends State<_ScheduleDialog> {
               if (_kind == 'once') 'at': _at.toUtc().toIso8601String(),
               if (_kind == 'daily' || _kind == 'weekly') 'time': _hm,
               if (_kind == 'weekly') 'days': (_days.toList()..sort()),
-              if (_kind == 'interval') 'everyMinutes': int.tryParse(_every.text) ?? 60,
+              if (_kind == 'cron') 'cron': _cron.text.trim(),
+              if (_kind == 'interval') ...{
+                'everyMinutes': int.tryParse(_every.text) ?? 60,
+                'from': ?widget.schedule?.json['from'],
+                'to': ?widget.schedule?.json['to'],
+              },
             });
           },
           child: const Text('儲存'),
@@ -515,7 +655,12 @@ class _ActivityTabState extends State<_ActivityTab> {
         final list = snap.data;
         if (list == null) return const Center(child: CircularProgressIndicator());
         return RefreshIndicator(
-          onRefresh: () async => setState(() => _load = widget.api.activity()),
+          onRefresh: () async {
+            setState(() {
+              _load = widget.api.activity();
+            });
+            await _load;
+          },
           child: ListView(
             padding: const EdgeInsets.all(8),
             children: [
@@ -557,11 +702,12 @@ class _CompanionSettingsFormState extends State<CompanionSettingsForm> {
   final _personality = TextEditingController();
   final _language = TextEditingController();
   final _model = TextEditingController();
+  final _utility = TextEditingController();
   final _url = TextEditingController();
   final _key = TextEditingController();
   String _effort = 'medium';
   bool _fast = false;
-  String _mode = 'full';
+  String _mode = 'ask';
   String? _pet;
   bool _briefing = true;
   String _briefingTime = '07:30';
@@ -570,7 +716,7 @@ class _CompanionSettingsFormState extends State<CompanionSettingsForm> {
   bool _quiet = false;
   String _quietFrom = '23:00';
   String _quietTo = '07:00';
-  bool _importClaude = true;
+  bool _importClaude = false;
   Set<String> _disabled = {};
   bool _enabled = true;
   bool _loaded = false;
@@ -592,6 +738,7 @@ class _CompanionSettingsFormState extends State<CompanionSettingsForm> {
     _personality.text = info.personality;
     _language.text = info.language;
     _model.text = info.model;
+    _utility.text = info.utilityModel ?? '';
     _url.text = info.baseUrl;
     _effort = info.effort;
     _fast = info.fast;
@@ -610,7 +757,7 @@ class _CompanionSettingsFormState extends State<CompanionSettingsForm> {
 
   @override
   void dispose() {
-    for (final c in [_name, _personality, _language, _model, _url, _key]) {
+    for (final c in [_name, _personality, _language, _model, _utility, _url, _key]) {
       c.dispose();
     }
     super.dispose();
@@ -628,6 +775,7 @@ class _CompanionSettingsFormState extends State<CompanionSettingsForm> {
           'enabled': _enabled,
           'persona': {'name': _name.text.trim(), 'personality': _personality.text.trim(), 'language': _language.text.trim(), 'petId': _pet},
           'model': _model.text.trim(),
+          'utilityModel': _utility.text.trim().isEmpty ? null : _utility.text.trim(),
           'effort': _effort,
           'fast': _fast,
           'mode': _mode,
@@ -687,6 +835,12 @@ class _CompanionSettingsFormState extends State<CompanionSettingsForm> {
         section('模型'),
         TextField(controller: _model, decoration: const InputDecoration(labelText: '預設模型（聊天中也能切換）')),
         const SizedBox(height: 8),
+        TextField(controller: _utility, decoration: const InputDecoration(
+          labelText: '記憶整理模型（選填）',
+          helperText: '填寫後會額外傳送對話及記憶索引給此模型，產生待審核建議，也用於對話摘要。',
+          helperMaxLines: 3,
+        )),
+        const SizedBox(height: 8),
         DropdownButtonFormField<String>(
           initialValue: _effort,
           decoration: const InputDecoration(labelText: '推理強度'),
@@ -694,7 +848,7 @@ class _CompanionSettingsFormState extends State<CompanionSettingsForm> {
           onChanged: (v) => setState(() => _effort = v ?? 'medium'),
         ),
         SwitchListTile(contentPadding: EdgeInsets.zero, title: const Text('快速模式'), subtitle: const Text('要求優先處理（service_tier: priority）'), value: _fast, onChanged: (v) => setState(() => _fast = v)),
-        section('權限'),
+        section('新對話的預設權限'),
         SegmentedButton<String>(
           segments: const [ButtonSegment(value: 'full', label: Text('完全自主')), ButtonSegment(value: 'ask', label: Text('先問我'))],
           selected: {_mode},
@@ -702,7 +856,7 @@ class _CompanionSettingsFormState extends State<CompanionSettingsForm> {
         ),
         Padding(
           padding: const EdgeInsets.only(top: 6),
-          child: Text(_mode == 'full' ? '夥伴可以直接執行指令、改檔案、操作電腦與手機。刪除資料或代你發訊息前仍會先問。' : '執行指令、改檔案和操作電腦前，會先在手機上請你允許。',
+          child: Text(_mode == 'full' ? '前景指令和 MCP 可直接操作電腦、刪除或傳送資料。背景指令、網址擷取、取消排程仍會逐次詢問。' : '執行指令、改檔案和操作電腦前，會先在手機上請你允許。',
               style: TextStyle(fontSize: 12, color: scheme.outline)),
         ),
         section('主動找你'),
@@ -717,7 +871,7 @@ class _CompanionSettingsFormState extends State<CompanionSettingsForm> {
             TextButton(onPressed: () => _pickClock(_quietTo, (v) => _quietTo = v), child: Text('到 $_quietTo')),
           ]),
         section('工具（MCP）'),
-        SwitchListTile(contentPadding: EdgeInsets.zero, title: const Text('使用 Claude Code 的 MCP 伺服器'), subtitle: const Text('讀取電腦上的 ~/.claude.json'), value: _importClaude, onChanged: (v) => setState(() => _importClaude = v)),
+        SwitchListTile(contentPadding: EdgeInsets.zero, title: const Text('使用 Claude Code 的 MCP 伺服器'), subtitle: const Text('載入個人與專案設定。連線可能直接啟動本機程式。'), value: _importClaude, onChanged: (v) => setState(() => _importClaude = v)),
         for (final s in info?.mcpServers ?? const <({String name, String source})>[])
           CheckboxListTile(
             contentPadding: EdgeInsets.zero,

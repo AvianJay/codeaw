@@ -60,7 +60,8 @@ class CompanionInfo {
   String get model => json['model'] as String? ?? '';
   String get effort => json['effort'] as String? ?? 'medium';
   bool get fast => json['fast'] == true;
-  String get mode => json['mode'] as String? ?? 'full';
+  String get mode => json['mode'] as String? ?? 'ask';
+  String? get utilityModel => json['utilityModel'] as String?;
   Map<String, dynamic> get persona => (json['persona'] as Map?)?.cast<String, dynamic>() ?? const {};
   String get name => persona['name'] as String? ?? '喵喵';
   String get personality => persona['personality'] as String? ?? '';
@@ -69,7 +70,7 @@ class CompanionInfo {
   Map<String, dynamic> get briefing => (json['briefing'] as Map?)?.cast<String, dynamic>() ?? const {};
   Map<String, dynamic> get checkins => (json['checkins'] as Map?)?.cast<String, dynamic>() ?? const {};
   Map<String, dynamic>? get quietHours => (json['quietHours'] as Map?)?.cast<String, dynamic>();
-  bool get importClaudeMcp => json['importClaudeMcp'] != false;
+  bool get importClaudeMcp => json['importClaudeMcp'] == true;
   List<String> get disabledMcpServers => ((json['disabledMcpServers'] as List?) ?? const []).map((e) => '$e').toList();
   List<({String name, String source})> get mcpServers => ((json['mcpServers'] as List?) ?? const [])
       .whereType<Map>()
@@ -91,6 +92,30 @@ class CompanionMemory {
   String get updated => json['updated'] as String? ?? '';
 }
 
+class MemoryProposal {
+  MemoryProposal(this.json);
+  final Map<String, dynamic> json;
+  String get id => json['id'] as String;
+  String get op => json['op'] as String;
+  String get source => json['source'] as String;
+  bool get automatic => json['origin'] == 'extraction';
+  bool get replacing => json['baseRevision'] != null;
+  Map<String, dynamic>? get input => json['input'] as Map<String, dynamic>?;
+  String get name => op == 'profile' ? '核心檔案' : (input?['name'] ?? json['name']) as String;
+  String get action => switch (op) {
+    'profile' => '更新核心檔案',
+    'delete' => '忘記記憶',
+    _ => replacing ? '更新記憶' : '新增記憶',
+  };
+}
+
+typedef CompanionMemories = ({
+  String profile,
+  List<CompanionMemory> memories,
+  List<MemoryProposal> proposals,
+  List<({String id, String name, DateTime deletedAt})> deleted,
+});
+
 class CompanionSchedule {
   CompanionSchedule(this.json);
   final Map<String, dynamic> json;
@@ -99,6 +124,8 @@ class CompanionSchedule {
   String get prompt => json['prompt'] as String? ?? '';
   String get kind => json['kind'] as String? ?? 'once';
   bool get enabled => json['enabled'] == true;
+  String? get reviewId => json['reviewId'] as String?;
+  bool get needsReview => reviewId != null;
   bool get silentAllowed => json['silentAllowed'] == true;
   String? get builtin => json['builtin'] as String?;
   String? get createdBy => json['createdBy'] as String?;
@@ -190,9 +217,12 @@ class CompanionApi extends ChangeNotifier {
 
   Future<String> home() async => '${(await _call('home'))['sessionId']}';
 
-  Future<({String profile, List<CompanionMemory> memories})> memories() async {
+  Future<CompanionMemories> memories() async {
     final r = await _call('memory/list');
     return (
+      proposals: ((r['proposals'] as List?) ?? const []).whereType<Map<String, dynamic>>().map(MemoryProposal.new).toList(),
+      deleted: ((r['deleted'] as List?) ?? const []).whereType<Map<String, dynamic>>().map((d) =>
+          (id: d['id'] as String, name: d['name'] as String, deletedAt: DateTime.parse(d['deletedAt'] as String).toLocal())).toList(),
       profile: r['profile'] as String? ?? '',
       memories: ((r['memories'] as List?) ?? const []).whereType<Map<String, dynamic>>().map(CompanionMemory.new).toList(),
     );
@@ -206,6 +236,10 @@ class CompanionApi extends ChangeNotifier {
   Future<void> writeMemory({required String name, required String description, required String type, required String body, String? when}) =>
       _call('memory/write', {'name': name, 'description': description, 'type': type, 'body': body, 'when': ?when});
 
+  Future<void> reviewMemory(String id, bool accept) => _call('memory/review', {'id': id, 'accept': accept});
+
+  Future<void> restoreMemory(String id) => _call('memory/restore', {'id': id});
+
   Future<void> deleteMemory(String name) => _call('memory/delete', {'name': name});
 
   Future<void> setProfile(String text) => _call('profile/set', {'text': text});
@@ -218,11 +252,17 @@ class CompanionApi extends ChangeNotifier {
 
   Future<void> upsertSchedule(Map<String, dynamic> schedule) => _call('schedules/upsert', {'schedule': schedule});
 
+  Future<void> approveSchedule(String id, String reviewId) => _call('schedules/approve', {'id': id, 'reviewId': reviewId});
+
   Future<void> enableSchedule(String id, bool enabled) => _call('schedules/enable', {'id': id, 'enabled': enabled});
 
   Future<void> deleteSchedule(String id) => _call('schedules/delete', {'id': id});
 
-  Future<void> runSchedule(String id) => _call('schedules/run', {'id': id});
+  Future<String> runSchedule(String id) async {
+    final result = await _call('schedules/run', {'id': id});
+    if (result['outcome'] == 'failed') throw Exception(result['error'] ?? '排程執行失敗');
+    return result['outcome'] as String;
+  }
 
   Future<List<CompanionActivity>> activity() async =>
       ((await _call('activity', {'limit': 100}))['activity'] as List? ?? const [])
