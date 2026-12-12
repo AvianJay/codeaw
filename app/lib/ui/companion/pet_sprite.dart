@@ -37,7 +37,8 @@ const _cellHeight = 208.0;
 
 /// An animated Codex pet from the bridge (`~/.codex/pets/<id>`), or a cat face when there is none.
 class PetSprite extends StatefulWidget {
-  const PetSprite({super.key, this.petId, this.mood = PetMood.idle, this.size = 64, this.onTap});
+  const PetSprite({super.key, this.petId, this.mood = PetMood.idle, this.size = 64, this.onTap, this.animate = true});
+  final bool animate;
   final String? petId;
   final PetMood mood;
   final double size;
@@ -66,7 +67,8 @@ class _PetSpriteState extends State<PetSprite> with SingleTickerProviderStateMix
       _now = elapsed;
       final frame = _frame();
       if (frame != _lastFrame) setState(() {});
-    })..start();
+    });
+    if (widget.animate) _ticker.start();
   }
 
   (int, int)? _lastFrame;
@@ -80,6 +82,13 @@ class _PetSpriteState extends State<PetSprite> with SingleTickerProviderStateMix
   @override
   void didUpdateWidget(PetSprite old) {
     super.didUpdateWidget(old);
+    if (old.animate != widget.animate) {
+      if (widget.animate) {
+        _ticker.start();
+      } else {
+        _ticker.stop();
+      }
+    }
     if (old.petId != widget.petId) _load();
     if (old.mood != widget.mood) {
       _playing = widget.mood;
@@ -92,6 +101,7 @@ class _PetSpriteState extends State<PetSprite> with SingleTickerProviderStateMix
     if (id == _loaded) return;
     _loaded = id;
     _unlisten();
+    _image?.dispose();
     _image = null;
     _failed = false;
     final api = AppScope.read(context).companion;
@@ -100,7 +110,9 @@ class _PetSpriteState extends State<PetSprite> with SingleTickerProviderStateMix
     final stream = provider.resolve(createLocalImageConfiguration(context));
     final listener = ImageStreamListener(
       (info, _) {
-        if (mounted) setState(() => _image = info.image);
+        if (!mounted) { info.dispose(); return; }
+        _image?.dispose();
+        setState(() => _image = info.image);
       },
       onError: (_, _) {
         if (mounted) setState(() => _failed = true);
@@ -140,6 +152,7 @@ class _PetSpriteState extends State<PetSprite> with SingleTickerProviderStateMix
 
   @override
   void dispose() {
+    _image?.dispose();
     _ticker.dispose();
     _unlisten();
     super.dispose();
@@ -162,7 +175,7 @@ class _PetSpriteState extends State<PetSprite> with SingleTickerProviderStateMix
     } else {
       final grid = image.width % _cellWidth == 0 && image.height % _cellHeight == 0 && image.width >= _cellWidth * 8;
       final rows = grid ? image.height ~/ _cellHeight : 0;
-      var (row, column) = _frame();
+      var (row, column) = widget.animate ? _frame() : (0, 0);
       if (row >= rows) (row, column) = (0, 0);
       child = SizedBox(
         width: size * _cellWidth / _cellHeight,

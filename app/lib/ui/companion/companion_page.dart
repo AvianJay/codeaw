@@ -87,7 +87,7 @@ class _CompanionPageState extends State<CompanionPage> {
       listenable: api,
       builder: (context, _) {
         final name = api.info?.name ?? client.companion?.name ?? '喵喵';
-        final petId = api.info?.petId ?? client.companion?.petId;
+        final petId = api.info == null ? client.companion?.petId : api.info!.petId;
         return ChatPage(
           key: ValueKey('companion:$id'),
           sessionId: id,

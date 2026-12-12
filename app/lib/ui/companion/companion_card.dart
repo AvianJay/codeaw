@@ -19,7 +19,7 @@ class CompanionCard extends StatelessWidget {
     if (brief == null || !brief.enabled) return const SizedBox.shrink();
     final info = state.companion?.info;
     final name = info?.name ?? brief.name;
-    final petId = info?.petId ?? brief.petId;
+    final petId = info == null ? brief.petId : info.petId;
     final home = state.companionHome;
     final summary = home == null ? null : state.sessions?.byId(home);
     final busy = summary != null && summary.state != 'idle';

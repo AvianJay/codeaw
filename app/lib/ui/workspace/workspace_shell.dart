@@ -7,6 +7,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../../app_state.dart';
 import '../common/adaptive.dart';
 import '../common/app_theme.dart';
+import '../common/widgets.dart' show AgentAvatar;
 import '../sessions/host_sheet.dart';
 import '../sessions/new_session_sheet.dart';
 import '../sessions/sessions_page.dart';
@@ -209,8 +210,7 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
                         ),
                         if (state.client?.companion?.enabled == true)
                           NavigationRailDestination(
-                            icon: const Icon(Icons.pets_outlined),
-                            selectedIcon: const Icon(Icons.pets_rounded),
+                            icon: const AgentAvatar(agentId: 'companion', size: 28),
                             label: Text(state.client?.companion?.name ?? '夥伴'),
                           ),
                       ],

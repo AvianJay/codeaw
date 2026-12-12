@@ -4,6 +4,7 @@ import 'package:flutter_svg/flutter_svg.dart';
 import '../../app_state.dart';
 import '../../data/bridge_client.dart';
 import 'app_theme.dart';
+import '../companion/pet_sprite.dart';
 
 String timeAgo(DateTime? t) {
   if (t == null) return '';
@@ -216,6 +217,27 @@ class AgentAvatar extends StatelessWidget {
     final c = agentColor(agentId);
     final text = (label ?? agentId).trim();
     final id = agentId.trim().toLowerCase();
+    if (id == 'companion') {
+      final app = context.dependOnInheritedWidgetOfExactType<AppScope>()?.notifier;
+      final api = app?.companion;
+      if (api != null) {
+        return ListenableBuilder(
+          listenable: Listenable.merge([api, api.client]),
+          builder: (context, _) {
+            // A cleared pet is intentional. Only use the handshake before settings load.
+            final pet = api.info == null ? api.client.companion?.petId : api.info!.petId;
+            if (pet != null && pet.isNotEmpty) {
+              return SizedBox.square(
+                dimension: size,
+                child: ExcludeSemantics(child: PetSprite(key: ObjectKey(api), petId: pet, size: size, animate: false)),
+              );
+            }
+            return Icon(Icons.pets_rounded, size: size, color: c);
+          },
+        );
+      }
+      return Icon(Icons.pets_rounded, size: size, color: c);
+    }
     final asset = switch (id) {
       'grok' || 'xai' => 'assets/agents/grok.svg',
       'claude' ||
@@ -242,8 +264,6 @@ class AgentAvatar extends StatelessWidget {
           ? Text(
               id == 'omp'
                   ? 'π'
-                  : id == 'companion'
-                  ? '🐱'
                   : text.isEmpty
                   ? '?'
                   : text.characters.first.toUpperCase(),

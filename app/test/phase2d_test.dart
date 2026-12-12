@@ -2,6 +2,9 @@ import 'dart:async';
 import 'package:codeaw/acp/jsonrpc.dart';
 import 'package:codeaw/app_state.dart';
 import 'package:codeaw/data/bridge_client.dart';
+import 'package:codeaw/data/companion.dart';
+import 'package:codeaw/ui/common/widgets.dart';
+import 'package:codeaw/ui/companion/pet_sprite.dart';
 import 'package:codeaw/data/execution_view.dart';
 import 'package:codeaw/data/host.dart';
 import 'package:codeaw/data/notifications.dart';
@@ -97,6 +100,55 @@ class _Client extends BridgeClient {
 }
 
 void main() {
+  testWidgets(
+    'session rows and model chips follow the selected pet without animation',
+    (tester) async {
+      final client = _Client()
+        ..companion = const CompanionBrief(
+          enabled: true,
+          configured: true,
+          agentId: 'companion',
+          name: 'Cat',
+          petId: 'selected',
+        );
+      final api = CompanionApi(client);
+      final state = AppState(HostStore(), openSession: (_) {})
+        ..client = client
+        ..companion = api;
+      addTearDown(state.dispose);
+      await tester.pumpWidget(
+        AppScope(
+          state: state,
+          child: const MaterialApp(
+            home: Row(
+              children: [
+                AgentAvatar(agentId: 'companion'),
+                AgentAvatar(agentId: 'companion', size: 18),
+                AgentAvatar(agentId: 'other'),
+              ],
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final pets = tester.widgetList<PetSprite>(find.byType(PetSprite));
+      expect(pets, hasLength(2));
+      expect(pets.every((p) => p.petId == 'selected' && !p.animate), isTrue);
+      api.info = CompanionInfo({
+        'persona': {'name': 'Cat'},
+      });
+      client.setForeground(true);
+      await tester.pumpWidget(
+        AppScope(
+          state: state,
+          child: MaterialApp(
+            home: AgentAvatar(key: UniqueKey(), agentId: 'companion'),
+          ),
+        ),
+      );
+      expect(find.byType(PetSprite), findsNothing);
+    },
+  );
   for (final saver in [false, true]) {
     test(
       'all views preserve warnings, side effects and approval with data saver $saver',
