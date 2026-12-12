@@ -4,6 +4,8 @@ import 'dart:convert';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:http/http.dart' as http;
 
+import 'data_saver.dart';
+
 /// A paired bridge: where to reach it and the device token it issued.
 class HostConfig {
   HostConfig({required this.name, required this.urls, required this.token, required this.deviceId, required this.deviceName});
@@ -87,8 +89,8 @@ class HostLibrary {
 class HostStore {
   Future<String?> loadAppearance() => _storage.read(key: 'codeaw.appearance');
   Future<void> saveAppearance(String mode) => _storage.write(key: 'codeaw.appearance', value: mode);
-  Future<bool> loadDataSaver() async => await _storage.read(key: 'codeaw.dataSaver') == 'true';
-  Future<void> saveDataSaver(bool enabled) => _storage.write(key: 'codeaw.dataSaver', value: '$enabled');
+  Future<DataSaverMode> loadDataSaver() async => DataSaverMode.fromStored(await _storage.read(key: 'codeaw.dataSaver'));
+  Future<void> saveDataSaver(DataSaverMode mode) => _storage.write(key: 'codeaw.dataSaver', value: mode.stored);
   String _desktopKey(HostConfig host) => 'codeaw.desktop.${host.deviceId}';
   Future<Map<String, dynamic>?> loadDesktopPreferences(HostConfig host) async {
     try { final raw = await _storage.read(key: _desktopKey(host)); return raw == null ? null : jsonDecode(raw) as Map<String, dynamic>; } catch (_) { return null; }

@@ -1,5 +1,6 @@
 import 'package:codeaw/app_state.dart';
 import 'package:codeaw/data/bridge_client.dart';
+import 'package:codeaw/data/data_saver.dart';
 import 'package:codeaw/data/history_cache.dart';
 import 'package:codeaw/data/host.dart';
 import 'package:codeaw/data/session_controller.dart';
@@ -288,7 +289,7 @@ void main() {
   });
 
   testWidgets('data saver shows downloaded images only after a tap', (tester) async {
-    final state = AppState(HostStore(), openSession: (_) {})..dataSaver = true;
+    final state = AppState(HostStore(), openSession: (_) {})..dataSaverMode = DataSaverMode.on;
     final provider = NetworkImage('http://pc/api/blobs/${'b' * 64}');
     await tester.pumpWidget(AppScope(
       state: state,
@@ -302,7 +303,7 @@ void main() {
     await tester.tap(find.text('點擊載入圖片'));
     await tester.pump();
     expect(find.text('image shown'), findsOneWidget);
-    state.dataSaver = false;
+    state.dataSaverMode = DataSaverMode.off;
     await tester.pumpWidget(AppScope(
       state: state,
       child: MaterialApp(

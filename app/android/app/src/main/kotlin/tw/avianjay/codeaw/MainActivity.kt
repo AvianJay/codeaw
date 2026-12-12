@@ -2,6 +2,7 @@ package tw.avianjay.codeaw
 
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 import android.content.ActivityNotFoundException
 import android.content.ClipData
@@ -16,6 +17,7 @@ import java.io.File
 
 class MainActivity : FlutterActivity() {
     private var permissionResult: MethodChannel.Result? = null
+    private val network by lazy { MobileNetworkMonitor(this) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -57,6 +59,8 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+        EventChannel(flutterEngine.dartExecutor.binaryMessenger, "codeaw/network")
+            .setStreamHandler(network)
     }
 
     override fun onStart() {
@@ -137,6 +141,7 @@ class MainActivity : FlutterActivity() {
         permissionResult = null
         // The Flutter engine goes with the activity; nothing would update the notification.
         LiveUpdates.clear()
+        network.stop()
         super.onDestroy()
     }
 

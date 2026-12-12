@@ -9,6 +9,7 @@ import 'package:url_launcher/url_launcher.dart';
 import '../../acp/jsonrpc.dart';
 import '../../app_state.dart';
 import '../../data/bridge_client.dart';
+import '../../data/data_saver.dart';
 import '../../data/models.dart';
 import '../common/adaptive.dart';
 import '../common/app_theme.dart';
@@ -152,21 +153,55 @@ class _SettingsPageState extends State<SettingsPage> {
                           ),
                         ),
                       ),
-                      SwitchListTile(
-                        secondary: const Icon(Icons.data_saver_on_rounded),
+                      ListTile(
+                        key: const ValueKey('settings-data-saver'),
+                        leading: Icon(
+                          state.dataSaver
+                              ? Icons.data_saver_on_rounded
+                              : Icons.data_saver_off_rounded,
+                        ),
                         title: const Text('節省數據'),
-                        subtitle: const Text('圖片與大型輸出點開才載入'),
-                        value: state.dataSaver,
-                        onChanged: (enabled) async {
-                          final messenger = ScaffoldMessenger.of(context);
-                          try {
-                            await state.setDataSaver(enabled);
-                          } catch (_) {
-                            messenger.showSnackBar(
-                              const SnackBar(content: Text('無法儲存數據用量設定')),
-                            );
-                          }
-                        },
+                        subtitle: Text(switch (state.dataSaverMode) {
+                          DataSaverMode.mobile => switch (state.onMobileNetwork) {
+                            true => '使用行動網路中，已開啟',
+                            false => '未使用行動網路，已暫停',
+                            null => '正在偵測網路',
+                          },
+                          _ => '圖片與大型輸出點開才載入',
+                        }),
+                        trailing: DropdownButtonHideUnderline(
+                          child: DropdownButton<DataSaverMode>(
+                            value: state.dataSaverMode,
+                            borderRadius: BorderRadius.circular(CodeawRadii.md),
+                            items: [
+                              const DropdownMenuItem(
+                                value: DataSaverMode.off,
+                                child: Text('關閉'),
+                              ),
+                              const DropdownMenuItem(
+                                value: DataSaverMode.on,
+                                child: Text('開啟'),
+                              ),
+                              if (state.network.supported ||
+                                  state.dataSaverMode == DataSaverMode.mobile)
+                                const DropdownMenuItem(
+                                  value: DataSaverMode.mobile,
+                                  child: Text('僅限行動網路'),
+                                ),
+                            ],
+                            onChanged: (mode) async {
+                              if (mode == null) return;
+                              final messenger = ScaffoldMessenger.of(context);
+                              try {
+                                await state.setDataSaverMode(mode);
+                              } catch (_) {
+                                messenger.showSnackBar(
+                                  const SnackBar(content: Text('無法儲存數據用量設定')),
+                                );
+                              }
+                            },
+                          ),
+                        ),
                       ),
                       ListTile(
                         leading: const Icon(Icons.donut_large_rounded),

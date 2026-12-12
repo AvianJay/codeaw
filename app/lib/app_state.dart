@@ -7,6 +7,7 @@ import 'data/android_live_activity.dart';
 import 'data/bridge_client.dart';
 import 'data/companion.dart';
 import 'data/cpa_usage.dart';
+import 'data/data_saver.dart';
 import 'data/host.dart';
 import 'data/history_cache.dart';
 import 'data/notifications.dart';
@@ -25,7 +26,9 @@ class AppState extends ChangeNotifier {
     AppUpdater? updater,
     LiveActivityController? liveActivity,
     LiveActivityTracker? androidLiveActivity,
+    MobileNetworkMonitor? network,
   }) : notifier = LocalNotifier(openSession),
+       network = network ?? const MobileNetworkMonitor(),
        updater = updater ?? AppUpdater(),
        liveActivity = liveActivity ?? LiveActivityController(),
        androidLiveActivity = androidLiveActivity ?? LiveActivityTracker(),
@@ -37,6 +40,7 @@ class AppState extends ChangeNotifier {
   Future<void>? _platformInitialization;
   final AppUpdater updater;
   final LiveActivityTracker androidLiveActivity;
+  final MobileNetworkMonitor network;
   final BridgeClient Function(HostConfig) _createClient;
   List<HostConfig> _hosts = const [];
   bool _changingHost = false;
@@ -67,12 +71,39 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
+  DataSaverMode dataSaverMode = DataSaverMode.off;
+
+  /// Whether the phone is on a mobile network. Only watched while [dataSaverMode] follows it,
+  /// and `null` until the platform has answered.
+  bool? onMobileNetwork;
+  StreamSubscription<bool>? _networkWatch;
+
   /// Smaller history pages, tool output and images on request (mobile data).
-  bool dataSaver = false;
-  Future<void> setDataSaver(bool enabled) async {
-    await store.saveDataSaver(enabled);
-    dataSaver = enabled;
+  bool get dataSaver => switch (dataSaverMode) {
+    DataSaverMode.off => false,
+    DataSaverMode.on => true,
+    DataSaverMode.mobile => onMobileNetwork ?? false,
+  };
+
+  Future<void> setDataSaverMode(DataSaverMode mode) async {
+    await store.saveDataSaver(mode);
+    dataSaverMode = mode;
+    _followNetwork();
     notifyListeners();
+  }
+
+  void _followNetwork() {
+    if (dataSaverMode != DataSaverMode.mobile || !network.supported) {
+      _networkWatch?.cancel();
+      _networkWatch = null;
+      onMobileNetwork = null;
+      return;
+    }
+    _networkWatch ??= network.watch().listen((mobile) {
+      if (mobile == onMobileNetwork) return;
+      onMobileNetwork = mobile;
+      notifyListeners();
+    }, onError: (Object _) {});
   }
 
   /// Editing a sent message replaces the original chat instead of keeping it beside the branch.
@@ -91,7 +122,8 @@ class AppState extends ChangeNotifier {
   Future<void> load() async {
     final library = await store.load();
     final appearance = await store.loadAppearance();
-    dataSaver = await store.loadDataSaver();
+    dataSaverMode = await store.loadDataSaver();
+    _followNetwork();
     editReplace = await store.loadEditReplace();
     themeMode =
         ThemeMode.values.where((mode) => mode.name == appearance).firstOrNull ??
@@ -226,6 +258,7 @@ class AppState extends ChangeNotifier {
   @override
   void dispose() {
     _unbind();
+    _networkWatch?.cancel();
     notifier.dispose();
     liveActivity.dispose();
     androidLiveActivity.dispose();

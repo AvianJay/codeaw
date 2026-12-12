@@ -17,5 +17,8 @@ import UserNotifications
     if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "CodeawLiveActivityPlugin") {
       CodeawLiveActivityPlugin.register(with: registrar)
     }
+    if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "CodeawNetworkPlugin") {
+      CodeawNetworkPlugin.register(with: registrar)
+    }
   }
 }

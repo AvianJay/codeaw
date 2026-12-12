@@ -1,6 +1,8 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <!-- The bridge is reached over Tailscale; dart:io sockets need this in release builds too. -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Data saving can follow the network: on while cellular or metered (MobileNetworkMonitor). -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- Background progress: a dataSync foreground service keeps the bridge connection
          while a Live Update (Android 16+) shows the tracked conversation. -->
