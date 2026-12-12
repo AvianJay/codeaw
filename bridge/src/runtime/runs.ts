@@ -13,6 +13,8 @@ interface Links {
   parentRunId?: string;
   originRunId?: string;
   scheduleId?: string;
+  taskId?: string;
+  occurrenceId?: string;
   nativeTurnId?: string;
 }
 export interface Run extends Links {

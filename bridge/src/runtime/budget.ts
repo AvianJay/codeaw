@@ -70,6 +70,11 @@ export function reserve(db: Database, run: Run, parent: Run | undefined, policy:
   if (!parent) db.prepare("INSERT OR IGNORE INTO budgets(id,profile) VALUES (?,?)").run(budget, JSON.stringify(limits(run.kind, policy)));
   const row = db.prepare("SELECT * FROM budgets WHERE id=?").get(budget);
   if (!row || row.cancelled || (row.deadline && Number(row.deadline) <= Date.now())) throw new RuntimeDenied("Root budget unavailable or expired");
+  const direct = run.kind === "scheduled" && !!run.taskId && run.agentId !== "companion";
+  if (direct) {
+    if (!policy.allowBackgroundDelegation) throw new RuntimeDenied("Background workers disabled");
+    capacity(db, run.runId, high, policy, budget, profile(row));
+  }
   if (child) {
     const max = profile(row);
     if ((parent?.kind === "background" || parent?.kind === "scheduled") && !policy.allowBackgroundDelegation) {
@@ -82,7 +87,7 @@ export function reserve(db: Database, run: Run, parent: Run | undefined, policy:
   }
   const kind = parent?.kind ?? run.kind;
   db.prepare("INSERT INTO allocations(run,budget,parent,high,worker,background,reserved) VALUES (?,?,?,?,?,?,?)")
-    .run(run.runId, budget, parent?.runId ?? "", Number(child && high), Number(child), Number(kind === "scheduled" || kind === "background"), Number(child));
+    .run(run.runId, budget, parent?.runId ?? "", Number(child && high), Number(child || direct), Number(kind === "scheduled" || kind === "background"), Number(child));
 }
 
 function current(db: Database, id: string) {

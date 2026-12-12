@@ -2,6 +2,9 @@ import 'package:codeaw/app_state.dart';
 import 'package:codeaw/data/bridge_client.dart';
 import 'package:codeaw/data/companion.dart';
 import 'package:codeaw/data/host.dart';
+import 'package:codeaw/data/session_controller.dart';
+import 'package:codeaw/ui/chat/items.dart';
+import 'package:codeaw/ui/chat/composer.dart';
 import 'package:codeaw/ui/companion/companion_manage.dart';
 import 'package:flutter/material.dart';
 import 'package:codeaw/data/timeline.dart';
@@ -29,6 +32,14 @@ class _Client extends BridgeClient {
   @override
   Future<dynamic> request(String method, [Map<String, dynamic>? params]) async {
     switch (method) {
+      case 'session/set_config_option':
+        decisions.add(params!);
+        return {'configOptions': <Map<String, dynamic>>[]};
+      case '_codeaw/companion/tasks/list':
+        return {'tasks': [], 'workers': [], 'memories': ['tea']};
+      case '_codeaw/companion/tasks/create':
+        decisions.add(params!);
+        return {};
       case '_codeaw/companion/schedules/list':
         return {
           'schedules': [
@@ -87,6 +98,76 @@ Future<_Client> _manage(WidgetTester tester, String tab) async {
 }
 
 void main() {
+  for (final platform in [TargetPlatform.iOS, TargetPlatform.android]) {
+    testWidgets('$platform: searchable friendly model chips preserve the selected route', (tester) async {
+      tester.view.physicalSize = platform == TargetPlatform.iOS ? const Size(834, 1210) : const Size(360, 740);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final client = _Client();
+      final c = SessionController(client, 'companion:home');
+      addTearDown(() { c.dispose(); client.dispose(); });
+      c.timeline.configOptions = [
+        {'id':'model','category':'model','currentValue':'claude-sonnet-5-5','description':'Any model your gateway serves.',
+          'options': [{'name':'Claude','options':[
+            for (final id in ['claude-sonnet-5-5','any/claude-opus-5-5','claude-opus-5-5',for (int i=0;i<35;i++)'any/claude-legacy-$i'])
+              {'value':id,'name':id},
+          ]}]},
+      ];
+      await tester.pumpWidget(MaterialApp(theme:ThemeData(platform:platform),home:Scaffold(body:ConfigBar(controller:c))));
+      await tester.tap(find.text('Claude Sonnet 5.5'));
+      await tester.pumpAndSettle();
+      expect(find.byIcon(Icons.check_rounded),findsOneWidget);
+      expect(find.textContaining('Any model'),findsNothing);
+      expect(find.text('Claude Opus 5.5'),findsOneWidget);
+      expect(find.textContaining('Legacy'),findsNothing);
+      await tester.enterText(find.byType(TextField), 'any opus');
+      await tester.pumpAndSettle();
+      expect(find.text('Claude Opus 5.5'),findsOneWidget);
+      await tester.enterText(find.byType(TextField), 'any/claude-opus-5-5');
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Claude Opus 5.5'));
+      await tester.pumpAndSettle();
+      expect(client.decisions.single['value'], 'any/claude-opus-5-5');
+      expect(tester.takeException(),isNull);
+    });
+  }
+
+  testWidgets('task editor sends the selected change condition and silent policy', (tester) async {
+    final client = await _manage(tester,'tasks');
+    await tester.tap(find.text('新增任務'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField).first,'茶');
+    await tester.enterText(find.byType(TextField).last,'檢查');
+    await tester.tap(find.text('每次執行'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('tea 變更時').last);
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('完成時靜音'));
+    await tester.tap(find.text('完成時靜音'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('建立'));
+    await tester.pumpAndSettle();
+    expect(client.decisions.single['task']['memory'],'tea');
+    expect(client.decisions.single['task']['delivery'],'silent');
+  });
+
+  test('silent wake-up leaves no footer, and failed tools stay visible', () {
+    final client = _Client();
+    final c = SessionController(client,'companion:home');
+    addTearDown(() { c.dispose(); client.dispose(); });
+    c.timeline
+      ..apply('session/update',_wakeUp('id',silentAllowed:true))
+      ..apply('_codeaw/event',{'event':{'type':'state','state':'running','turnPromptId':'id','turnStartedAt':1000}})
+      ..apply('_codeaw/event',{'event':{'type':'wakeup_silent','promptId':'id'}})
+      ..apply('_codeaw/event',{'event':{'type':'state','state':'idle','stopReason':'end_turn','completedTurn':{'promptId':'id','startedAt':1000,'endedAt':2000}}});
+    expect(chatTimelineLayout(c).items,isEmpty);
+    for (final id in ['1','2','3']) {
+      c.timeline.apply('session/update',{'update':{'sessionUpdate':'tool_call','toolCallId':id,'title':'Read','kind':'read','status':id=='3'?'failed':'completed'}});
+    }
+    final visible=chatTimelineLayout(c).items;
+    expect(visible,hasLength(2));
+    expect((visible.last as ToolItem).status,'failed');
+  });
   testWidgets('reviews a schedule before exposing enable and run actions', (tester) async {
     final client = await _manage(tester, 'schedules');
     expect(find.byType(Switch), findsNothing);

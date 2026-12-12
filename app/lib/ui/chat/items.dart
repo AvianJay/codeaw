@@ -72,7 +72,34 @@ ChatTimelineLayout chatTimelineLayout(SessionController controller) {
       if (cards.isNotEmpty) files[entry.value.last] = cards.values.toList();
     }
   }
-  return (items: roots.where((i) => !hidden.contains(i) && !(i is MessageItem && i.removed)).toList(), files: files);
+  final compact = controller.agentId == 'companion';
+  if (compact) {
+    // Older snapshots kept the footer after removing the silent wake-up.
+    hidden.addAll(roots.whereType<TurnSummaryItem>().where((t) => t.messages.isEmpty));
+  }
+  final visible = roots.where((i) => !hidden.contains(i) && !(i is MessageItem && i.removed)).toList();
+  if (!compact) return (items: visible, files: files);
+  final folded = <TimelineItem>[];
+  for (var i = 0; i < visible.length;) {
+    final start = i;
+    while (i < visible.length && visible[i] is ToolItem) {
+      final tool = visible[i] as ToolItem;
+      if (tool.status != 'completed' || (!const {'read', 'search', 'fetch'}.contains(tool.kind) && tool.title != 'Check the time') || timeline.isSubagent(tool)) break;
+      i++;
+    }
+    if (i - start > 1) {
+      folded.add(_ReadGroup(visible.sublist(start, i).cast<ToolItem>()));
+    } else {
+      folded.add(visible[start]);
+      i = start + 1;
+    }
+  }
+  return (items: folded, files: files);
+}
+
+class _ReadGroup extends TimelineItem {
+  _ReadGroup(this.tools) : super('reads:${tools.first.key}');
+  final List<ToolItem> tools;
 }
 
 Iterable<({int line, String id})> _fileMarkers(String text, Set<String> ids) sync* {
@@ -105,6 +132,13 @@ class TimelineItemView extends StatelessWidget {
             : m.role == MessageRole.thought
                 ? ThoughtView(m, markdown: controller.thoughtSummary)
                 : AgentMessageView(m, streaming: isLast && controller.running, controller: controller, files: files),
+        _ReadGroup g => ExpansionTile(
+          key: PageStorageKey(g.key),
+          dense: true,
+          leading: const Icon(Icons.manage_search_rounded, size: 19),
+          title: Text('已查閱 ${g.tools.length} 項', style: Theme.of(context).textTheme.bodySmall),
+          children: [for (final tool in g.tools) TimelineItemView(key: ValueKey(tool.key), item: tool, controller: controller, isLast: false)],
+        ),
         ToolItem t => controller.timeline.isSubagent(t)
             ? SubagentCard(
                 tool: t,
@@ -138,6 +172,7 @@ class TimelineItemView extends StatelessWidget {
         CardItem c => AgentCardView(c, controller: controller),
         TurnSummaryItem t => TurnSummaryView(
             turn: t,
+            compact: controller.agentId == 'companion',
             showThoughts: controller.thoughtSummary,
             onReusePrompt: controller.running || t.prompt?.promptText.isNotEmpty != true ? null : () => controller.reusePrompt(t.prompt!),
           ),

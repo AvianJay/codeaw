@@ -1,0 +1,465 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:go_router/go_router.dart';
+
+import '../../data/companion.dart';
+import '../../main.dart' show sessionRoute;
+import '../../util/uuid.dart';
+import '../common/error_text.dart';
+
+typedef _Json = Map<String, dynamic>;
+List<_Json> _rows(dynamic list) =>
+    (list as List? ?? []).whereType<_Json>().toList();
+const _status = {
+  'running': '執行中',
+  'completed': '已完成',
+  'cancelled': '已取消',
+  'failed': '失敗',
+  'interrupted': '中斷',
+  'unchanged': '沒有變化',
+  'busy': '對話忙碌',
+};
+
+class TasksTab extends StatefulWidget {
+  const TasksTab({super.key, required this.api});
+  final CompanionApi api;
+  @override
+  State<TasksTab> createState() => _TasksTabState();
+}
+
+class _TasksTabState extends State<TasksTab> {
+  late Future<_Json> load = widget.api.tasks();
+  bool busy = false;
+  Timer? poll;
+  @override
+  void dispose() {
+    poll?.cancel();
+    super.dispose();
+  }
+
+  void refresh() {
+    poll?.cancel();
+    setState(() {
+      load = widget.api.tasks();
+    });
+  }
+
+  void message(String text) =>
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
+  Future<void> act(Future<void> Function() action) async {
+    if (busy) return;
+    setState(() => busy = true);
+    try {
+      await action();
+    } catch (e) {
+      if (mounted) message(errorText(e.toString()));
+    } finally {
+      if (mounted) {
+        busy = false;
+        refresh();
+      }
+    }
+  }
+
+  Future<void> add(_Json data) async {
+    final task = await showDialog<_Json>(
+      context: context,
+      builder: (_) => TaskEditor(data: data),
+    );
+    if (mounted && task != null) await act(() => widget.api.createTask(task));
+  }
+
+  @override
+  Widget build(BuildContext context) => FutureBuilder<_Json>(
+    future: load,
+    builder: (context, s) {
+      if (s.hasError) {
+        return Center(
+          child: TextButton(
+            onPressed: refresh,
+            child: const Text('無法載入任務 · 重試'),
+          ),
+        );
+      }
+      if (!s.hasData) return const Center(child: CircularProgressIndicator());
+      final data = s.data!;
+      final paused = data['paused'] == true;
+      final tasks = _rows(data['tasks']).reversed.toList();
+      if (s.connectionState == ConnectionState.done &&
+          tasks.any(
+            (t) => _rows(t['history']).firstOrNull?['status'] == 'running',
+          ) &&
+          poll?.isActive != true) {
+        poll = Timer(const Duration(seconds: 4), refresh);
+      }
+      return RefreshIndicator(
+        onRefresh: () async {
+          refresh();
+          await load;
+        },
+        child: ListView(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: Text(paused ? '夥伴已暫停' : '夥伴運作中'),
+                    value: !paused,
+                    onChanged: busy
+                        ? null
+                        : (v) => act(() async {
+                            await widget.api.configure({'paused': !v});
+                          }),
+                  ),
+                ),
+                IconButton(
+                  tooltip: '複製夥伴設定',
+                  icon: const Icon(Icons.ios_share_rounded),
+                  onPressed: () => act(() async {
+                    final profile = await widget.api.exportProfile();
+                    await Clipboard.setData(
+                      ClipboardData(
+                        text: const JsonEncoder.withIndent(
+                          '  ',
+                        ).convert(profile),
+                      ),
+                    );
+                    if (mounted) message('已複製設定，不含金鑰與記憶');
+                  }),
+                ),
+                IconButton(
+                  tooltip: '重新整理任務',
+                  icon: const Icon(Icons.refresh_rounded),
+                  onPressed: refresh,
+                ),
+              ],
+            ),
+            if (paused) const Text('對話與排程已暫停，進行中的回合會繼續。'),
+            const SizedBox(height: 8),
+            FilledButton.tonalIcon(
+              onPressed: busy ? null : () => add(data),
+              icon: const Icon(Icons.add),
+              label: const Text('新增任務'),
+            ),
+            for (final t in tasks.where((t) => t['state'] != 'archived'))
+              tile(t, paused, tasks),
+            if (tasks.any((t) => t['state'] == 'archived'))
+              ExpansionTile(
+                title: const Text('已封存'),
+                children: [
+                  for (final t in tasks.where((t) => t['state'] == 'archived'))
+                    tile(t, paused, tasks),
+                ],
+              ),
+          ],
+        ),
+      );
+    },
+  );
+  Widget tile(_Json t, bool paused, List<_Json> tasks) {
+    final history = _rows(t['history']);
+    final trigger = t['trigger'];
+    final when = switch (trigger['kind']) {
+      'daily' => '每天 ${trigger['time']}',
+      'interval' => '每 ${trigger['everyMinutes']} 分鐘',
+      'after' =>
+        '${tasks.where((x) => x['id'] == trigger['taskId']).firstOrNull?['label'] ?? '前置任務'} 完成後',
+      _ => '手動',
+    };
+    final active = t['state'] == 'active';
+    final archived = t['state'] == 'archived';
+    final last = history.firstOrNull?['status'];
+    return ExpansionTile(
+      key: PageStorageKey(t['id']),
+      title: Text(t['label']),
+      subtitle: Text(
+        [
+          when,
+          if (!active && !archived) '已暫停',
+          if (last != null) _status[last] ?? '',
+        ].join(' · '),
+      ),
+      children: [
+        ListTile(
+          title: Text(t['prompt']),
+          subtitle: Text(
+            [
+              t['worker']?['sessionId'] ?? '夥伴',
+              if (t['memory'] != null) '監看 ${t['memory']}',
+              if (t['delivery'] == 'silent') '靜音',
+            ].join(' · '),
+          ),
+        ),
+        if (!archived)
+          Wrap(
+            children: [
+              TextButton(
+                onPressed: busy || paused || !active || last == 'running'
+                    ? null
+                    : () => act(() async {
+                        final a = await widget.api.runTask(
+                          t['id'],
+                          requestUuid(),
+                        );
+                        if (mounted) message(_status[a['status']] ?? '已送出');
+                      }),
+                child: const Text('立即執行'),
+              ),
+              TextButton(
+                onPressed: busy
+                    ? null
+                    : () => act(
+                        () => widget.api.setTaskState(
+                          t['id'],
+                          active ? 'paused' : 'active',
+                        ),
+                      ),
+                child: Text(active ? '暫停' : '繼續'),
+              ),
+              TextButton(
+                onPressed: busy
+                    ? null
+                    : () async {
+                        final ok = await showDialog<bool>(
+                          context: context,
+                          builder: (ctx) => AlertDialog(
+                            title: const Text('永久封存任務？'),
+                            content: const Text('保留紀錄，不再觸發後續任務。'),
+                            actions: [
+                              TextButton(
+                                onPressed: () => Navigator.pop(ctx),
+                                child: const Text('取消'),
+                              ),
+                              TextButton(
+                                onPressed: () => Navigator.pop(ctx, true),
+                                child: const Text('封存'),
+                              ),
+                            ],
+                          ),
+                        );
+                        if (mounted && ok == true) {
+                          await act(
+                            () => widget.api.setTaskState(t['id'], 'archived'),
+                          );
+                        }
+                      },
+                child: const Text('封存'),
+              ),
+            ],
+          ),
+        for (final a in history)
+          ListTile(
+            dense: true,
+            title: Text(
+              [
+                _status[a['status']] ?? '',
+                if (a['silent'] == true) '靜音',
+              ].join(' · '),
+            ),
+            subtitle: Text(
+              DateTime.fromMillisecondsSinceEpoch(
+                a['at'],
+              ).toString().substring(0, 16),
+            ),
+            trailing: a['sessionId'] == null
+                ? null
+                : const Icon(Icons.chevron_right),
+            onTap: a['sessionId'] == null
+                ? null
+                : () => context.push(sessionRoute(a['sessionId'])),
+          ),
+      ],
+    );
+  }
+}
+
+class TaskEditor extends StatefulWidget {
+  const TaskEditor({super.key, required this.data});
+  final Map<String, dynamic> data;
+  @override
+  State<TaskEditor> createState() => _TaskEditorState();
+}
+
+class _TaskEditorState extends State<TaskEditor> {
+  String label = '',
+      prompt = '',
+      kind = 'manual',
+      memory = '',
+      after = '',
+      worker = '';
+  bool silent = false, confirmed = false;
+  TimeOfDay time = const TimeOfDay(hour: 8, minute: 0);
+  int? interval = 60;
+  Widget choose(
+    String label,
+    String value,
+    Map<String, String> options,
+    ValueChanged<String> changed,
+  ) => DropdownButtonFormField<String>(
+    initialValue: value,
+    isExpanded: true,
+    decoration: InputDecoration(labelText: label),
+    items: [
+      for (final e in options.entries)
+        DropdownMenuItem(
+          value: e.key,
+          child: Text(e.value, overflow: TextOverflow.ellipsis),
+        ),
+    ],
+    onChanged: (v) => setState(() {
+      changed(v!);
+      confirmed = false;
+    }),
+  );
+  @override
+  Widget build(BuildContext context) {
+    final tasks = _rows(
+      widget.data['tasks'],
+    ).where((t) => t['state'] != 'archived');
+    final workers = _rows(widget.data['workers']);
+    final target = workers.where((w) => w['sessionId'] == worker).firstOrNull;
+    final memories = widget.data['memories'] as List? ?? [];
+    final clock =
+        '${time.hour.toString().padLeft(2, '0')}:${time.minute.toString().padLeft(2, '0')}';
+    final valid =
+        label.trim().isNotEmpty &&
+        prompt.trim().isNotEmpty &&
+        (kind != 'after' || after.isNotEmpty) &&
+        (kind != 'interval' ||
+            (interval != null && interval! >= 5 && interval! <= 10080)) &&
+        (target == null || confirmed);
+    return AlertDialog(
+      scrollable: true,
+      title: const Text('新增任務'),
+      content: SizedBox(
+        width: 420,
+        child: Column(
+          spacing: 12,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              decoration: const InputDecoration(
+                labelText: '名稱',
+                counterText: '',
+              ),
+              maxLength: 80,
+              onChanged: (v) => setState(() => label = v),
+            ),
+            TextField(
+              decoration: const InputDecoration(
+                labelText: '執行內容',
+                counterText: '',
+              ),
+              minLines: 2,
+              maxLines: 5,
+              maxLength: 8000,
+              onChanged: (v) => setState(() {
+                prompt = v;
+                confirmed = false;
+              }),
+            ),
+            choose('觸發方式', kind, {
+              'manual': '手動',
+              'daily': '每天',
+              'interval': '固定間隔',
+              if (tasks.isNotEmpty) 'after': '其他任務完成後',
+            }, (v) => kind = v),
+            if (kind == 'after')
+              choose('前置任務', after, {
+                '': '選擇任務',
+                for (final t in tasks) t['id']: t['label'],
+              }, (v) => after = v),
+            if (kind == 'interval')
+              TextFormField(
+                initialValue: '$interval',
+                keyboardType: TextInputType.number,
+                decoration: const InputDecoration(labelText: '間隔分鐘（5–10080）'),
+                onChanged: (v) => setState(() {
+                  interval = int.tryParse(v);
+                  confirmed = false;
+                }),
+              ),
+            if (kind == 'daily')
+              ListTile(
+                title: Text('電腦時間 $clock'),
+                onTap: () async {
+                  final v = await showTimePicker(
+                    context: context,
+                    initialTime: time,
+                  );
+                  if (mounted && v != null) {
+                    setState(() {
+                      time = v;
+                      confirmed = false;
+                    });
+                  }
+                },
+              ),
+            if (memories.isNotEmpty)
+              choose('執行條件', memory, {
+                '': '每次執行',
+                for (final m in memories) '$m': '$m 變更時',
+              }, (v) => memory = v),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('完成時靜音'),
+              value: silent,
+              onChanged: (v) => setState(() => silent = v),
+            ),
+            if (workers.isNotEmpty)
+              choose('執行者', worker, {
+                '': '夥伴',
+                for (final w in workers)
+                  w['sessionId']:
+                      '${w['agentId']} · ${w['title'] ?? w['sessionId']}',
+              }, (v) => worker = v),
+            if (target != null)
+              CheckboxListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('授權在此對話執行'),
+                subtitle: Text(
+                  '${target['sessionId']}\n${target['cwd']}\n沿用該對話的歷史與工具權限。',
+                ),
+                value: confirmed,
+                onChanged: (v) => setState(() => confirmed = v == true),
+              ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          onPressed: !valid
+              ? null
+              : () => Navigator.pop(context, <String, dynamic>{
+                  'id': requestUuid(),
+                  'label': label,
+                  'prompt': prompt,
+                  'trigger': {
+                    'kind': kind,
+                    if (kind == 'interval') 'everyMinutes': interval,
+                    if (kind == 'daily') 'time': clock,
+                    if (kind == 'after') 'taskId': after,
+                  },
+                  if (memory.isNotEmpty) 'memory': memory,
+                  if (target != null)
+                    'worker': {
+                      'sessionId': worker,
+                      'fingerprint': target['fingerprint'],
+                    },
+                  'delivery': silent ? 'silent' : 'notify',
+                }),
+          child: const Text('建立'),
+        ),
+      ],
+    );
+  }
+}

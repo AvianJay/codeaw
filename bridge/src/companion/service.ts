@@ -17,7 +17,8 @@ import { ResponsesClient } from "./llm.js";
 import { McpHub } from "./mcp-client.js";
 import { MemoryStore, MEMORY_TYPES } from "./memory.js";
 import { memoryExtractionPrompt } from "./prompt.js";
-import { Scheduler, type FireResult, type Schedule, type ScheduleInput } from "./scheduler.js";
+import { TaskStore } from "./tasks.js";
+import { inWindow, Scheduler, type FireResult, type Schedule, type ScheduleInput } from "./scheduler.js";
 import { toolCatalog } from "./registry.js";
 import { builtinTools, companionPaths, localNow, stopAllJobs } from "./tools.js";
 
@@ -27,7 +28,7 @@ const MODELS_TTL_MS = 10 * 60_000;
 export const BRIEFING_PROMPT = `Daily briefing. Prepare the user's morning message:
 1. Check the "Coming up" list and memory_search for today's and this week's deadlines, exams and appointments.
 2. Check schedule_list for reminders due today.
-Then send one short good-morning message: what is due today, what is coming soon, what needs their decision, and at most three suggestions. Leave out empty sections.`;
+Send one or two short sentences about confirmed upcoming commitments only. If none, a brief greeting is enough. No headings, speculative suggestions, unrelated project updates or inferred tasks.`;
 
 export const CHECKIN_PROMPT = `Routine check-in. Look at the "Coming up" list, pending follow-ups you promised, and your schedules. Do not infer the state of other chats.
 If something deserves the user's attention right now (a deadline within about a day they may not be ready for, a finished or failed task, something they asked you to watch), send a brief message about it.
@@ -37,6 +38,8 @@ export interface CompanionPet { id: string; displayName: string; description: st
 
 /** What the app may see of the companion's settings; the API key itself never leaves the PC. */
 export interface CompanionInfo {
+  protocol: CompanionConfig["protocol"];
+  paused: boolean;
   enabled: boolean;
   configured: boolean;
   agentId: string;
@@ -73,6 +76,7 @@ export class CompanionService {
   readonly memory: MemoryStore;
   readonly memoryBudget: MemoryBudget;
   readonly scheduler: Scheduler;
+  readonly tasks: TaskStore;
   readonly hub: McpHub;
   readonly fetchImpl: typeof fetch;
   manager?: SessionManager;
@@ -91,6 +95,26 @@ export class CompanionService {
     this.memoryBudget = new MemoryBudget(this.root);
     // MCP servers are local or the user's own; the model gateway's fetch (faked in tests) is not for them.
     this.hub = new McpHub();
+    this.tasks = new TaskStore(this.root, {
+      ready: () => this.enabled && !this.config.paused && !!this.manager,
+      snapshot: name => {
+        const entry = this.memory.read(name, "")?.entry;
+        if (!entry) throw new Error("Choose an existing local memory");
+        return `${entry.memoryId}:${entry.revision}`;
+      },
+      verify: worker => {
+        if (!this.manager) throw new Error("Bridge not ready");
+        this.manager.verifyWorker(worker);
+      },
+      dispatch: async (task, attempt, valid) => {
+        if (!this.manager || (!task.worker && !this.config.apiKey)) throw new Error("Agent unavailable");
+        const session = task.worker?.sessionId ?? await this.ensureHome();
+        const quiet = this.config.quietHours;
+        const silent = task.delivery === "silent" || (!!quiet && inWindow(new Date(), quiet.from, quiet.to));
+        attempt.silent = silent;
+        return this.manager.startTask(session, task, attempt, valid, silent);
+      },
+    });
     this.scheduler = new Scheduler({ dir: this.root, fire: (s) => this.fire(s), quietHours: () => this.config.quietHours });
   }
 
@@ -102,7 +126,7 @@ export class CompanionService {
   catalog() {
     const home = this.backend?.homeTools();
     return { tools: toolCatalog(builtinTools(this.fetchImpl), home?.model ?? this.config.model,
-      this.enabled && !!this.config.apiKey, home?.observed), discovered: !!home?.observed };
+      this.enabled && !!this.config.apiKey, home?.observed, this.config.protocol === "responses"), discovered: !!home?.observed };
   }
 
   filePaths(cwd: string) { return companionPaths(this.loaded, cwd); }
@@ -123,8 +147,8 @@ export class CompanionService {
   client(): ResponsesClient {
     const cfg = this.config;
     if (!cfg.apiKey) throw new Error("The companion has no API key");
-    const key = `${cfg.baseUrl}\u0000${cfg.apiKey}`;
-    if (this.clientCache?.key !== key) this.clientCache = { key, client: new ResponsesClient({ baseUrl: cfg.baseUrl, apiKey: cfg.apiKey, fetchImpl: this.fetchImpl }) };
+    const key = `${cfg.protocol}:${cfg.baseUrl}\u0000${cfg.apiKey}`;
+    if (this.clientCache?.key !== key) this.clientCache = { key, client: new ResponsesClient({ protocol: cfg.protocol, baseUrl: cfg.baseUrl, apiKey: cfg.apiKey, fetchImpl: this.fetchImpl }) };
     return this.clientCache.client;
   }
 
@@ -188,6 +212,7 @@ export class CompanionService {
 
   /** Called by the scheduler: starts (or queues) a wake-up turn in the target chat. */
   private async fire(s: Schedule): Promise<FireResult> {
+    if (this.config.paused) return { outcome: "failed", error: "Agent paused" };
     if (!this.enabled || !this.config.apiKey || !this.manager) return { outcome: "failed", error: "The companion is not configured" };
     // Older schedules stored the backend UUID without the public agent prefix.
     const target = s.sessionId ?? await this.ensureHome();
@@ -227,7 +252,7 @@ export class CompanionService {
 
   async afterTurn(backendId: string, userText: string, answer: string, written: Set<string>, runId: string): Promise<void> {
     const model = this.config.utilityModel?.trim();
-    if (!userText.trim() || !model || !this.config.dailyMemoryCalls) return;
+    if (this.config.paused || !userText.trim() || !model || !this.config.dailyMemoryCalls) return;
     const sessionId = extId(COMPANION_AGENT_ID, backendId);
     try {
       if (this.memory.proposals().length >= 32) return;
@@ -240,7 +265,7 @@ export class CompanionService {
       const result = await this.client().stream({ model, instructions, input, effort: "low", noRetry: true,
         maxOutputTokens: 1024 }, {}, AbortSignal.timeout(30_000));
       report(result.usage?.totalTokens);
-      if (result.incomplete || model !== this.config.utilityModel?.trim() || !this.enabled) return;
+      if (result.incomplete || this.config.paused || model !== this.config.utilityModel?.trim() || !this.enabled) return;
       const raw = result.text;
       const json = raw.slice(raw.indexOf("{"), raw.lastIndexOf("}") + 1);
       if (!json) return;
@@ -275,7 +300,7 @@ export class CompanionService {
     const c = this.config;
     return {
       enabled: !!this.loaded.config.companion?.enabled, configured: !!c.apiKey, agentId: COMPANION_AGENT_ID, homeSessionId: this.homeSessionId(),
-      baseUrl: c.baseUrl, model: c.model, effort: c.effort, fast: c.fast, ...(c.utilityModel ? { utilityModel: c.utilityModel } : {}), mode: c.mode,
+      paused: c.paused, protocol: c.protocol, baseUrl: c.baseUrl, model: c.model, effort: c.effort, fast: c.fast, ...(c.utilityModel ? { utilityModel: c.utilityModel } : {}), mode: c.mode,
       persona: c.persona, briefing: c.briefing, checkins: c.checkins, ...(c.quietHours ? { quietHours: c.quietHours } : {}),
       importClaudeMcp: c.importClaudeMcp, disabledMcpServers: c.disabledMcpServers, mcpServers: this.mcpServerNames(),
     };
@@ -283,7 +308,7 @@ export class CompanionService {
 
   /** Writes the given settings into the config file (keeping its comments) and applies them. */
   configure(patch: Record<string, any>): CompanionInfo {
-    const allowed = ["enabled", "baseUrl", "apiKey", "model", "effort", "fast", "utilityModel", "mode", "persona", "briefing", "checkins", "quietHours", "importClaudeMcp", "disabledMcpServers"];
+    const allowed = ["enabled", "protocol", "paused", "baseUrl", "apiKey", "model", "effort", "fast", "utilityModel", "mode", "persona", "briefing", "checkins", "quietHours", "importClaudeMcp", "disabledMcpServers"];
     const original = fs.readFileSync(this.loaded.file, "utf8");
     const doc = YAML.parseDocument(original);
     if (doc.errors.length) throw new Error("The bridge config contains invalid YAML");
@@ -311,7 +336,7 @@ export class CompanionService {
     if (this.loaded.config.companion?.enabled) {
       this.registry?.ensure(COMPANION_AGENT_ID, (handlers) => this.createBackend(COMPANION_AGENT_ID, handlers));
       this.start();
-    } else this.scheduler.stop();
+    } else { this.scheduler.stop(); this.tasks.stop(); }
     this.syncBuiltins();
     return this.info();
   }
@@ -349,7 +374,9 @@ export class CompanionService {
   start(): void {
     fs.mkdirSync(this.root, { recursive: true });
     this.syncBuiltins();
+    if (this.config.paused) { this.scheduler.stop(); this.tasks.stop(); return; }
     this.scheduler.start();
+    this.tasks.start();
   }
 
   /** Whether the companion is turned on in the config. */
@@ -357,8 +384,14 @@ export class CompanionService {
 
   async stop(): Promise<void> {
     this.scheduler.stop();
+    this.tasks.stop();
     stopAllJobs();
     await this.hub.closeAll();
+  }
+
+  exportProfile() {
+    const { persona, model, effort, fast, protocol, utilityModel, contextWindowTokens, dailyMemoryCalls } = this.config;
+    return { version: 1, persona, model, effort, fast, protocol, utilityModel, contextWindowTokens, dailyMemoryCalls };
   }
 
   // Schedule helpers for the app.

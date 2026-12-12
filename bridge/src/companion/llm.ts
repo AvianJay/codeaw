@@ -3,6 +3,8 @@
  * CLIProxyAPI also offers for Claude, Gemini and other models it translates.
  */
 
+import { chatBody, readChat } from "./chat-completions.js";
+
 export type InputContent =
   | { type: "input_text"; text: string }
   | { type: "input_image"; image_url: string; detail?: "auto" | "low" | "high" }
@@ -61,6 +63,7 @@ export class LlmError extends Error {
 }
 
 export interface LlmOptions {
+  protocol?: "responses" | "chat";
   baseUrl: string;
   apiKey: string;
   fetchImpl?: typeof fetch;
@@ -106,7 +109,7 @@ export class ResponsesClient {
 
   /** Streams one model response. Retries only while nothing has been emitted yet. */
   async stream(req: ResponsesRequest, handlers: StreamHandlers = {}, signal?: AbortSignal): Promise<TurnResult> {
-    const body: Record<string, unknown> = {
+    const body: Record<string, unknown> = this.opts.protocol === "chat" ? chatBody(req) : {
       model: req.model,
       input: req.input,
       stream: true,
@@ -148,7 +151,7 @@ export class ResponsesClient {
   private async once(body: Record<string, unknown>, handlers: StreamHandlers, signal?: AbortSignal): Promise<TurnResult> {
     let res: Response;
     try {
-      res = await this.fetchImpl(`${apiBase(this.opts.baseUrl)}/responses`, { method: "POST", headers: this.headers(), body: JSON.stringify(body), signal });
+      res = await this.fetchImpl(`${apiBase(this.opts.baseUrl)}/${this.opts.protocol === "chat" ? "chat/completions" : "responses"}`, { method: "POST", headers: this.headers(), body: JSON.stringify(body), signal });
     } catch (error) {
       if (signal?.aborted) throw error;
       throw new LlmError(this.redact(`Cannot reach the model endpoint: ${(error as Error).message}`), undefined, true);
@@ -159,6 +162,7 @@ export class ResponsesClient {
       try { message = JSON.parse(text)?.error?.message ?? text; } catch { /* plain text */ }
       throw new LlmError(`Model request failed (HTTP ${res.status}): ${message}`, res.status, res.status === 429 || res.status >= 500);
     }
+    if (this.opts.protocol === "chat") return readChat(res, handlers, s => this.redact(s), signal);
     const type = res.headers.get("content-type") ?? "";
     if (!type.includes("text/event-stream")) {
       // Some gateways ignore `stream: true`; accept a whole response too.

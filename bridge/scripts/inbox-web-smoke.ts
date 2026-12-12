@@ -6,8 +6,9 @@ import { startTestBridge, TestClient, newFakeSession, promptText } from "../test
 // Build app/build/web first. No real agent, saved credential or user workspace.
 const webRoot = fileURLToPath(new URL("../../app/build/web/", import.meta.url));
 const tb = await startTestBridge({ webRoot, companion: {
-  enabled: true, apiKey: "fake", briefing: { enabled: false }, checkins: { enabled: false },
-}, fetchImpl: async () => Response.json({ data: [] }) });
+  model: "claude-sonnet-5-5", importClaudeMcp: false, enabled: true, apiKey: "fake", briefing: { enabled: false }, checkins: { enabled: false },
+}, fetchImpl: async () => Response.json({ data: ["claude-sonnet-5-5", "claude-opus-5-5", "any/claude-opus-5-5", "gpt-5.5", "gemini-3-pro",
+  ...Array.from({ length: 30 }, (_, i) => `any/claude-legacy-${i}`)].map(id => ({ id })) }) });
 let client: TestClient | undefined;
 try {
   const browser = await chromium.launch({ channel: process.env.CODEAW_BROWSER_CHANNEL ?? "msedge", headless: true });
@@ -56,6 +57,26 @@ try {
     await dialog.getByRole("button", { name: /v1 · 手動編輯/ }).click();
     await expect(dialog.getByRole("textbox")).toHaveCount(2);
     console.log("Memory: inspected the previous revision in a paired mobile viewport");
+    await page.keyboard.press("Escape");
+    await page.goto(`${tb.http}/#/companion/manage?tab=tasks`);
+    await page.getByRole("button", { name: "新增任務" }).click();
+    await expect(page.getByText("執行條件").first()).toBeVisible();
+    if (process.env.CODEAW_UI_PREVIEW) await page.screenshot({ path: "dist/tasks-2c.png" });
+    await page.keyboard.press("Escape");
+    await page.setViewportSize({width:834,height:1210});
+    await page.goto(`${tb.http}/#/companion`);
+    await page.getByRole("checkbox", { name: /Claude Sonnet/ }).click();
+    await expect(page.getByRole("button",{name:/顯示全部/})).toBeVisible();
+    if (process.env.CODEAW_UI_PREVIEW) {
+      await page.waitForTimeout(450);
+      await page.screenshot({ path: "dist/models-2c.png" });
+    }
+    const models = page.getByRole("textbox",{name:"搜尋模型"});
+    await models.click();
+    await page.keyboard.type("any opus");
+    await page.getByRole("button", { name: /Claude Opus.*any/s }).first().click();
+    await expect.poll(() => tb.bridge.companion.backend?.homeTools().model).toBe("any/claude-opus-5-5");
+    console.log("Companion: task editor, tablet model shortlist and exact alias selection verified");
     assert.deepEqual(errors, []);
     console.log("Web Inbox: paired, discovered remote request, opened chat and rejected once");
   } finally { await browser.close(); }

@@ -36,10 +36,11 @@ class TurnSpeed extends StatelessWidget {
 }
 
 class TurnSummaryView extends StatelessWidget {
-  const TurnSummaryView({super.key, required this.turn, this.onReusePrompt, this.showThoughts = false});
+  const TurnSummaryView({super.key, required this.turn, this.onReusePrompt, this.compact = false, this.showThoughts = false});
   final TurnSummaryItem turn;
   final VoidCallback? onReusePrompt;
   final bool showThoughts;
+  final bool compact;
 
   Future<void> _copy(BuildContext context, String text, String label) async {
     await Clipboard.setData(ClipboardData(text: text));
@@ -113,6 +114,7 @@ class TurnSummaryView extends StatelessWidget {
                       value == 'thought' ? '已複製思考內容' : '已複製整個回合',
                     ),
                     itemBuilder: (_) => [
+                      if (compact) PopupMenuItem(enabled: false, child: metrics),
                       PopupMenuItem(
                         value: 'turn',
                         enabled: turn.transcript.isNotEmpty,
@@ -127,6 +129,7 @@ class TurnSummaryView extends StatelessWidget {
                   ),
                 ],
               );
+              if (compact) return Align(alignment: Alignment.centerRight, child: actions);
               if (constraints.maxWidth < 300 ||
                   MediaQuery.textScalerOf(context).scale(12) > 16) {
                 return Column(

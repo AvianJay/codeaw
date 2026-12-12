@@ -1,3 +1,5 @@
+import type { Task, Attempt } from "../companion/tasks.js";
+import { digest } from "../runtime/controls.js";
 import { TurnControl } from "./turn-control.js";
 import { ClientRegistry } from "./clients.js";
 import { QuotaRecovery, quotaError, cpaProvider } from "./quota.js";
@@ -72,6 +74,7 @@ export interface ClientHandle {
 
 export interface Turn {
   control?: TurnControl;
+  task?: { valid(): boolean; silent: boolean };
   dispatched?: boolean;
   tools?: Set<string>;
   operations?: Map<string, string>;
@@ -401,6 +404,63 @@ export class SessionManager implements AgentHandlers, McpHost {
     return this.sessions.has(id) || !!this.store.readMeta(id);
   }
 
+  private taskWorker(meta: SessionMeta) {
+    if (!this.opts.runtime?.allowBackgroundDelegation || meta.connection === "desktop" || meta.origin !== "bridge" ||
+        this.deleting.has(meta.id) || this.store.isDeleted(meta.id) || !this.registry.has(meta.agentId) || highEffort(meta)) return;
+    const agent = this.registry.get(meta.agentId);
+    if (agent.config.transport && agent.config.transport !== "acp") return;
+    if (!meta.projectless) {
+      try { if (!this.pathGuard || !samePath(meta.cwd, this.pathGuard.directory(meta.cwd))) return; }
+      catch { return; }
+    }
+    const settings = meta.configOptions?.map(o => [o.id, o.currentValue]);
+    const mode = meta.configOptions?.find(o => o.category === "mode" || o.id === "mode")?.currentValue ?? meta.modes?.currentModeId;
+    if (/bypass|yolo|danger|full[-_ ]?access|auto[-_ ]?approve/i.test(String(mode))) return;
+    const fingerprint = digest([meta.id, meta.agentId, meta.backendId, meta.cwd, meta.createdAt, settings, meta.modes?.currentModeId,
+      agent.config.command, agent.config.args]);
+    return { sessionId: meta.id, agentId: meta.agentId, title: meta.title, cwd: meta.cwd, mode, fingerprint };
+  }
+
+  taskWorkers() {
+    if (!this.opts.runtime?.allowBackgroundDelegation) return [];
+    const metas = new Map(this.store.listMetas().map(m => [m.id, m]));
+    for (const [id, chat] of this.sessions) metas.set(id, chat.meta);
+    return [...metas.values()].flatMap(m => this.taskWorker(m) ?? []);
+  }
+
+  verifyWorker(worker: NonNullable<Task["worker"]>) {
+    const s = this.requireLoaded(worker.sessionId);
+    if (s.stale || s.meta.quotaBlocked || this.taskWorker(s.meta)?.fingerprint !== worker.fingerprint) {
+      throw new Error("Worker unavailable or settings changed; select and authorize again");
+    }
+  }
+
+  startTask(sessionId: string, task: Task, attempt: Attempt, valid: () => boolean, silent: boolean) {
+    if (this.shuttingDown || !valid()) throw new Error("Task paused");
+    const s = this.requireLoaded(sessionId);
+    const check = () => {
+      if (task.worker) {
+        if (task.worker.sessionId !== s.id) throw new Error("Worker mismatch");
+        this.verifyWorker(task.worker);
+      } else if (s.meta.agentId !== "companion") throw new Error("Invalid task target");
+      return valid() && !this.shuttingDown;
+    };
+    if (!check() || s.turn || s.queue.length || s.pending.size || s.mcpSettingInProgress || s.activating || s.state !== "idle") return;
+    const promptId = crypto.randomUUID();
+    const runId = this.recorded(this.runs.create(s.meta, promptId, "scheduled", {
+      taskId: task.id, occurrenceId: attempt.id, originRunId: attempt.originRunId,
+    }, highEffort(s.meta)));
+    const label = `⏰ ${task.label}`;
+    const blocks: acp.ContentBlock[] = [{ type: "text", text: task.worker ? task.prompt : label }];
+    const wakeup = task.worker ? undefined : { label: task.label, prompt: task.prompt };
+    this.logUserMessage(s, blocks, promptId, { taskId: task.id, ...(wakeup && { wakeup: { label: task.label } }) });
+    this.receipt(s, promptId, "received");
+    const done = this.runTurn(s, runId, promptId, blocks, undefined, wakeup ? { wakeup } : undefined, undefined, { valid: check, silent })
+      .then(r => r.stopReason === "cancelled" ? "cancelled" as const : r.stopReason === "end_turn" && !codeawMeta(r as any).blocked ? "completed" as const : "failed" as const,
+        () => "failed" as const);
+    return { runId, sessionId, done };
+  }
+
   /**
    * Starts a turn the bridge itself asks for, such as a companion wake-up, without any
    * client. The chat shows `label` as the message; `meta` goes to the agent with the
@@ -538,6 +598,7 @@ export class SessionManager implements AgentHandlers, McpHost {
   }
 
   effectiveAutoAccept(s: BridgeSession): AutoAcceptMode {
+    if (s.turn?.task) return "off";
     return s.meta.autoAccept ?? this.autoAccept.defaultFor(s.meta.agentId);
   }
 
@@ -889,12 +950,12 @@ export class SessionManager implements AgentHandlers, McpHost {
     if (writing && !s.turn) {
       // An idle legacy tool connection cannot act for a finished worker.
       const latest = this.runs.list(s.id)?.runs[0];
-      if (latest?.kind === "delegated" || latest?.state === "paused" || latest?.state === "cancelled" || latest?.state === "interrupted") {
+      if (latest?.taskId || latest?.kind === "delegated" || latest?.state === "paused" || latest?.state === "cancelled" || latest?.state === "interrupted") {
         throw new ToolError("Start a new source turn before delegating");
       }
     }
     if (writing && s.turn?.cancelled) throw new ToolError("The source turn is stopping");
-    if (writing && s.turn?.delegation) throw new ToolError("A delegated turn cannot start another conversation or turn");
+    if (writing && (s.turn?.delegation || s.turn?.task)) throw new ToolError("A delegated turn cannot start another conversation or turn");
     return s;
   }
 
@@ -1484,7 +1545,7 @@ export class SessionManager implements AgentHandlers, McpHost {
     // Never infer consent from a tool title, a delegation or generic auto-accept.
     const companion = this.registry.get(agentId).config.transport === "companion";
     if (!companion && !this.countProviderTool(s, id)) return { outcome: { outcome: "cancelled" } };
-    if (!companion && this.mcp && isOwnToolCall(params.toolCall, reported)) {
+    if (!companion && !s.turn?.task && this.mcp && isOwnToolCall(params.toolCall, reported)) {
       const allow = allowOnce ?? params.options.find(o => o.kind === "allow_always");
       if (allow) return { outcome: { outcome: "selected", optionId: allow.optionId } };
     }
@@ -2380,7 +2441,7 @@ export class SessionManager implements AgentHandlers, McpHost {
     const busy = s.turn !== undefined || (s.desktop?.connected && s.desktop.state !== "idle");
     // An unrelated prompt must not inherit an elevated delegated turn's authorization.
     const steerTarget = s.turn?.runId ?? s.observedDesktopRun;
-    const steering = busy && steerTarget && !s.turn?.delegation && delivery !== "queue" && agent.supportsSteering &&
+    const steering = busy && steerTarget && !s.turn?.task && !s.turn?.delegation && delivery !== "queue" && agent.supportsSteering &&
       (s.meta.connection === "desktop" || s.backendGen === agent.generation);
     const create = () => this.recorded(this.runs.create(s.meta, promptId, "interactive"));
     const initialRun = steering ? undefined : create();
@@ -2423,7 +2484,7 @@ export class SessionManager implements AgentHandlers, McpHost {
     return this.runTurn(s, runId, promptId, blocks);
   }
 
-  private runTurn(s: BridgeSession, runId: string, promptId: string, blocks: acp.ContentBlock[], delegation?: Turn["delegation"], promptMeta?: Record<string, unknown>, retryOf?: string): Promise<acp.PromptResponse> {
+  private runTurn(s: BridgeSession, runId: string, promptId: string, blocks: acp.ContentBlock[], delegation?: Turn["delegation"], promptMeta?: Record<string, unknown>, retryOf?: string, task?: Turn["task"]): Promise<acp.PromptResponse> {
     let resolveDone!: (r: acp.PromptResponse) => void;
     let rejectDone!: (e: unknown) => void;
     const done = new Promise<acp.PromptResponse>((res, rej) => {
@@ -2432,7 +2493,7 @@ export class SessionManager implements AgentHandlers, McpHost {
     });
     done.catch(() => undefined);
     const control = new TurnControl();
-    const turn: Turn = { runId, promptId, startedAt: Date.now(), done, delegation, control };
+    const turn: Turn = { runId, promptId, startedAt: Date.now(), done, delegation, control, task };
     s.turn = turn;
     s.work.reset();
     s.completedTurn = undefined;
@@ -2450,7 +2511,7 @@ export class SessionManager implements AgentHandlers, McpHost {
         });
         const agent = await this.activeForSend(s);
         this.requireRuntime();
-        if (turn.cancelled) result = { stopReason: "cancelled" };
+        if (turn.cancelled || (task && !task.valid())) result = { stopReason: "cancelled" };
         else {
           const native = agent.config.transport === "companion";
           if (!native) this.runs.consume(runId, "models");
@@ -2472,19 +2533,20 @@ export class SessionManager implements AgentHandlers, McpHost {
         if (result.stopReason !== "cancelled") this.receipt(s, promptId, "read");
         // A companion check-in that found nothing to say leaves no message and no push.
         const silent = codeawMeta(result as any).silent === true;
-        const blocked = codeawMeta(result as any).blocked === true;
+        const blocked = codeawMeta(result as any).blocked === true || (!!task && !["end_turn", "cancelled"].includes(result.stopReason));
+        const muted = silent || (!!task?.silent && !blocked && result.stopReason === "end_turn");
         const state = result.stopReason === "cancelled" ? "cancelled" : blocked ? "failed" : "completed";
-        this.runs.transition(runId, state, control.timedOut ? "timeout" : blocked ? "blocked" : undefined, silent && state === "completed");
+        this.runs.transition(runId, state, control.timedOut ? "timeout" : blocked ? "blocked" : undefined, muted && state === "completed");
         if (silent) this.appendEvent(s, { type: "wakeup_silent", promptId });
         this.emitState(s, result.stopReason, completedTurn);
-        if (!silent) this.push(s, "turn_end", undefined, () => !s.turn);
+        if (!muted) this.push(s, "turn_end", undefined, () => !s.turn);
         resolveDone(result);
       } else {
         this.receipt(s, promptId, "failed");
         const e = toRequestError(error);
         const message = errorMessage(error);
         const provider = cpaProvider(s.meta);
-        if (!turn.cancelled && provider && quotaError(message)) {
+        if (!task && !turn.cancelled && provider && quotaError(message)) {
           this.quotaAvailable.delete(provider);
           this.supersedeQuota(s);
           s.meta.quotaBlocked = { provider, promptId, at: Date.now() };
@@ -2799,7 +2861,7 @@ export class SessionManager implements AgentHandlers, McpHost {
 
   async setConfigOption(_c: ClientHandle, params: acp.SetSessionConfigOptionRequest): Promise<acp.SetSessionConfigOptionResponse> {
     const s = this.requireLoaded(params.sessionId);
-    if (s.turn?.delegation) throw acp.RequestError.invalidRequest(undefined, "Cannot change a delegated worker's settings mid-run");
+    if (s.turn?.delegation || s.turn?.task) throw acp.RequestError.invalidRequest(undefined, "Cannot change a delegated worker's settings mid-run");
     const agent = await this.ensureActive(s, false, { configId: params.configId, value: (params as any).value });
     const r = await this.applyConfigOption(s, agent, params.configId, (params as any).value);
     this.saveMeta(s, true);

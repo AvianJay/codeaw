@@ -87,6 +87,8 @@ export const CompanionSchema = z.object({
   fast: z.boolean().default(false),
   /** Conservative total window, including the output reserve. */
   contextWindowTokens: z.number().int().min(16384).max(1000000).default(65536),
+  protocol: z.enum(["responses", "chat"]).default("responses"),
+  paused: z.boolean().default(false),
   /** Separate local-day cap for after-turn extraction, including retries. */
   dailyMemoryCalls: z.number().int().min(0).max(10000).default(20),
   /** Opt in to model-assisted summaries and memory suggestions. */

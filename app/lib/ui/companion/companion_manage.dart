@@ -9,13 +9,14 @@ import '../../main.dart' show sessionRoute;
 import '../common/error_text.dart';
 import 'pet_sprite.dart';
 import 'tool_catalog.dart';
+import 'tasks_tab.dart';
 
 /// Memory, schedules, activity and settings of the companion.
 class CompanionManagePage extends StatelessWidget {
   const CompanionManagePage({super.key, this.tab});
   final String? tab;
 
-  static const _tabs = ['memory', 'schedules', 'activity', 'tools', 'settings'];
+  static const _tabs = ['memory', 'schedules', 'tasks', 'activity', 'tools', 'settings'];
 
   @override
   Widget build(BuildContext context) {
@@ -30,6 +31,7 @@ class CompanionManagePage extends StatelessWidget {
           bottom: const TabBar(labelPadding: EdgeInsets.symmetric(horizontal: 4), tabs: [
             Tab(text: '記憶'),
             Tab(text: '排程'),
+            Tab(text: '任務'),
             Tab(text: '動態'),
             Tab(text: '工具'),
             Tab(text: '設定'),
@@ -38,6 +40,7 @@ class CompanionManagePage extends StatelessWidget {
         body: TabBarView(children: [
           _MemoryTab(api: api),
           _SchedulesTab(api: api),
+          TasksTab(api: api),
           _ActivityTab(api: api),
           ToolCatalog(api: api),
           CompanionSettingsForm(api: api),
@@ -766,6 +769,7 @@ class _CompanionSettingsFormState extends State<CompanionSettingsForm> {
   final _utility = TextEditingController();
   final _url = TextEditingController();
   final _key = TextEditingController();
+  String? _protocol;
   String _effort = 'medium';
   bool _fast = false;
   String _mode = 'ask';
@@ -798,6 +802,7 @@ class _CompanionSettingsFormState extends State<CompanionSettingsForm> {
     _name.text = info.name;
     _personality.text = info.personality;
     _language.text = info.language;
+    _protocol = info.json['protocol'] as String?;
     _model.text = info.model;
     _utility.text = info.utilityModel ?? '';
     _url.text = info.baseUrl;
@@ -835,6 +840,7 @@ class _CompanionSettingsFormState extends State<CompanionSettingsForm> {
     final ok = await _guard(context, () => widget.api.configure({
           'enabled': _enabled,
           'persona': {'name': _name.text.trim(), 'personality': _personality.text.trim(), 'language': _language.text.trim(), 'petId': _pet},
+          'protocol': ?_protocol,
           'model': _model.text.trim(),
           'utilityModel': _utility.text.trim().isEmpty ? null : _utility.text.trim(),
           'effort': _effort,
@@ -894,6 +900,11 @@ class _CompanionSettingsFormState extends State<CompanionSettingsForm> {
         const SizedBox(height: 8),
         TextField(controller: _language, decoration: const InputDecoration(labelText: '語言')),
         section('模型'),
+        if (_protocol != null) DropdownButtonFormField<String>(
+          initialValue: _protocol, decoration: const InputDecoration(labelText: 'API 格式'),
+          items: const [DropdownMenuItem(value: 'responses', child: Text('Responses')), DropdownMenuItem(value: 'chat', child: Text('Chat Completions'))],
+          onChanged: (v) => setState(() => _protocol = v),
+        ),
         TextField(controller: _model, decoration: const InputDecoration(labelText: '預設模型（聊天中也能切換）')),
         const SizedBox(height: 8),
         TextField(controller: _utility, decoration: const InputDecoration(

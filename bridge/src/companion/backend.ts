@@ -61,7 +61,14 @@ function textOf(blocks: acp.ContentBlock[]): string {
   return blocks.map((b: any) => b.type === "text" ? b.text : "").join("\n").trim();
 }
 
-/** Model families for the picker; everything else is grouped under "Other". */
+/** Preserve routes as values, never turn a display label into an API id. */
+function modelLabel(id: string): string {
+  const leaf = id.split("/").pop() || id;
+  if (!/^(claude|gpt|gemini|grok|deepseek)-/i.test(leaf)) return id;
+  return leaf.replace(/(\d)-(\d)(?=-|$)/g, "$1.$2").split("-").map(part =>
+    part === "gpt" ? "GPT" : part === "deepseek" ? "DeepSeek" : part.charAt(0).toUpperCase() + part.slice(1)).join(" ");
+}
+
 function family(model: string): string {
   const m = model.toLowerCase();
   if (/claude|fable|opus|sonnet|haiku/.test(m)) return "Claude";
@@ -155,15 +162,16 @@ export class CompanionBackend implements AgentBackend {
       byFamily.set(f, [...(byFamily.get(f) ?? []), m]);
     }
     const order = ["Claude", "GPT", "Gemini", "Grok", "DeepSeek", "Open models", "Other"];
-    const groups = order.filter((f) => byFamily.has(f)).map((f) => ({
-      group: f, name: f, options: byFamily.get(f)!.sort((a, b) => a.localeCompare(b)).map((value) => ({ value, name: value })),
+    const groups = [family(chat.model), ...order.filter(f => f !== family(chat.model))].filter(f => byFamily.has(f)).map(f => ({
+      group: f, name: f, options: [...new Set(byFamily.get(f)!)].sort((a, b) =>
+        Number(b === chat.model) - Number(a === chat.model) || Number(a.includes("/")) - Number(b.includes("/")) ||
+        b.localeCompare(a, "en", { numeric: true })).map(value => ({ value, name: modelLabel(value) })),
     }));
     return [
-      { id: "model", name: "Model", category: "model", type: "select", currentValue: chat.model, options: groups as any,
-        description: "Any model your gateway serves. Applies from the next message." },
-      { id: "effort", name: "Reasoning effort", category: "thought_level", type: "select", currentValue: chat.effort,
-        options: EFFORTS.map((value) => ({ value, name: value === "default" ? "Model default" : value })) },
-      { id: "fast", name: "Fast mode", category: "model_config", type: "boolean", currentValue: chat.fast,
+      { id: "model", name: "模型", category: "model", type: "select", currentValue: chat.model, options: groups as any },
+      { id: "effort", name: "推理強度", category: "thought_level", type: "select", currentValue: chat.effort,
+        options: EFFORTS.map((value) => ({ value, name: ({ default: "預設", none: "關閉", minimal: "極低", low: "低", medium: "中", high: "高", xhigh: "極高", max: "最高" })[value] })) },
+      { id: "fast", name: "快速", category: "model_config", type: "boolean", currentValue: chat.fast,
         description: "Ask for priority processing (service_tier: priority). Gateways may ignore it." } as any,
     ];
   }
@@ -352,7 +360,7 @@ export class CompanionBackend implements AgentBackend {
     }
     const wanted = [...defs.values()].filter((d) => !disabled.has(d.name));
     const { connections, errors } = wakeup ? { connections: [], errors: [] } : await this.service.hub.connect(wanted);
-    const { entries, list, collisions } = toolRegistry(this.builtins, connections, chat.model, wakeup);
+    const { entries, list, collisions } = toolRegistry(this.builtins, connections, chat.model, wakeup, cfg.protocol === "responses");
     if (collisions.size) errors.push(`Excluded ${collisions.size} ambiguous MCP tool names`);
     if (!wakeup) chat.observed = [...entries.values()].filter(e => e.source === "mcp").map(e => e.descriptor);
     const servers = connections.map(conn => ({ name: conn.def.name, tools: conn.tools.length,
@@ -477,6 +485,10 @@ export class CompanionBackend implements AgentBackend {
     if (chat.turn) throw acp.RequestError.invalidRequest(undefined, "The companion is already answering in this chat");
     const abort = new AbortController();
     const wakeup: WakeupMeta | undefined = meta.wakeup && typeof meta.wakeup === "object" ? meta.wakeup : undefined;
+    if (this.service.config.paused || !this.service.enabled) {
+      if (wakeup) return { stopReason: "cancelled" };
+      throw acp.RequestError.invalidRequest(undefined, "夥伴已暫停，請到「任務」重新啟用。");
+    }
     if (wakeup?.scheduleId) {
       // A queued reminder can outlive its schedule or be disabled while waiting.
       const current = this.service.scheduler.get(wakeup.scheduleId);
@@ -519,7 +531,7 @@ export class CompanionBackend implements AgentBackend {
         config, profile: wakeup ? "" : this.service.memory.profile().slice(0, 4000),
         memoryIndex: this.service.memory.relevant(wakeup?.prompt ?? textOf(blocks), session, wakeup ? 6 : 12),
         upcoming: this.service.upcomingText(session), cwd: chat.cwd, hostName: this.service.hostName, isHome,
-        servers, serverErrors: errors, canDelegate, wakeup: !!wakeup, webSearch: !wakeup && supportsWebSearch(chat.model),
+        servers, serverErrors: errors, canDelegate, wakeup: !!wakeup, webSearch: !wakeup && config.protocol === "responses" && supportsWebSearch(chat.model),
       };
       let instructions = systemPrompt({ ...context, summary: chat.summary });
       if (!wakeup && config.utilityModel?.trim()) {
@@ -570,6 +582,7 @@ export class CompanionBackend implements AgentBackend {
         if (stepText) finalText = stepText;
         this.save(chat);
         if (!result.calls.length) {
+          if (result.incomplete && wakeup) blocked = true;
           if (result.incomplete) this.emit(chat, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `\n\n（回答被截斷：${result.incomplete}）` } });
           break;
         }
@@ -603,6 +616,7 @@ export class CompanionBackend implements AgentBackend {
           silentGate = false;
           break;
         }
+        if (step === maxSteps - 1 && wakeup) blocked = true;
         if (step === maxSteps - 1) this.emit(chat, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "\n\n（已達到這個回合的步驟上限，先停在這裡。）" } });
       }
       if (silentGate && held.trim().toLowerCase() === SILENT) silent = true;

@@ -1133,8 +1133,9 @@ enables it. It answers ACP like any agent: `session/new`, `session/resume` (requ
 so chats reopen after a restart or idle stop), `session/set_config_option`
 (`model` from the gateway's `/v1/models`, `effort`, boolean `fast`), `session/set_mode`
 (`full`, `ask`), `session/close`, `session/prompt` and `session/cancel`. Each turn calls
-`POST <baseUrl>/responses` (OpenAI Responses API, streamed, `store: false`) in a tool
-loop. New chats default to `ask`. Saved modes survive upgrades. In `ask`, shell,
+`POST <baseUrl>/responses` (default `protocol: responses`, streamed, `store: false`)
+or `POST <baseUrl>/chat/completions` (`protocol: chat`, no provider web search).
+Both use the same tool, usage and budget checks. No automatic protocol fallback. New chats default to `ask`. Saved modes survive upgrades. In `ask`, shell,
 file changes, external MCP tools (including those with `readOnlyHint`) and privileged
 Codeaw MCP tools require `session/request_permission`. Generic auto-accept and
 delegated approval never answer companion requests. Background shell starts,
@@ -1252,7 +1253,7 @@ files. Restoration by opaque ID never replaces an existing fact.
 |---|---|---|
 | `_codeaw/companion/tools/list` | – | `{tools, discovered}` (see Tool catalog) |
 | `_codeaw/companion/get` | – | settings without the key (`configured` says whether one is set), `mcpServers`, `pets` |
-| `_codeaw/companion/configure` | `{settings}` (any of `enabled`, `baseUrl`, `apiKey`, `model`, `effort`, `fast`, `utilityModel`, `mode`, `persona`, `briefing`, `checkins`, `quietHours` (null clears), `importClaudeMcp`, `disabledMcpServers`) | like `get`; written to `config.yaml` keeping comments |
+| `_codeaw/companion/configure` | `{settings}` (any of `enabled`, `paused`, `protocol`, `baseUrl`, `apiKey`, `model`, `effort`, `fast`, `utilityModel`, `mode`, `persona`, `briefing`, `checkins`, `quietHours` (null clears), `importClaudeMcp`, `disabledMcpServers`) | like `get`; written to `config.yaml` keeping comments |
 | `_codeaw/companion/home` | – | `{sessionId}` of the home chat, created on first use |
 | `_codeaw/companion/pets` | – | `{pets: [{id, displayName, description, mimeType, size}]}` from `$CODEX_HOME/pets` |
 | `_codeaw/companion/memory/list` | – | `{profile, hasProfileHistory, memories, proposals, deleted: [{id, name, deletedAt}], usage?}` |
@@ -1261,6 +1262,11 @@ files. Restoration by opaque ID never replaces an existing fact.
 | `_codeaw/companion/memory/restore` | `{id}` | `{}` |
 | `_codeaw/companion/memory/read` / `write` / `delete` | `{name}` / `{name, description, type, body, when?}` / `{name}` | entry and body / `{entry}` / `{deleted}` |
 | `_codeaw/companion/profile/set` | `{text}` | `{}` |
+| `_codeaw/companion/profile/export` | – | v1 persona, default models, protocol, effort, fast and context/extraction limits. No endpoint, keys, MCP, memory, permissions or task grants. |
+| `_codeaw/companion/tasks/list` | – | `{paused, tasks, memories, workers}`; worker candidates include sessionId and fingerprint |
+| `_codeaw/companion/tasks/create` | `{task}` | `{id}`; same UUID and template are idempotent |
+| `_codeaw/companion/tasks/state` | `{id, state}` | `{}`; active, paused, or archived (terminal) |
+| `_codeaw/companion/tasks/run` | `{id, requestId}` | attempt; retries use the same UUID while in history |
 | `_codeaw/companion/schedules/list` | – | `{schedules}` |
 | `_codeaw/companion/schedules/upsert` | `{schedule: {id?, label, prompt, kind: once\|daily\|weekly\|interval\|cron, at?, inMinutes?, time?, days?, everyMinutes?, from?, to?, cron?, silentAllowed?, sessionId?}}` | `{schedule}`; built-in briefing and check-ins change through `configure` |
 | `_codeaw/companion/schedules/approve` | `{id, reviewId}` | `{schedule}` |
@@ -1270,6 +1276,20 @@ files. Restoration by opaque ID never replaces an existing fact.
 `GET /api/companion/pet/<id>/sprite` (device auth) returns the pet's spritesheet: 8
 columns of 192×208 cells, rows in Codex's order (idle, run right, run left, wave, jump,
 failed, waiting, running, review).
+
+### Local tasks
+
+A paired client authorizes an immutable `{id: UUID, label, prompt, trigger, delivery: "notify"|"silent", memory?, worker?}`.
+Trigger shapes: `{kind:"manual"}`, `{kind:"daily", time:"HH:MM"}` (host clock), `{kind:"interval", everyMinutes:5..10080}`,
+or `{kind:"after", taskId}` for a previously registered task. Success emits a local completion event; no transcript or output becomes another prompt.
+Dependencies are live only, not replayed after restart. Busy targets are not queued. Missed ticks coalesce. A selected local-private memory's ID and revision are compared
+against the baseline at creation or last success; unchanged checks skip inference. A missing memory fails closed.
+
+`worker: {sessionId, fingerprint}` requires `runtime.allowBackgroundDelegation`, an eligible existing ACP chat, and unchanged settings at dispatch.
+External agents keep their own history and permissions. No bridge auto-approval, steering, or further delegation during a task. Without a worker, the isolated scheduled companion path applies.
+Runs carry `taskId`, `occurrenceId` and optional `originRunId`. Results stay in the target chat; silent delivery (including quiet hours) suppresses successful completion pushes, not errors or approvals.
+The local `companion/tasks.json` store retains the last 50 checks per task. In-flight claims on restart become interrupted, never automatically retried.
+Setting `paused: true` blocks new companion turns, tasks and schedules without cancelling in-flight work or pausing unrelated agent chats.
 
 ## Extension methods (client → bridge requests)
 

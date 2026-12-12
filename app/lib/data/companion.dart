@@ -235,6 +235,12 @@ class CompanionApi extends ChangeNotifier {
 
   Future<String> home() async => '${(await _call('home'))['sessionId']}';
 
+  Future<Map<String, dynamic>> tasks() => _call('tasks/list');
+  Future<Map<String, dynamic>> exportProfile() => _call('profile/export');
+  Future<void> createTask(Map<String, dynamic> task) => _call('tasks/create', {'task': task});
+  Future<void> setTaskState(String id, String state) => _call('tasks/state', {'id': id, 'state': state});
+  Future<Map<String, dynamic>> runTask(String id, String requestId) => _call('tasks/run', {'id': id, 'requestId': requestId});
+
   Future<CompanionCatalog> catalog() async {
     final r = await _call('tools/list');
     return (

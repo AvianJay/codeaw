@@ -23,6 +23,7 @@ import '../common/app_theme.dart';
 import '../common/auto_accept_sheet.dart';
 import '../common/widgets.dart';
 import 'codex_permissions.dart';
+import 'companion_model_picker.dart';
 import 'items.dart';
 
 class _FileUpload {
@@ -1674,7 +1675,7 @@ class ConfigBar extends StatelessWidget {
                   ? FilterChip(
                       visualDensity: VisualDensity.compact,
                       shape: const StadiumBorder(),
-                      label: Text(o.name, style: const TextStyle(fontSize: 12)),
+                      label: Text(controller.agentId == 'companion' && o.id == 'fast' ? '快速' : o.name, style: const TextStyle(fontSize: 12)),
                       selected: o.currentValue == true,
                       onSelected: (v) => controller.setConfig(o, v),
                     )
@@ -1697,7 +1698,9 @@ class ConfigBar extends StatelessWidget {
                         mainAxisSize: MainAxisSize.min,
                         children: [
                           Text(
-                            o.currentLabel,
+                            controller.agentId == 'companion' && o.id == 'model' && o.currentLabel == o.currentValue
+                                ? companionModelLabel(o.currentLabel)
+                                : o.currentLabel,
                             style: const TextStyle(
                               fontSize: 12,
                               fontWeight: FontWeight.w500,
@@ -1855,6 +1858,9 @@ class _OptionSheet extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
+    if (_model && agentId == 'companion') {
+      return CompanionModelPicker(option: option, custom: () => _custom(context));
+    }
     final values = option.values;
     final current = '${option.currentValue}';
     final custom = _model &&

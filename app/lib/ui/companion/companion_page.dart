@@ -90,7 +90,7 @@ class _CompanionPageState extends State<CompanionPage> {
         return ChatPage(
           key: ValueKey('companion:$id'),
           sessionId: id,
-          appBarBuilder: (context, c) => _CompanionHeader(controller: c, name: name, petId: petId),
+          appBarBuilder: (context, c) => _CompanionHeader(controller: c, name: name, petId: petId, paused: api.info?.json['paused'] == true),
           emptyBuilder: (context) => Column(
             mainAxisSize: MainAxisSize.min,
             children: [
@@ -130,7 +130,8 @@ class _Message extends StatelessWidget {
 
 /// The header: pet, name and what the companion is doing right now.
 class _CompanionHeader extends StatefulWidget implements PreferredSizeWidget {
-  const _CompanionHeader({required this.controller, required this.name, this.petId});
+  const _CompanionHeader({required this.controller, required this.name, this.petId, required this.paused});
+  final bool paused;
   final SessionController controller;
   final String name;
   final String? petId;
@@ -178,7 +179,7 @@ class _CompanionHeaderState extends State<_CompanionHeader> {
       PetMood.failed => '出了點問題',
       PetMood.waiting => '等你回覆',
       PetMood.running => c.timeline.activeTool?.title ?? '正在想…',
-      _ => c.client.isOnline ? '在線上' : '電腦離線',
+      _ => !c.client.isOnline ? '電腦離線' : widget.paused ? '已暫停' : '在線上',
     };
     return AppBar(
       toolbarHeight: 68,
@@ -210,9 +211,9 @@ class _CompanionHeaderState extends State<_CompanionHeader> {
           onPressed: () => context.push('/companion/manage?tab=memory'),
         ),
         IconButton(
-          tooltip: '排程與動態',
+          tooltip: '排程與任務',
           icon: const Icon(Icons.alarm_rounded),
-          onPressed: () => context.push('/companion/manage?tab=schedules'),
+          onPressed: () => context.push(widget.paused ? '/companion/manage?tab=tasks' : '/companion/manage?tab=schedules'),
         ),
         IconButton(
           tooltip: '夥伴設定',

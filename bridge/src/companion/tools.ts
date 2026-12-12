@@ -688,8 +688,8 @@ const now: BuiltinTool = {
   name: "now",
   description: "The PC's current local date, time, weekday and time zone.",
   parameters: { type: "object", properties: {} },
-  kind: "other",
-  title: () => "Check the time",
+  kind: "read",
+  title: () => "查看時間",
   async run() {
     return { text: localNow() };
   },

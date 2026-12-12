@@ -216,13 +216,15 @@ npx tsx scripts/live-agents-smoke.ts --claude-command <claude-agent-acp> --deskt
 
 ### 夥伴（喵喵）
 
-夥伴是 bridge 內建的 agent，直接呼叫 OpenAI Responses 相容的 API（OpenAI、CLIProxyAPI 等；CPA 也會替 Claude、Gemini 模型轉換格式），不需要另外安裝 ACP adapter。在 App 的「設定 → 夥伴」或首頁夥伴卡片輸入 API 位址與 key 即可開啟，key 只存在電腦的 `config.yaml`，不會傳回 App。也可以直接寫設定：
+夥伴是 bridge 內建的 agent，直接呼叫 OpenAI Responses 或 Chat Completions 相容的 API（OpenAI、CLIProxyAPI 等；CPA 也會替 Claude、Gemini 模型轉換格式），不需要另外安裝 ACP adapter。在 App 的「設定 → 夥伴」或首頁夥伴卡片輸入 API 位址與 key 即可開啟，key 只存在電腦的 `config.yaml`，不會傳回 App。也可以直接寫設定：
 
 ```yaml
 companion:
   enabled: true
   baseUrl: https://your-cpa.example     # 只有網域時自動加 /v1
   apiKey: sk-...
+  protocol: responses                    # 或 chat（Chat Completions）
+  paused: false                          # 暫停新回合、排程與任務，不中斷執行中的工作
   model: claude-sonnet-5-5               # 聊天中可切換；清單來自 /v1/models
   effort: medium                         # default / low / medium / high / xhigh / max
   fast: false                            # service_tier: priority
@@ -238,6 +240,9 @@ companion:
   disabledMcpServers: []
 ```
 
+- **任務**：在夥伴的鬧鐘圖示 →「任務」建立手動、每日、固定間隔或其他任務成功後執行的工作。監看指定的本機記憶時，只有版本改變才呼叫模型。靜音及安靜時段仍將結果保留在目標對話；展開任務可查最近 50 筆紀錄。「任務」頁也能暫停夥伴、複製不含金鑰與記憶的個人設定。
+- **指定執行者**：預設只有唯讀夥伴。要使用既有 ACP 對話，需在電腦的 `runtime.allowBackgroundDelegation` 明確設為 `true`，再從任務編輯器選擇並授權。只提供 Bridge 建立、非桌面連結且推理強度已知為中或以下的合格對話。執行者沿用自己的歷史、工具與作業系統權限，不是隔離環境；Bridge 不自動批准工具。更改對話設定後需重新建立授權。
+- **模型**：常用模型優先，搜尋名稱或完整路由可找到其他選項；選取後仍使用原始 ID。夥伴的連續查閱可展開查看，耗時與速度放在回覆的更多選單。
 - **工具**：`shell`（Windows 用 PowerShell）、讀寫與編輯檔案、搜尋、`fetch_url`、GPT 模型的網路搜尋、記憶與排程工具，加上 bridge 自己的 codeaw 工具（`show_files`、`suggest_replies`、`notify`、`ask_user` 與對話工具；夥伴的聊天一律可用對話工具，把工作交給 Claude Code／Codex）。MCP 截圖等圖片會直接交給模型看。
 - **升級**時請一併更新 App 與 bridge。舊版由夥伴建立的排程會停用，請到「夥伴 → 排程」逐筆核准。手動建立的排程與內建簡報、例行關心沿用原設定。已儲存的對話模式和明確設定的 MCP 匯入選項會保留，請檢查舊對話是否仍使用 `full`。
 - **記憶**保存在 `<資料目錄>/companion/memory/`。夥伴提出的寫入、刪除或核心檔案更新會先出現在「記憶」頁。只有接受後才會生效。手動編輯直接生效，忘記的記憶可在 30 天內復原。舊日誌仍可搜尋。「版本紀錄」可查看每筆記憶與核心檔案最近 20 個版本的內容和來源。版本存於 `.history/`，外部修改會在下次讀取時記錄，刪除後版本隨記憶一起移到垃圾桶。

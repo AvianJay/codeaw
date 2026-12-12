@@ -90,7 +90,7 @@ function mcp(conn: McpConnection, t: McpConnection["tools"][number]): ToolEntry 
 
 /** Model discovery and dispatch share the exact same bindings. Ambiguous
  * normalized MCP aliases fail closed rather than routing by registration order. */
-export function toolRegistry(tools: BuiltinTool[], connections: McpConnection[], model: string, wakeup: boolean) {
+export function toolRegistry(tools: BuiltinTool[], connections: McpConnection[], model: string, wakeup: boolean, providerSearch = true) {
   const entries = new Map<string, ToolEntry>();
   const collisions = new Set<string>();
   for (const tool of tools) {
@@ -104,7 +104,7 @@ export function toolRegistry(tools: BuiltinTool[], connections: McpConnection[],
     else if (!collisions.has(name)) entries.set(name, entry);
   }
   const list: Tool[] = [...entries.values()].map(e => e.fn);
-  if (!wakeup && supportsWebSearch(model)) list.push({ type: "web_search" });
+  if (!wakeup && providerSearch && supportsWebSearch(model)) list.push({ type: "web_search" });
   return { entries, list, collisions };
 }
 
@@ -117,9 +117,9 @@ function detected(commands: string[]) {
   }));
 }
 
-export function toolCatalog(tools: BuiltinTool[], model: string, ready: boolean, observed: ToolDescriptor[] = []) {
+export function toolCatalog(tools: BuiltinTool[], model: string, ready: boolean, observed: ToolDescriptor[] = [], providerSearch = true) {
   const descriptors = [...tools.map(tool => builtin(tool).descriptor), ...observed];
-  const web = supportsWebSearch(model);
+  const web = providerSearch && supportsWebSearch(model);
   descriptors.push({ id: "provider:web_search", name: "web_search", source: "provider", capability: "research.search", version: 1,
     effects: ["network"], risk: "medium", approval: "none", scheduled: false, available: web, ...(!web && { reason: "model" }) });
   for (const [name, found] of [["python", detected(["python3", "python"])], ["node", detected(["node"])]] as const) {

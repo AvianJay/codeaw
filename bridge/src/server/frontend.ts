@@ -183,6 +183,17 @@ export class FrontendConnection implements ClientHandle {
         when: typeof ctx.params.when === "string" && ctx.params.when ? ctx.params.when : undefined, source: "app" }) })))
       .onRequest("_codeaw/companion/memory/delete", passthrough, (ctx) => companionCall((c) => ({ deleted: c.memory.delete(String(ctx.params.name ?? "")) })))
       .onRequest("_codeaw/companion/profile/set", passthrough, (ctx) => companionCall((c) => { c.memory.setProfile(String(ctx.params.text ?? "")); return {}; }))
+      .onRequest("_codeaw/companion/profile/export", passthrough, () => companionCall(c => c.exportProfile()))
+      .onRequest("_codeaw/companion/tasks/list", passthrough, () => companionCall(c => ({
+        tasks: c.tasks.list(), workers: c.manager?.taskWorkers() ?? [], paused: c.config.paused,
+        memories: c.memory.list("").map(m => m.name),
+      })))
+      .onRequest("_codeaw/companion/tasks/create", passthrough, ctx => companionCall(c => ({ id: c.tasks.create(ctx.params.task) })))
+      .onRequest("_codeaw/companion/tasks/state", passthrough, ctx => companionCall(c => {
+        c.tasks.setState(ctx.params.id, ctx.params.state);
+        return {};
+      }))
+      .onRequest("_codeaw/companion/tasks/run", passthrough, ctx => companionCall(c => c.tasks.run(ctx.params.id, ctx.params.requestId)))
       .onRequest("_codeaw/companion/schedules/list", passthrough, () => companionCall((c) => ({ schedules: c.scheduler.list() })))
       .onRequest("_codeaw/companion/schedules/upsert", passthrough, (ctx) => companionCall((c) => ({ schedule: c.upsertSchedule(ctx.params.schedule ?? {}) })))
       .onRequest("_codeaw/companion/schedules/approve", passthrough, (ctx) => companionCall((c) => ({ schedule: c.scheduler.approve(String(ctx.params.id ?? ""), String(ctx.params.reviewId ?? "")) })))
