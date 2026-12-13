@@ -1175,6 +1175,30 @@ presence is a PATH check, not proof of usable isolation. No general Python or
 Node sandbox is provided. An attempted unavailable runtime call blocks its batch;
 the separate, privileged `shell` tool is not a substitute for isolation.
 
+**Companion artwork skills.** Normal interactive turns on either model protocol
+also expose six typed native tools. The paired app can show the built-in catalog
+from `get.skills` (an array of `{id, title, description}`). No skill files, paths,
+URLs, installers, executable code, external tools or extra permissions are loaded.
+
+| Model tool | Arguments | Result |
+| --- | --- | --- |
+| `skill_list` | `{}` | Summaries for `portrait-design`, `sprite-loop` and `loop-review` |
+| `skill_read` | `{id}` | One recipe's steps as reference-only tool data; never a system instruction |
+| `companion_state` | `{}` | Avatar kind, generation setup, supported actions and current loop timing if set; no paths, images, credentials or prompts |
+| `animation_timing` | `{durationMs: 640..2400}` | Nearest supported eight-frame loop duration, frame interval and eight start times in ms |
+| `drawing_draft` | `{prompt}` | Suggest an editable static avatar description |
+| `animation_draft` | `{prompt, action}` | Suggest an editable working, spin or custom loop description |
+
+Drafts are text suggestions, **not** generation, approval, or image storage.
+Only interactive turns can suggest them, even in `full` mode. Strict schemas
+reject extra arguments such as approval flags, credentials and attachments. Draft
+prompts are limited to 1,500 characters. The paired app reads `get.artDrafts`:
+up to four newest `{id, kind: "portrait"|"animation", prompt, action?}` entries
+across the bridge. The in-memory list expires entries after 30 minutes and
+doesn't survive bridge restart. As with other tools, the originating chat can
+still contain the tool call in its history. Draft IDs grant no authority; the
+user can edit the text and separately confirm the exact provider and request.
+
 **Native files.** `copy_file` (up to 64 MiB) and `move_file` (same filesystem
 with hard-link support) take `source` and `destination` and never overwrite.
 `data_script` v1 takes these plus `columns` and ordered `steps` (`filter` on
@@ -1260,7 +1284,8 @@ files. Restoration by opaque ID never replaces an existing fact.
 | `_codeaw/companion/home` | – | `{sessionId}` of the home chat, created on first use |
 | `_codeaw/companion/pets` | – | `{pets: [{id, displayName, description, mimeType, size}]}` from `$CODEX_HOME/pets` |
 | `_codeaw/companion/portrait/generate` | `{id, model, prompt, expectedBaseUrl}` | `{image}` (base64 preview only); explicitly requested, potentially billable |
-| `_codeaw/companion/portrait/cancel` | `{id}` | `{cancelled}`; only cancels the matching job on this connection |
+| `_codeaw/companion/animation/generate` | `{id, model, prompt, action, expectedBaseUrl, expectedProvider, approved: true}` | `{image, columns: 4, rows: 2, action}`; one potentially billable grid, not a save |
+| `_codeaw/companion/portrait/cancel` | `{id}` | `{cancelled}`; only cancels the matching portrait or animation job on this connection |
 | `_codeaw/companion/memory/list` | – | `{profile, hasProfileHistory, memories, proposals, deleted: [{id, name, deletedAt}], usage?}` |
 | `_codeaw/companion/memory/history` | `{name}` (including `profile`) | `{memoryId, revisions: [{revision, at, hash, origin, body, description?, type?, when?, sessionId?, source?, runId?, proposalId?}]}` oldest first |
 | `_codeaw/companion/memory/review` | `{id, accept: boolean}` | `{}` |
@@ -1290,6 +1315,32 @@ base64 of unpremultiplied RGBA8 rows). The bridge encodes a private PNG in
 image, not an animation grid. Saving another pet or setting `persona.petId`
 to null removes the previous portrait. No original file or metadata is uploaded.
 
+When `get` advertises `supportsAnimations: true`, `configure` accepts
+`settings.animation: {approved: true, version, width, height, rgba, frameMs?}`
+**instead of** `settings.portrait`. The user must preview and explicitly save
+the edited or imported sheet. `rgba` is canonical base64 of unpremultiplied
+RGBA8 rows, not the original image file. All supported layouts are 8 columns
+of 192×208 cells; widths and heights are exact and do not overlap.
+
+| Version | Size | Required frames per row |
+| --- | --- | --- |
+| 1 | 1536×1872 | 6, 8, 8, 4, 5, 8, 6, 6, 6 (original nine rows) |
+| 2 | 1536×2288 | v1 + two rows of 8 gaze directions, clockwise from up |
+| 3 | 1536×2496 | v2 + one 8-frame working/action loop |
+
+Only v3 accepts `frameMs` (integer 80–300, default 125). Its value is returned
+as top-level `animationFrameMs` until the avatar changes. Each required cel
+must have a nontransparent pixel. The bridge clears hidden RGB and unused cels,
+packs a private PNG in the portrait directory and sets `persona.petId` to
+`codeaw-animation-<SHA256 of PNG>`. Only the active upload is served through
+the authenticated sprite URL. The previous upload is kept if validation fails
+and removed on replacement/reset. Before replacing or resetting a saved
+animation, offer export and confirm removal. Include its exact currently
+displayed ID as top-level `settings.replaceAnimationId` in that same save.
+A missing or stale confirmation cannot remove a newer animation. Older readers
+can continue playing the original rows and editing unrelated settings. Older
+bridges lack `supportsAnimations` so clients must not submit an animation to them.
+
 Generation is a separate paired-device operation, not a tool or chat turn.
 The bridge checks that the saved, enabled, non-Den provider with a key still
 matches `expectedBaseUrl`, then makes one non-redirecting request to
@@ -1298,7 +1349,21 @@ or loopback HTTP. Only `data[0].b64_json` is accepted (8 MiB decoded; no URL
 downloads). One job per connection, 120-second timeout, no automatic retries.
 Cancellation or disconnect cannot guarantee that the provider stopped billing.
 Preview does not change settings: the client must explicitly submit a
-normalized frame through `configure` to use it.
+normalized frame or sheet through `configure` to use it.
+
+For `animation/generate`, confirm each new request in the app. `expectedProvider`
+must also match the saved `custom` or `cpa` provider; paused companions cannot
+start an animation job. Use a fresh 1–80 character alphanumeric, underscore or
+hyphen `id` for each confirmation. A connection accepts up to 128 unique animation
+submissions and refuses to repeat an ID, including after cancellation. An
+`action` of `working`, `spin` or `custom` selects the motion brief. The bridge
+adds fixed instructions for eight coherent poses in a 4×2 grid to the reviewed
+text, never an existing avatar, photo, chat attachment, memory or draft ID.
+The provider must return one base64 image, not eight separate images. The app
+must decode a static sheet, validate its dimensions and inspect the eight cells
+before packing or saving it. Alignment and character consistency depend on
+the image model: preview the loop and reject bad results before saving.
+Existing static portrait generation remains compatible with older clients.
 
 ### Local tasks
 

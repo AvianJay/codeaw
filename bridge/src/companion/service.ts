@@ -15,7 +15,8 @@ import { readJson, writeFileAtomic } from "../util/paths.js";
 import { COMPANION_AGENT_ID, CompanionBackend, chatModel } from "./backend.js";
 import { ProviderCredentials } from "./providers.js";
 import { ResponsesClient } from "./llm.js";
-import { isPortrait, portraitFile, withPortrait } from "./portraits.js";
+import { imageEndpoint, isAnimation, isPortrait, portraitFile, withPortrait } from "./portraits.js";
+import { ArtInbox, skillSummaries, type ArtContext, type ArtDraft } from "./skills.js";
 import { McpHub } from "./mcp-client.js";
 import { MemoryStore, MEMORY_TYPES } from "./memory.js";
 import { memoryExtractionPrompt } from "./prompt.js";
@@ -60,6 +61,10 @@ export interface CompanionInfo {
   mode: "full" | "ask";
   persona: CompanionConfig["persona"];
   supportsPortraits: boolean;
+  supportsAnimations: boolean;
+  animationFrameMs?: number;
+  skills: ReturnType<typeof skillSummaries>;
+  artDrafts: ArtDraft[];
   briefing: CompanionConfig["briefing"];
   checkins: CompanionConfig["checkins"];
   quietHours?: { from: string; to: string };
@@ -92,6 +97,7 @@ export class CompanionService {
   registry?: AgentRegistry;
   backend?: CompanionBackend;
   private readonly credentials: ProviderCredentials;
+  private readonly artInbox = new ArtInbox();
   private provisioning = false;
   private modelCache?: { at: number; key: string; models: string[] };
   private clientCache?: { key: string; client: ResponsesClient };
@@ -308,13 +314,26 @@ export class CompanionService {
     return [...out.entries()].map(([name, source]) => ({ name, source }));
   }
 
+  artContext(): ArtContext {
+    const c = this.config;
+    const pet = c.persona.petId;
+    return {
+      avatar: isAnimation(pet) ? "animation" : isPortrait(pet) ? "portrait" : pet ? "codex" : "default",
+      generationAvailable: this.enabled && !c.paused && !!imageEndpoint(c),
+      ...(isAnimation(pet) && c.animationFrameMs && { frameMs: c.animationFrameMs }),
+      propose: draft => this.artInbox.propose(draft, c.apiKey),
+    };
+  }
+
   info(): CompanionInfo {
     const c = this.config;
     return {
       enabled: !!this.loaded.config.companion?.enabled, configured: !!c.apiKey, agentId: COMPANION_AGENT_ID, homeSessionId: this.homeSessionId(),
       provider: c.provider,
       paused: c.paused, protocol: c.protocol, baseUrl: c.baseUrl, model: c.model, effort: c.effort, fast: c.fast, ...(c.utilityModel ? { utilityModel: c.utilityModel } : {}), mode: c.mode,
-      supportsPortraits: true,
+      supportsPortraits: true, supportsAnimations: true,
+      ...(isAnimation(c.persona.petId) && c.animationFrameMs && { animationFrameMs: c.animationFrameMs }),
+      skills: skillSummaries(), artDrafts: this.artInbox.list(),
       persona: c.persona, briefing: c.briefing, checkins: c.checkins, ...(c.quietHours ? { quietHours: c.quietHours } : {}),
       importClaudeMcp: c.importClaudeMcp, disabledMcpServers: c.disabledMcpServers, mcpServers: this.mcpServerNames(),
     };
@@ -348,10 +367,10 @@ export class CompanionService {
 
   /** Writes the given settings into the config file (keeping its comments) and applies them. */
   configure(patch: Record<string, any>): CompanionInfo {
-    return withPortrait(this.root, this.config.persona.petId, patch, settings => this.applySettings(settings));
+    return withPortrait(this.root, this.config.persona.petId, patch, (settings, frameMs) => this.applySettings(settings, frameMs));
   }
 
-  private applySettings(patch: Record<string, any>): CompanionInfo {
+  private applySettings(patch: Record<string, any>, frameMs?: number | null): CompanionInfo {
     const allowed = ["enabled", "provider", "protocol", "paused", "baseUrl", "apiKey", "model", "effort", "fast", "utilityModel", "mode", "persona", "briefing", "checkins", "quietHours", "importClaudeMcp", "disabledMcpServers"];
     const original = fs.readFileSync(this.loaded.file, "utf8");
     const doc = YAML.parseDocument(original);
@@ -375,6 +394,8 @@ export class CompanionService {
         }
       } else doc.setIn(["companion", key], value);
     }
+    if (frameMs === null) doc.deleteIn(["companion", "animationFrameMs"]);
+    else if (frameMs !== undefined) doc.setIn(["companion", "animationFrameMs"], frameMs);
     const parsed = ConfigSchema.safeParse(doc.toJSON());
     if (!parsed.success) {
       const issue = parsed.error.issues[0];
@@ -411,7 +432,7 @@ export class CompanionService {
     try { names = fs.readdirSync(dir); } catch { return []; }
     const pets: CompanionPet[] = [];
     for (const name of names) {
-      if (isPortrait(name)) continue;
+      if (isPortrait(name) || isAnimation(name)) continue;
       const file = this.petFile(name);
       if (!file) continue;
       const manifest = readJson<any>(path.join(dir, name, "pet.json"), {});
@@ -423,7 +444,7 @@ export class CompanionService {
 
   /** The spritesheet of a Codex pet, only from inside that pet's folder. */
   petFile(id: string): string | undefined {
-    if (isPortrait(id)) return id === this.config.persona.petId ? portraitFile(this.root, id) : undefined;
+    if (isPortrait(id) || isAnimation(id)) return id === this.config.persona.petId ? portraitFile(this.root, id) : undefined;
     if (!/^[A-Za-z0-9._-]{1,100}$/.test(id) || id.startsWith(".")) return undefined;
     const dir = path.join(codexHome(), "pets", id);
     const manifest = readJson<any>(path.join(dir, "pet.json"), undefined);

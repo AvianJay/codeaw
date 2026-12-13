@@ -105,6 +105,8 @@ export const CompanionSchema = z.object({
     /** A Codex pet under ~/.codex/pets (or CODEX_HOME) used as the animated avatar. */
     petId: z.string().max(200).optional(),
   }).default({ name: "喵喵", personality: "一隻溫暖、貼心又有點愛撒嬌的貓咪助理。說話簡短自然，像朋友傳訊息，偶爾用「喵」結尾，但做事認真可靠。", language: "繁體中文" }),
+  /** Set only by a v3 atlas save; not a writable top-level settings field. */
+  animationFrameMs: z.number().int().min(80).max(300).optional(),
   /** The chat that wake-ups and the app's companion screen use; created on first use. */
   homeSessionId: z.string().optional(),
   briefing: z.object({ enabled: z.boolean().default(true), time: ClockSchema.default("07:30") }).default({ enabled: true, time: "07:30" }),

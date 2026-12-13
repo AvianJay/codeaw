@@ -9,6 +9,7 @@ import { isInside, realPath } from "../util/paths.js";
 import type { LoadedConfig } from "../config.js";
 import { desktopEnvironment } from "../util/environment.js";
 import { nativeFiles } from "./native-files.js";
+import { creativeTools, type ArtContext } from "./skills.js";
 import type { MemoryStore } from "./memory.js";
 import type { Scheduler, ScheduleInput } from "./scheduler.js";
 
@@ -32,6 +33,7 @@ export interface ToolContext {
   signal: AbortSignal;
   memory: MemoryStore;
   scheduled?: boolean;
+  art?: ArtContext;
   scheduler?: Scheduler;
   /** The companion's home chat, where schedules run by default. */
   homeSessionId?: string;
@@ -707,7 +709,7 @@ export function localNow(d = new Date()): string {
 
 export function builtinTools(fetchImpl: typeof fetch = fetch): BuiltinTool[] {
   return [shell, shellStatus, shellKill, readFile, writeFile, editFile, ...nativeFiles, listDir, searchFiles, fetchUrlTool(fetchImpl),
-    memorySearch, memoryRead, memoryWrite, memoryDelete, profileUpdate, scheduleCreate, scheduleList, scheduleCancel, now];
+    memorySearch, memoryRead, memoryWrite, memoryDelete, profileUpdate, scheduleCreate, scheduleList, scheduleCancel, now, ...creativeTools];
 }
 
 /** Stops every background shell job (bridge shutdown). */

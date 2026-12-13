@@ -47,6 +47,12 @@ const native = new Map<string, [string, string, ToolDescriptor["risk"], ToolDesc
   ["schedule_list", ["schedules.list", "read", "low", "none"]],
   ["schedule_cancel", ["schedules.cancel", "remove", "high", "always"]],
   ["now", ["time.read", "read", "low", "none"]],
+  ["skill_list", ["skills.list", "read", "low", "none"]],
+  ["skill_read", ["skills.read", "read", "low", "none"]],
+  ["companion_state", ["companion.art.state", "read", "low", "none"]],
+  ["animation_timing", ["companion.art.timing", "read", "low", "none"]],
+  ["drawing_draft", ["companion.art.drawing", "draft", "low", "none"]],
+  ["animation_draft", ["companion.art.animation", "draft", "low", "none"]],
 ]);
 const scheduled = new Set(["now", "memory_read", "memory_search", "schedule_list"]);
 export const unavailableScripts = new Set(["python", "node", "run_script"]);
