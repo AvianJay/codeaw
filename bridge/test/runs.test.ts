@@ -249,6 +249,27 @@ describe("durable decisions and budgets", () => {
     expect(ledger.budget(root)).toMatchObject({ models: 1, children: 1 });
   });
 
+  it("binds an approval CAS to the original operation, run and deadline; competing replies settle once", async () => {
+    const ledger = open(home());
+    const controls = ledger.controls;
+    const runId = ledger.create(session, "approval", "interactive")!;
+    const approval = { sessionId: session.id, runId, requestId: "r", kind: "permission" as const,
+      digest: "bound", expiresAt: Date.now() + 60_000, operationId: "action" };
+    expect(controls.request(approval)).toBe(true);
+    for (const change of [{ runId: "other" }, { operationId: "other" }, { digest: "changed" },
+      { expiresAt: approval.expiresAt + 1 }, { kind: "elicitation" as const }]) {
+      expect(controls.decide({ ...approval, ...change }, "allow_once", false)).toBe(false);
+    }
+    const race = await Promise.all(["allow_once", "reject_once"].map(answer =>
+      Promise.resolve().then(() => controls.decide(approval, answer, false))));
+    expect(race.filter(Boolean)).toHaveLength(1);
+    expect(controls.inbox()?.pending).toEqual([]);
+    const expired = { ...approval, requestId: "expired", expiresAt: Date.now() - 1 };
+    controls.request(expired);
+    expect(controls.decide({ ...expired, expiresAt: Date.now() + 120_000 }, "allow_once", false)).toBe(false);
+    expect(controls.decide(expired, "allow_once", false)).toBe(false);
+  });
+
   it("invalidates approvals on restart, never repeats a dispatch, and reconciles once", () => {
     const dir = home(), ledger = open(dir);
     const id = ledger.create(session, "one", "interactive")!;
