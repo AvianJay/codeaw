@@ -67,6 +67,7 @@ class CompanionInfo {
   Map<String, dynamic> get persona => (json['persona'] as Map?)?.cast<String, dynamic>() ?? const {};
   String get name => persona['name'] as String? ?? '喵喵';
   String get personality => persona['personality'] as String? ?? '';
+  String? get personaRevision => json['personaRevision'] as String?;
   String get language => persona['language'] as String? ?? '繁體中文';
   String? get petId => persona['petId'] as String?;
   Map<String, dynamic> get briefing => (json['briefing'] as Map?)?.cast<String, dynamic>() ?? const {};
@@ -224,12 +225,19 @@ class CompanionApi extends ChangeNotifier {
     _connected = client.connected.listen((_) {
       if (client.companion?.enabled == true) refresh();
     });
+    _changes = client.messages.listen((event) {
+      if (event.method == '_codeaw/companion/personaChanged') unawaited(refresh());
+    });
   }
   final BridgeClient client;
   StreamSubscription<void>? _connected;
+  late final StreamSubscription<SessionMessage> _changes;
+  bool _disposed = false;
 
   @override
   void dispose() {
+    _disposed = true;
+    _changes.cancel();
     _connected?.cancel();
     super.dispose();
   }
@@ -253,14 +261,14 @@ class CompanionApi extends ChangeNotifier {
       error = e;
     } finally {
       loading = false;
-      notifyListeners();
+      if (!_disposed) notifyListeners();
     }
     return info;
   }
 
   Future<CompanionInfo> configure(Map<String, dynamic> settings) async {
     info = CompanionInfo(await _call('configure', {'settings': settings}));
-    notifyListeners();
+    if (!_disposed) notifyListeners();
     return info!;
   }
 

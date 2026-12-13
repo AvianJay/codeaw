@@ -5,7 +5,8 @@ import { extId } from "../session/identity.js";
 import fs from "node:fs";
 import path from "node:path";
 import * as acp from "@agentclientprotocol/sdk";
-import type { AgentConfig } from "../config.js";
+import type { AgentConfig, CompanionConfig } from "../config.js";
+import { personaRevision, preparePersonaPatch } from "./persona.js";
 import type { AgentBackend } from "../backend/backend.js";
 import type { AgentHandlers, AgentInfo, AgentStatus } from "../backend/agent-process.js";
 import { logger } from "../util/log.js";
@@ -51,7 +52,10 @@ interface Chat extends SavedChat {
   /** The chat's own servers from session/new or resume (the bridge's codeaw server). Never saved. */
   servers: McpServerDef[];
   /** `hold`: updates kept back while a check-in may still turn out silent. */
-  turn?: { runtime: RunContext; abort: AbortController; images?: ImageTurn; hold?: acp.SessionUpdate[] };
+  turn?: {
+    runtime: RunContext; abort: AbortController; images?: ImageTurn; hold?: acp.SessionUpdate[];
+    persona?: CompanionConfig["persona"]; personaAttempted?: boolean;
+  };
   allowAlways: Set<string>;
   observed?: ToolDescriptor[];
 }
@@ -371,7 +375,9 @@ export class CompanionBackend implements AgentBackend {
     }
     const wanted = [...defs.values()].filter((d) => !disabled.has(d.name));
     const { connections, errors } = wakeup ? { connections: [], errors: [] } : await this.service.hub.connect(wanted);
-    const native = chat.turn?.images && imageEndpoint(cfg) ? this.builtins : this.builtins.filter(tool => tool.name !== "image_create");
+    const native = this.builtins.filter(tool =>
+      (tool.name !== "image_create" || (chat.turn?.images && imageEndpoint(cfg))) &&
+      (tool.name !== "persona_update" || chat.turn?.persona));
     const { entries, list, collisions } = toolRegistry(native, connections, chat.model, wakeup, cfg.protocol === "responses");
     if (collisions.size) errors.push(`Excluded ${collisions.size} ambiguous MCP tool names`);
     if (!wakeup) chat.observed = [...entries.values()].filter(e => e.source === "mcp").map(e => e.descriptor);
@@ -431,6 +437,31 @@ export class CompanionBackend implements AgentBackend {
     try { args = call.arguments ? JSON.parse(call.arguments) : {}; } catch (error) { parseError = `Invalid JSON arguments: ${(error as Error).message}`; }
     const entry = entries.get(call.name);
     if (!args || typeof args !== "object" || Array.isArray(args)) { parseError = "Arguments must be an object"; args = {}; }
+    let updatePersona: ToolContext["updatePersona"];
+    if (entry?.descriptor.id === "native:persona_update") {
+      try {
+        const turn = chat.turn!;
+        const sessionId = extId(this.id, chat.id);
+        const active = () => !this.service.config.paused && !signal.aborted &&
+          this.service.manager?.isPairedCompanionTurn(sessionId, turn.runtime.runId);
+        if (!active() || !turn.persona || turn.personaAttempted) throw new Error("Only one persona edit per paired turn");
+        args = preparePersonaPatch(args, turn.persona, this.service.config.apiKey);
+        turn.personaAttempted = true;
+        const revision = personaRevision(turn.persona);
+        updatePersona = () => {
+          if (!active()) return { text: "Persona update cancelled", isError: true };
+          try {
+            this.service.configure({ persona: args, personaRevision: revision });
+          } catch {
+            return { text: "Could not save the persona. Check for concurrent edits before trying again.", isError: true };
+          }
+          return { text: "Persona saved for all companion chats from the next turn." };
+        };
+      } catch (error) {
+        args = {};
+        parseError = (error as Error).message;
+      }
+    }
     let image: PreparedImage | undefined;
     if (entry?.descriptor.id === "native:image_create") {
       try {
@@ -485,7 +516,7 @@ export class CompanionBackend implements AgentBackend {
       if (entry.source === "builtin") {
         const ctx: ToolContext = {
           cwd: chat.cwd, filePath: this.service.filePaths(chat.cwd), runId: runtime.runId, sessionId: extId(this.id, chat.id), signal, scheduled: chat.transient, memory: this.service.memory, scheduler: this.service.scheduler,
-          homeSessionId: this.service.homeSessionId(), createImage: image?.run,
+          homeSessionId: this.service.homeSessionId(), createImage: image?.run, updatePersona,
           art: chat.transient ? undefined : this.service.artContext(extId(this.id, chat.id)),
           progress: (text) => this.emit(chat, { sessionUpdate: "tool_call_update", toolCallId, content: [{ type: "content", content: { type: "text", text: "```\n" + clip(text.trim(), 8000) + "\n```" } }] }),
         };
@@ -576,11 +607,14 @@ export class CompanionBackend implements AgentBackend {
       this.pruneImages(chat);
       chat.items.push({ type: "message", role: "user", content: this.userContent(blocks, wakeup, images) });
       this.save(chat);
+      const config = this.service.config;
+      if (!wakeup && this.service.manager?.isPairedCompanionTurn(sessionId, runtime.runId)) {
+        chat.turn!.persona = config.persona;
+      }
       const { entries, list, servers, errors } = await this.tools(chat, !!wakeup);
       const canDelegate = [...entries.values()].some(e => e.descriptor.id === "bridge:create_conversation");
       const maxSteps = wakeup ? Math.min(8, this.service.config.maxSteps) : this.service.config.maxSteps;
       const session = wakeup ? "" : extId(this.id, chat.id);
-      const config = this.service.config;
       const window = wakeup ? Math.min(32768, config.contextWindowTokens) : config.contextWindowTokens;
       const scale = () => chat.calibration?.model === chat.model ? chat.calibration.scale : 1;
       const context = {

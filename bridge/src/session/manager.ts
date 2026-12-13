@@ -73,7 +73,7 @@ export interface ClientHandle {
 }
 
 export interface Turn {
-  freshImageTurn?: boolean;
+  freshPairedTurn?: boolean;
   control?: TurnControl;
   task?: { valid(): boolean; silent: boolean };
   dispatched?: boolean;
@@ -302,11 +302,20 @@ export class SessionManager implements AgentHandlers, McpHost {
   }
 
   /** Only a paired interactive prompt, not a timer, quota continuation, child,
-   * replayed blob URI or permission delegated by another agent, can use images. */
-  canUseImages(sessionId: string, runId: string): boolean {
+   * replayed blob URI or permission delegated by another agent. */
+  isPairedCompanionTurn(sessionId: string, runId: string): boolean {
     const s = this.sessions.get(sessionId);
     return s?.meta.agentId === "companion" && s.turn?.runId === runId &&
-      s.turn.freshImageTurn === true && !s.turn.cancelled;
+      s.turn.freshPairedTurn === true && !s.turn.cancelled;
+  }
+
+  canUseImages(sessionId: string, runId: string): boolean {
+    return this.isPairedCompanionTurn(sessionId, runId);
+  }
+
+  companionPersonaChanged(): void {
+    // Invalidate paired clients' caches without broadcasting prompt contents.
+    for (const c of this.clients) void c.notify("_codeaw/companion/personaChanged", {});
   }
 
   companionContext(sessionId: string, runId: string): RunContext {
@@ -2570,7 +2579,7 @@ export class SessionManager implements AgentHandlers, McpHost {
         else {
           const native = agent.config.transport === "companion";
           if (native && !delegation && !task && !retryOf && promptMeta?.pairedPrompt === true && this.runs.get(runId)?.kind === "interactive") {
-            turn.freshImageTurn = blocks.every(b => b.type !== "image" || !!b.data);
+            turn.freshPairedTurn = blocks.every(b => b.type !== "image" || !!b.data);
           }
           if (!native) this.runs.consume(runId, "models");
           turn.dispatched = true;

@@ -5,6 +5,7 @@ import path from "node:path";
 import YAML from "yaml";
 import { z } from "zod";
 import { codeawHome, expandHome } from "./util/paths.js";
+import { personaLimits } from "./companion/persona.js";
 import { resolveCommand } from "./util/environment.js";
 import { AutoAcceptModeSchema } from "./session/auto-accept.js";
 
@@ -101,9 +102,13 @@ export const CompanionSchema = z.object({
   /** Interactive permissions. Wake-ups always use a restricted tool set. */
   mode: z.enum(["full", "ask"]).default("ask"),
   persona: z.object({
-    name: z.string().min(1).max(40).default("喵喵"),
-    personality: z.string().max(4000).default("一隻溫暖、貼心又有點愛撒嬌的貓咪助理。說話簡短自然，像朋友傳訊息，偶爾用「喵」結尾，但做事認真可靠。"),
-    language: z.string().max(40).default("繁體中文"),
+    name: z.string().min(1).max(personaLimits.name).default("喵喵"),
+    character: z.string().max(personaLimits.character).optional(),
+    vibe: z.string().max(personaLimits.vibe).optional(),
+    emoji: z.string().max(personaLimits.emoji).optional(),
+    style: z.string().max(personaLimits.style).optional(),
+    personality: z.string().max(personaLimits.personality).default("一隻溫暖、貼心又有點愛撒嬌的貓咪助理。說話簡短自然，像朋友傳訊息，偶爾用「喵」結尾，但做事認真可靠。"),
+    language: z.string().max(personaLimits.language).default("繁體中文"),
     /** A Codex pet under ~/.codex/pets (or CODEX_HOME) used as the animated avatar. */
     petId: z.string().max(200).optional(),
   }).default({ name: "喵喵", personality: "一隻溫暖、貼心又有點愛撒嬌的貓咪助理。說話簡短自然，像朋友傳訊息，偶爾用「喵」結尾，但做事認真可靠。", language: "繁體中文" }),

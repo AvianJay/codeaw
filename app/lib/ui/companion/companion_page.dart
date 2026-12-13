@@ -17,6 +17,7 @@ import 'pet_motion.dart';
 import 'pet_performance.dart';
 import 'pet_pose.dart';
 import 'pet_sprite.dart';
+import 'persona_files.dart';
 
 /// The companion's own screen: its main chat under a header with the animated pet.
 class CompanionPage extends StatefulWidget {
@@ -156,6 +157,8 @@ class _CompanionHeaderState extends State<_CompanionHeader> {
   @override
   Widget build(BuildContext context) {
     final c = widget.controller;
+    final api = AppScope.read(context).companion;
+    final identity = api?.info;
     final timeline = c.timeline;
     final scheme = Theme.of(context).colorScheme;
     final current = activityMood(timeline, pending: c.pending.isNotEmpty, failed: c.error != null);
@@ -201,7 +204,13 @@ class _CompanionHeaderState extends State<_CompanionHeader> {
               crossAxisAlignment: CrossAxisAlignment.start,
               mainAxisSize: MainAxisSize.min,
               children: [
-                Text(widget.name, style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w600)),
+                InkWell(
+                  onTap: api != null && identity != null && identity.personaRevision != null
+                      ? () => openPersonaFiles(context, api, identity)
+                      : null,
+                  child: Text(widget.name, maxLines: 1, overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w600)),
+                ),
                 Text(status, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 12.5, color: scheme.outline)),
               ],
             ),

@@ -6,6 +6,7 @@ import '../../app_state.dart';
 import '../../data/execution_view.dart';
 import '../../data/session_controller.dart';
 import '../common/adaptive.dart';
+import '../companion/persona_files.dart';
 import '../usage/run_activity.dart';
 
 Future<void> showExecutionOptions(
@@ -102,6 +103,7 @@ class PermissionPreview extends StatelessWidget {
     const labels = {
       'read': '讀取',
       'write': '寫入',
+      'persist': '永久儲存',
       'edit': '編輯',
       'remove': '移除',
       'delete': '刪除',
@@ -115,15 +117,19 @@ class PermissionPreview extends StatelessWidget {
         ? effects.map((e) => labels[e] ?? '$e').join('、')
         : labels[kind] ?? '工具請求';
     final input = tool['rawInput'];
+    final changes = meta is Map && meta['capability'] == 'companion.persona.update' && input is Map
+        ? personaChanges(input)
+        : null;
+    final summary = changes ?? detail;
     final persistent = request.options.any((o) => o['kind'] == 'allow_always');
     return ListTile(
       contentPadding: EdgeInsets.zero,
       dense: true,
       leading: const Icon(Icons.policy_outlined, size: 19),
       title: Text('檢視授權範圍 · $scope'),
-      subtitle: detail == null
+      subtitle: summary == null
           ? null
-          : Text(detail!, maxLines: 2, overflow: TextOverflow.ellipsis),
+          : Text(summary, maxLines: 2, overflow: TextOverflow.ellipsis),
       trailing: const Icon(Icons.chevron_right),
       onTap: () => showAdaptiveSheet<void>(
         context: context,
@@ -147,6 +153,12 @@ class PermissionPreview extends StatelessWidget {
                   child: Text('「持續允許」可能套用到後續請求。若只同意這次，請選單次允許。'),
                 ),
               const Divider(height: 28),
+              if (changes != null) ...[
+                const Text('以下變更會套用到所有夥伴對話，未列出的欄位會保留。'),
+                const SizedBox(height: 8),
+                SelectableText(changes),
+                const Divider(height: 28),
+              ],
               SelectableText(
                 const JsonEncoder.withIndent('  ').convert({
                   '輸入': ?input,

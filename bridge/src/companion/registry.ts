@@ -44,6 +44,7 @@ const native = new Map<string, [string, string, ToolDescriptor["risk"], ToolDesc
   ["memory_write", ["memory.propose", "persist", "medium", "none"]],
   ["memory_delete", ["memory.propose", "persist", "medium", "none"]],
   ["profile_update", ["profile.propose", "persist", "medium", "none"]],
+  ["persona_update", ["companion.persona.update", "persist", "high", "always"]],
   ["schedule_create", ["schedules.propose", "persist", "medium", "none"]],
   ["schedule_list", ["schedules.list", "read", "low", "none"]],
   ["schedule_cancel", ["schedules.cancel", "remove", "high", "always"]],
@@ -71,7 +72,9 @@ function builtin(tool: BuiltinTool): ToolEntry {
   const metadata = native.get(name);
   if (!metadata) throw new Error(`Unregistered companion tool: ${name}`);
   const [capability, effects, risk, approval] = metadata;
-  return { source: "builtin", tool, fn: { type: "function", name, description, parameters }, descriptor: {
+  // Preserve omitted fields in a persona patch on schema-normalizing endpoints.
+  return { source: "builtin", tool, fn: { type: "function", name, description, parameters,
+    ...(name === "persona_update" && { strict: false }) }, descriptor: {
     id: `native:${name}`, version: 1, name, source: "native", capability, effects: effects.split(" "), risk,
     approval, scheduled: scheduled.has(name), available: true,
   } };

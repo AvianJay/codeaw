@@ -4,7 +4,8 @@ import path from "node:path";
 import YAML from "yaml";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ResponsesClient, apiBase, sse } from "../src/companion/llm.js";
-import { CompanionSchema } from "../src/config.js";
+import { CompanionSchema, loadConfig } from "../src/config.js";
+import { preparePersonaPatch } from "../src/companion/persona.js";
 import { builtinTools, companionPaths, fetchUrlTool, type ToolContext } from "../src/companion/tools.js";
 import { toolRegistry } from "../src/companion/registry.js";
 import { MemoryBudget } from "../src/companion/memory-budget.js";
@@ -887,6 +888,105 @@ describe("companion agent", () => {
     gateway.steps.push(() => new Response('{"error":{"message":"insufficient quota"}}', { status: 400 }));
     await expect(prompt(c, sessionId, "again")).rejects.toThrow(/insufficient quota/);
     expect(new SessionStore(tb!.loaded.dataDir).readMeta(sessionId)?.quotaBlocked).toBeUndefined();
+  });
+
+  it("allows one in-chat role change across all documents and reloads it without touching the user's profile", async () => {
+    const gateway = new FakeGateway();
+    const { c, sessionId } = await setup(gateway, { mode: "full", contextWindowTokens: 16384, persona: { name: "Old", petId: "my-pet" } }, "all");
+    const memory = tb!.bridge.companion.memory;
+    memory.setProfile("still the user's profile");
+    const edits = { name: "阿墨", character: "書店精靈", vibe: "平靜", emoji: "📚", personality: "沉著\n\n- 會聽朋友說話", style: "先給結論", language: "中文" };
+    const asks: any[] = [];
+    c.permissionAnswer = p => { asks.push(p); return { outcome: { outcome: "selected", optionId: "allow_once" } }; };
+    gateway.steps.push(call("persona_update", edits), say("已儲存"), say("早安"));
+    await prompt(c, sessionId, "改成書店精靈阿墨，其他你幫我想");
+    expect(asks).toHaveLength(1);
+    expect(asks[0].toolCall.rawInput).toEqual(edits);
+    expect(asks[0].toolCall.title).toMatch(/IDENTITY\.md.*SOUL\.md.*STYLE\.md/);
+    expect(asks[0].options.map((o: any) => o.optionId)).toEqual(["allow_once", "reject_once"]);
+    expect(gateway.turns()[1].input.at(-1).output).toMatch(/saved/);
+    expect(loadConfig(tb!.loaded.file).config.companion?.persona).toEqual({ ...edits, petId: "my-pet" });
+    expect(memory.profile()).toContain("still the user's profile");
+    expect(memory.proposals()).toEqual([]);
+    expect(c.received.filter(e => e.method === "_codeaw/companion/personaChanged").map(e => e.params)).toEqual([{}]);
+    await prompt(c, sessionId, "早安");
+    const next = gateway.turns().at(-1);
+    for (const value of Object.values(edits)) expect(next.instructions).toContain(value);
+    expect(next.instructions).not.toContain("my-pet");
+    const info = await c.request("_codeaw/companion/get", {});
+    expect(info.persona).toEqual({ ...edits, petId: "my-pet" });
+    expect(info.personaRevision).toMatch(/^[a-f0-9]{64}$/);
+    const updated = await c.request("_codeaw/companion/configure", { settings: { personaRevision: info.personaRevision, persona: { emoji: "" } } });
+    expect(updated.persona).toEqual({ ...info.persona, emoji: "" });
+    expect(updated.personaRevision).not.toEqual(info.personaRevision);
+    await expect(c.request("_codeaw/companion/configure", {
+      settings: { personaRevision: info.personaRevision, persona: { emoji: "❤️" } },
+    })).rejects.toThrow(/角色檔案已變更/);
+  });
+
+  it("preserves partial edits with Chat Completions and reads them in a new companion chat", async () => {
+    const gateway = new FakeGateway();
+    const requests: any[] = [];
+    gateway.fetch = async (url, init) => {
+      if (String(url).endsWith("/models")) return Response.json({ data: [] });
+      expect(String(url)).toMatch(/\/chat\/completions$/);
+      requests.push(JSON.parse(String(init?.body)));
+      return Response.json({ choices: [requests.length === 1 ? { finish_reason: "tool_calls", message: { tool_calls: [
+        { id: "voice", type: "function", function: { name: "persona_update", arguments: JSON.stringify({ style: "說話精簡" }) } },
+      ] } } : { finish_reason: "stop", message: { content: "OK" } }] });
+    };
+    const { c, sessionId } = await setup(gateway, { provider: "den", protocol: "chat", persona: { name: "保留", personality: "溫暖" } });
+    c.permissionAnswer = () => ({ outcome: { outcome: "selected", optionId: "allow_once" } });
+    await prompt(c, sessionId, "改你的 STYLE.md，說話精簡");
+    const other = await c.request("session/new", { cwd: "", mcpServers: [], _meta: { codeaw: { agentId: "companion", projectless: true } } });
+    await prompt(c, other.sessionId, "新對話");
+    expect(requests[0].tools.find((t: any) => t.function?.name === "persona_update").function.strict).toBe(false);
+    expect(requests[1].messages.at(-1)).toMatchObject({ role: "tool", content: expect.stringMatching(/saved/) });
+    expect(requests[2].messages[0].content).toMatch(/保留[\s\S]*溫暖[\s\S]*說話精簡/);
+    expect(JSON.stringify(requests[2].messages)).not.toContain("改你的 STYLE.md");
+  });
+
+  it("ignores retries after refusal, malformed role edits and background calls", async () => {
+    const gateway = new FakeGateway();
+    const { c, sessionId } = await setup(gateway);
+    c.permissionAnswer = () => ({ outcome: { outcome: "selected", optionId: "reject_once" } });
+    const file = tb!.loaded.file, before = fs.readFileSync(file, "utf8");
+    gateway.steps.push(call("persona_update", { name: "first" }), call("persona_update", { name: "again" }), say("OK"));
+    await prompt(c, sessionId, "試試新名字");
+    gateway.steps.push(call("persona_update", { mode: "full" }), say("OK"));
+    await prompt(c, sessionId, "touch no settings");
+    gateway.steps.push(call("persona_update", { name: "wakeup" }));
+    const scheduled = await tb!.bridge.manager.startBridgeTurn(sessionId, "check", { wakeup: { label: "check", prompt: "check", silentAllowed: true } }, { queueIfBusy: false });
+    if (scheduled.outcome === "started") await scheduled.done;
+    expect(gateway.turns().at(-1).tools.some((t: any) => t.name === "persona_update")).toBe(false);
+    expect(c.permissionSignals).toHaveLength(1);
+    expect(fs.readFileSync(file, "utf8")).toEqual(before);
+  });
+
+  it("rejects stale approvals if the PC edited its YAML in the meantime", async () => {
+    const gateway = new FakeGateway();
+    const { c, sessionId } = await setup(gateway);
+    const file = tb!.loaded.file;
+    c.permissionAnswer = () => {
+      const original = YAML.parse(fs.readFileSync(file, "utf8"));
+      original.companion.persona.name = "我的變更";
+      fs.writeFileSync(file, YAML.stringify(original));
+      return { outcome: { outcome: "selected", optionId: "allow_once" } };
+    };
+    gateway.steps.push(call("persona_update", { name: "不可覆蓋" }), say("OK"));
+    await prompt(c, sessionId, "改名");
+    expect(gateway.turns()[1].input.at(-1).output).toMatch(/concurrent/);
+    expect(loadConfig(file).config.companion?.persona.name).toEqual("我的變更");
+  });
+
+  it("accepts only bounded persona text, never config changes, credentials, paths as keys or display overrides", () => {
+    const p = CompanionSchema.parse({}).persona;
+    for (const patch of [{}, { name: " " }, { language: "x\ny" }, { personality: 23 }, { name: "new", petId: "x" },
+      { character: "x".repeat(241) }, { style: "\u202Eevil" }, { vibe: "sk-veryprivatekey" }, { emoji: "h".repeat(25) },
+      { name: "sensitive key" }, { "../file": "test" }, { constructor: "oops" }, JSON.parse('{"__proto__":"oops"}')]) {
+      expect(() => preparePersonaPatch(patch, p, "sensitive key")).toThrow();
+    }
+    expect(preparePersonaPatch({ name: "喵喵", emoji: " 🌼 ", style: "A\r\nB" }, p)).toEqual({ emoji: "🌼", style: "A\nB" });
   });
 
   it("applies edited persona to the next turn in the same chat without sending portrait data", async () => {

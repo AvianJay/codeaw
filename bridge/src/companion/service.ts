@@ -16,6 +16,7 @@ import { COMPANION_AGENT_ID, CompanionBackend, chatModel } from "./backend.js";
 import { ProviderCredentials } from "./providers.js";
 import { ResponsesClient } from "./llm.js";
 import { imageChoices } from "./image-tool.js";
+import { personaRevision } from "./persona.js";
 import { imageEndpoint, isAnimation, isPortrait, portraitFile, withPortrait } from "./portraits.js";
 import type { AnimationPlayback } from "./animation.js";
 import { ArtInbox, artTtl, skillSummaries, type ArtContext, type ArtDraft } from "./skills.js";
@@ -64,6 +65,7 @@ export interface CompanionInfo {
   imageModel?: string;
   mode: "full" | "ask";
   persona: CompanionConfig["persona"];
+  personaRevision: string;
   supportsPortraits: boolean;
   supportsAnimations: boolean;
   animationFrameMs?: number;
@@ -355,7 +357,7 @@ export class CompanionService {
         animationFrameMs: c.animationFrameMs, ...(c.animationPlayOnIdle && { animationPlayOnIdle: true }),
       }),
       skills: skillSummaries(), artDrafts: this.artInbox.list(),
-      persona: c.persona, briefing: c.briefing, checkins: c.checkins, ...(c.quietHours ? { quietHours: c.quietHours } : {}),
+      persona: c.persona, personaRevision: personaRevision(c.persona), briefing: c.briefing, checkins: c.checkins, ...(c.quietHours ? { quietHours: c.quietHours } : {}),
       importClaudeMcp: c.importClaudeMcp, disabledMcpServers: c.disabledMcpServers, mcpServers: this.mcpServerNames(),
     };
   }
@@ -426,9 +428,18 @@ export class CompanionService {
 
   private applySettings(patch: Record<string, any>, playback?: AnimationPlayback | null): CompanionInfo {
     const allowed = ["enabled", "provider", "protocol", "paused", "baseUrl", "apiKey", "model", "effort", "fast", "utilityModel", "imageModel", "mode", "persona", "briefing", "checkins", "quietHours", "importClaudeMcp", "disabledMcpServers"];
+    const previousPersona = personaRevision(this.config.persona);
     const original = fs.readFileSync(this.loaded.file, "utf8");
     const doc = YAML.parseDocument(original);
     if (doc.errors.length) throw new Error("The bridge config contains invalid YAML");
+    if ("personaRevision" in patch) {
+      // The phone or the PC may have edited the role after a model turn or
+      // a settings form started. Check the actual document before writing.
+      const stored = CompanionSchema.safeParse(doc.toJSON()?.companion ?? {});
+      if (!stored.success || patch.personaRevision !== previousPersona || patch.personaRevision !== personaRevision(stored.data.persona)) {
+        throw new Error("角色檔案已變更，請重新載入後再編輯。");
+      }
+    }
     if (!doc.has("companion")) doc.set("companion", doc.createNode({ enabled: true }));
     if (typeof patch.imageModel === "string" && ([this.config.apiKey, patch.apiKey].some(key =>
         typeof key === "string" && key.length >= 8 && patch.imageModel.includes(key)) ||
@@ -438,6 +449,7 @@ export class CompanionService {
     if (!("imageModel" in patch) && (("provider" in patch && patch.provider !== this.config.provider) ||
         ("baseUrl" in patch && patch.baseUrl !== this.config.baseUrl))) doc.deleteIn(["companion", "imageModel"]);
     for (const [key, value] of Object.entries(patch ?? {})) {
+      if (key === "personaRevision") continue;
       if (!allowed.includes(key)) throw new Error(`Unknown companion setting ${key}`);
       if (key === "apiKey") {
         if (value === null) {
@@ -479,6 +491,7 @@ export class CompanionService {
     writeFileAtomic(this.loaded.file, doc.toString());
     const previousModelKey = `${this.config.baseUrl}${this.config.apiKey}`;
     this.loaded = loadConfig(this.loaded.file);
+    if (personaRevision(this.config.persona) !== previousPersona) this.manager?.companionPersonaChanged();
     if (`${this.config.baseUrl}${this.config.apiKey}` !== previousModelKey) this.modelCache = undefined;
     if (this.loaded.config.companion?.enabled) {
       this.registry?.ensure(COMPANION_AGENT_ID, (handlers) => this.createBackend(COMPANION_AGENT_ID, handlers));

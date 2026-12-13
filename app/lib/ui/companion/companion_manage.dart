@@ -12,6 +12,7 @@ import 'pet_sprite.dart';
 import 'companion_provider_fields.dart';
 import 'animation_draft.dart';
 import 'portrait_editor.dart';
+import 'persona_files.dart';
 import 'tool_catalog.dart';
 import 'tasks_tab.dart';
 import '../usage/run_activity.dart';
@@ -779,6 +780,7 @@ class CompanionSettingsForm extends StatefulWidget {
 
 class _CompanionSettingsFormState extends State<CompanionSettingsForm> {
   final _name = TextEditingController();
+  CompanionInfo? _personaBase;
   final _personality = TextEditingController();
   final _language = TextEditingController();
   CompanionProviderDraft? _provider;
@@ -813,6 +815,7 @@ class _CompanionSettingsFormState extends State<CompanionSettingsForm> {
   void _fill(CompanionInfo info) {
     _loaded = true;
     _enabled = info.enabled;
+    _personaBase = info;
     _name.text = info.name;
     _personality.text = info.personality;
     _language.text = info.language;
@@ -840,6 +843,21 @@ class _CompanionSettingsFormState extends State<CompanionSettingsForm> {
       c.dispose();
     }
     super.dispose();
+  }
+
+  Future<void> _editPersona() async {
+    final base = _personaBase!;
+    final updated = await openPersonaFiles(context, widget.api, base, draft: {
+      'name': _name.text, 'personality': _personality.text, 'language': _language.text,
+    });
+    if (!mounted || updated == null) return;
+    // Saving one document must not submit or reset unrelated form drafts.
+    setState(() {
+      if (updated.name != base.name) _name.text = updated.name;
+      if (updated.personality != base.personality) _personality.text = updated.personality;
+      if (updated.language != base.language) _language.text = updated.language;
+      _personaBase = updated;
+    });
   }
 
   Future<void> _pickClock(String current, ValueChanged<String> set) async {
@@ -874,6 +892,7 @@ class _CompanionSettingsFormState extends State<CompanionSettingsForm> {
           if (replacing) 'replaceAnimationId': previous,
           'enabled': _enabled,
           if (_portrait case final draft?) draft.setting: draft.toJson(),
+          'personaRevision': ?_personaBase?.personaRevision,
           'persona': {'name': _name.text.trim(), 'personality': _personality.text.trim(), 'language': _language.text.trim(), 'petId': _pet},
           ..._provider!.settings(),
           'effort': _effort,
@@ -893,6 +912,7 @@ class _CompanionSettingsFormState extends State<CompanionSettingsForm> {
       setState(() {
         _portrait = null;
         _savedPet = _pet = ok.petId;
+        _personaBase = ok;
       });
       ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('已儲存')));
     }
@@ -912,6 +932,37 @@ class _CompanionSettingsFormState extends State<CompanionSettingsForm> {
       children: [
         SwitchListTile(contentPadding: EdgeInsets.zero, title: const Text('啟用夥伴'), value: _enabled, onChanged: (v) => setState(() => _enabled = v)),
         section('角色'),
+        if (_personaBase?.personaRevision != null)
+          ListenableBuilder(
+            listenable: widget.api,
+            builder: (_, _) {
+              final latest = widget.api.info;
+              if (latest != null && latest.personaRevision != _personaBase?.personaRevision) {
+                return ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('角色檔案已變更'),
+                  subtitle: const Text('重新載入會取代這裡未儲存的角色文字，不影響其他設定。'),
+                  trailing: TextButton(
+                    onPressed: _saving ? null : () => setState(() {
+                      _personaBase = latest;
+                      _name.text = latest.name;
+                      _personality.text = latest.personality;
+                      _language.text = latest.language;
+                    }),
+                    child: const Text('重新載入'),
+                  ),
+                );
+              }
+              return ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: const Icon(Icons.description_outlined),
+                title: const Text('角色檔案'),
+                subtitle: const Text('IDENTITY.md、SOUL.md、STYLE.md'),
+                trailing: const Icon(Icons.chevron_right_rounded),
+                onTap: _saving ? null : _editPersona,
+              );
+            },
+          ),
         IgnorePointer(
           ignoring: _saving,
           child: PortraitEditor(
@@ -943,7 +994,7 @@ class _CompanionSettingsFormState extends State<CompanionSettingsForm> {
         ),
         Padding(
           padding: const EdgeInsets.only(top: 6),
-          child: Text(_mode == 'full' ? '前景指令和 MCP 可直接操作電腦、刪除或傳送資料。背景指令、網址擷取、移動檔案、分享檔案與取消排程仍會逐次詢問。' : '執行指令、改檔案和操作電腦前，會先在手機上請你允許。',
+          child: Text(_mode == 'full' ? '前景指令和 MCP 可直接操作電腦、刪除或傳送資料。背景指令、網址擷取、移動檔案、分享檔案、角色檔案更新與取消排程仍會逐次詢問。' : '執行指令、改檔案和操作電腦前，會先在手機上請你允許。',
               style: TextStyle(fontSize: 12, color: scheme.outline)),
         ),
         section('主動找你'),
