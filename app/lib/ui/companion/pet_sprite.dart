@@ -32,6 +32,8 @@ class PetSprite extends StatefulWidget {
     this.controls = false,
     this.frameMs,
     this.onFrameMsChanged,
+    this.playOnIdle,
+    this.onPlayOnIdleChanged,
   });
 
   final bool animate;
@@ -43,6 +45,8 @@ class PetSprite extends StatefulWidget {
   final bool controls;
   final int? frameMs;
   final ValueChanged<int>? onFrameMsChanged;
+  final bool? playOnIdle;
+  final ValueChanged<bool>? onPlayOnIdleChanged;
 
   @override
   State<PetSprite> createState() => _PetSpriteState();
@@ -63,7 +67,12 @@ class _PetSpriteState extends State<PetSprite> with WidgetsBindingObserver {
   bool _reduceMotion = false;
   bool _visible = false;
   bool _foreground = true;
-  int get _frameMs => widget.frameMs ?? _api?.info?.animationFrameMs ?? 125;
+  CompanionInfo? get _saved => widget.petId != null && widget.petId == _api?.info?.petId ? _api?.info : null;
+  int get _frameMs => widget.frameMs ?? _saved?.animationFrameMs ?? 125;
+  bool get _idleLoop => _version == 3 && (widget.playOnIdle ?? _saved?.animationPlayOnIdle ?? false);
+
+  // Override playback only. Original idle cells and pointer gaze remain intact.
+  PetMood _track(PetMood mood) => _idleLoop && mood == PetMood.idle ? PetMood.working : mood;
 
   @override
   void initState() {
@@ -100,7 +109,10 @@ class _PetSpriteState extends State<PetSprite> with WidgetsBindingObserver {
       _load();
     } else if (old.mood != widget.mood || old.animate != widget.animate) {
       _start(widget.mood);
+    } else if (old.playOnIdle != widget.playOnIdle && _playing == PetMood.idle) {
+      _start(_playing);
     } else if (old.frameMs != widget.frameMs) {
+      _timer?.cancel();
       _schedule();
     }
   }
@@ -179,10 +191,12 @@ class _PetSpriteState extends State<PetSprite> with WidgetsBindingObserver {
       return;
     }
     if (_timer?.isActive ?? false) return;
-    _timer = Timer(_playing.duration(_index, version, _frameMs), () {
+    final track = _track(_playing);
+    _index %= track.count(version);
+    _timer = Timer(track.duration(_index, version, _frameMs), () {
       if (!mounted) return;
       setState(() {
-        _index = (_index + 1) % _playing.count(version);
+        _index = (_index + 1) % _track(_playing).count(version);
         if (_index == 0 && !widget.controls) {
           if (_playing.once) {
             _playing = PetMood.idle;
@@ -235,7 +249,7 @@ class _PetSpriteState extends State<PetSprite> with WidgetsBindingObserver {
           : !widget.animate
           ? atlasCell(0, 0)
           : _look == null
-          ? _playing.source(_index, version)
+          ? _track(_playing).source(_index, version)
           : PetMood.look.source(_look!, version);
       child = RepaintBoundary(
         child: CustomPaint(size: Size.square(size), painter: PetPainter(image, source)),
@@ -273,7 +287,7 @@ class _PetSpriteState extends State<PetSprite> with WidgetsBindingObserver {
   }
 
   List<Widget> _controls(int version) {
-    final count = _playing.count(version);
+    final count = _track(_playing).count(version);
     void step(int delta) {
       setState(() {
         _paused = true;
@@ -290,7 +304,7 @@ class _PetSpriteState extends State<PetSprite> with WidgetsBindingObserver {
         items: [
           for (final mood in PetMood.values)
             if (mood != PetMood.look || version >= 2)
-              DropdownMenuItem(value: mood, child: Text('${mood.label} · ${mood.count(version)} 格')),
+              DropdownMenuItem(value: mood, child: Text('${mood.label} · ${_track(mood).count(version)} 格')),
         ],
         onChanged: (mood) {
           if (mood != null) setState(() => _start(mood));
@@ -319,6 +333,14 @@ class _PetSpriteState extends State<PetSprite> with WidgetsBindingObserver {
       ),
       if (_reduceMotion) const Text('已減少動態效果，可逐格預覽。'),
       if (version >= 2 && _playing == PetMood.idle && !_reduceMotion) const Text('在頭像上移動手指或滑鼠，試試 16 個方向。'),
+      if (version == 3 && widget.onPlayOnIdleChanged != null)
+        CheckboxListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('待機時也播放這組工作動作'),
+          subtitle: const Text('保留原本的待機與環視圖格。'),
+          value: _idleLoop,
+          onChanged: (value) => widget.onPlayOnIdleChanged!(value == true),
+        ),
       if (version == 3 && widget.onFrameMsChanged != null && _playing == PetMood.working) ...[
         Text('工作動作 · 每格 $_frameMs 毫秒'),
         Slider(

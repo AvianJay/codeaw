@@ -159,6 +159,9 @@ void main() {
     await tester.tap(find.byTooltip('下一格'));
     await tester.pump();
     expect(find.byTooltip('播放'), findsOneWidget);
+    await tester.ensureVisible(find.text('待機時也播放這組工作動作'));
+    await tester.tap(find.text('待機時也播放這組工作動作'));
+    await tester.pumpAndSettle();
     expect(c.saved, isNull);
     await tester.tap(find.text('使用動畫'));
     await tester.pumpAndSettle();
@@ -169,6 +172,7 @@ void main() {
     expect(settings['animation']['version'], 3);
     expect(settings['animation']['frameMs'], 125);
     expect(settings['animation']['approved'], isTrue);
+    expect(settings['animation']['playOnIdle'], isTrue);
     expect(settings['animation']['rgba'].length, 1536 * 2496 * 4 ~/ 3 * 4);
     expect(settings.keys, isNot(contains('portrait')));
     expect(settings.keys, isNot(contains('prompt')));

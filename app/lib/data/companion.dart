@@ -77,6 +77,7 @@ class CompanionInfo {
       .map((e) => (name: '${e['name']}', source: '${e['source'] ?? ''}'))
       .toList();
   bool get supportsAnimations => json['supportsAnimations'] == true;
+  bool get animationPlayOnIdle => json['animationPlayOnIdle'] == true;
   int get animationFrameMs {
     final value = json['animationFrameMs'];
     return value is int && value >= 80 && value <= 300 ? value : 125;

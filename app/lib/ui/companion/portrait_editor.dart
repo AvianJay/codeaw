@@ -217,6 +217,10 @@ class _PortraitEditorState extends State<PortraitEditor> {
               controls: true,
               mood: PetMood.working,
               frameMs: draft?.frameMs,
+              playOnIdle: draft?.playOnIdle,
+              onPlayOnIdleChanged: draft == null
+                  ? null
+                  : (enabled) => update(() => draft = draft!.withPlayOnIdle(enabled)),
               onFrameMsChanged: draft == null ? null : (ms) => update(() => draft = draft!.withFrameMs(ms)),
             ),
           ),
@@ -403,6 +407,7 @@ class _GeneratePortrait extends StatefulWidget {
 
 class _GeneratePortraitState extends State<_GeneratePortrait> {
   final _model = TextEditingController();
+  final _previewKey = GlobalKey();
   final _prompt = TextEditingController();
   String? _pending;
   String? _error;
@@ -430,6 +435,7 @@ class _GeneratePortraitState extends State<_GeneratePortrait> {
       setState(() => _error = '請填入模型和圖片描述。');
       return;
     }
+    FocusScope.of(context).unfocus();
     final id = DateTime.now().microsecondsSinceEpoch.toString();
     setState(() {
       _pending = id;
@@ -454,7 +460,13 @@ class _GeneratePortraitState extends State<_GeneratePortrait> {
       final preview = widget.animated
           ? await AnimationDraft.decode(base64Decode(image), grid: true, preserve: _preserve ? widget.base : null)
           : await PortraitDraft.decode(base64Decode(image));
-      if (mounted && _pending == id) setState(() => _preview = preview);
+      if (mounted && _pending == id) {
+        setState(() => _preview = preview);
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          final target = _previewKey.currentContext;
+          if (target != null) unawaited(Scrollable.ensureVisible(target));
+        });
+      }
     } catch (_) {
       if (mounted && _pending == id) {
         setState(
@@ -573,11 +585,14 @@ class _GeneratePortraitState extends State<_GeneratePortrait> {
           if (_error != null) Text(_error!, style: TextStyle(color: Theme.of(context).colorScheme.error)),
           if (preview is AnimationDraft)
             PetSprite(
+              key: _previewKey,
               preview: preview.preview,
               controls: true,
               size: 148,
               mood: PetMood.working,
               frameMs: preview.frameMs,
+              playOnIdle: preview.playOnIdle,
+              onPlayOnIdleChanged: (enabled) => setState(() => _preview = preview.withPlayOnIdle(enabled)),
               onFrameMsChanged: (ms) => setState(() => _preview = preview.withFrameMs(ms)),
             )
           else if (preview != null)

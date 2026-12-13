@@ -17,7 +17,7 @@ abstract interface class AvatarDraft {
 /// Locally staged, metadata-free pixels. Never send an original file, a
 /// provider response, or the previous pet to an image generation service.
 class AnimationDraft implements AvatarDraft {
-  const AnimationDraft._(this.preview, this._pixels, this.version, this.frameMs);
+  const AnimationDraft._(this.preview, this._pixels, this.version, this.frameMs, [this.playOnIdle = false]);
 
   @override
   final Uint8List preview;
@@ -28,11 +28,14 @@ class AnimationDraft implements AvatarDraft {
   final Uint8List _pixels;
   final int version;
   final int frameMs;
+  final bool playOnIdle;
 
   static const maxGridBytes = 8 * 1024 * 1024;
   static const maxAtlasBytes = 16 * 1024 * 1024;
 
-  AnimationDraft withFrameMs(int ms) => AnimationDraft._(preview, _pixels, version, ms.clamp(80, 300));
+  AnimationDraft withFrameMs(int ms) => AnimationDraft._(preview, _pixels, version, ms.clamp(80, 300), playOnIdle);
+
+  AnimationDraft withPlayOnIdle(bool enabled) => AnimationDraft._(preview, _pixels, version, frameMs, enabled);
 
   /// Called only when the user saves the settings, not when previewing.
   @override
@@ -41,6 +44,7 @@ class AnimationDraft implements AvatarDraft {
     'height': atlasRows[version]! * cellHeight,
     'version': version,
     if (version == 3) 'frameMs': frameMs,
+    if (version == 3 && playOnIdle) 'playOnIdle': true,
     'rgba': base64Encode(_pixels),
     'approved': true,
   };
