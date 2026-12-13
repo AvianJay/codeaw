@@ -76,11 +76,33 @@ class CompanionInfo {
       .whereType<Map>()
       .map((e) => (name: '${e['name']}', source: '${e['source'] ?? ''}'))
       .toList();
+  bool get supportsAnimations => json['supportsAnimations'] == true;
+  int get animationFrameMs {
+    final value = json['animationFrameMs'];
+    return value is int && value >= 80 && value <= 300 ? value : 125;
+  }
+
+  List<ArtDraft> get artDrafts => [
+    for (final draft in (json['artDrafts'] as List? ?? const []).take(4))
+      if (draft case {'kind': final String kind, 'prompt': final String prompt}
+          when (kind == 'animation' || kind == 'portrait') && prompt.trim().isNotEmpty && prompt.length <= 1500)
+        (animated: kind == 'animation', prompt: prompt, action: draft['action'] is String ? draft['action'] as String : 'working'),
+  ];
+
+  List<CompanionSkill> get skills => [
+    for (final skill in json['skills'] as List? ?? const [])
+      if (skill case {'id': final String id, 'title': final String title, 'description': final String description})
+        (id: id, title: title, description: description),
+  ];
+
   List<CompanionPet> get pets => ((json['pets'] as List?) ?? const [])
       .whereType<Map<String, dynamic>>()
       .map(CompanionPet.fromJson)
       .toList();
 }
+
+typedef ArtDraft = ({bool animated, String prompt, String action});
+typedef CompanionSkill = ({String id, String title, String description});
 
 class CompanionMemory {
   CompanionMemory(this.json);
@@ -335,6 +357,29 @@ class CompanionApi extends ChangeNotifier {
     final result = await _call('portrait/generate', {
       'id': id, 'model': model, 'prompt': prompt, 'expectedBaseUrl': expectedBaseUrl,
     });
+    return result['image'] as String;
+  }
+
+  /// A single billable 4×2 image, never eight separate requests.
+  Future<String> generateAnimation({
+    required String id,
+    required String model,
+    required String prompt,
+    required String action,
+    required CompanionInfo saved,
+  }) async {
+    final result = await _call('animation/generate', {
+      'id': id,
+      'model': model,
+      'prompt': prompt,
+      'action': action,
+      'expectedBaseUrl': saved.baseUrl,
+      'expectedProvider': saved.json['provider'],
+      'approved': true,
+    });
+    if (result['columns'] != 4 || result['rows'] != 2 || result['action'] != action) {
+      throw const FormatException('Invalid animation grid');
+    }
     return result['image'] as String;
   }
 

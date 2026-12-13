@@ -4,22 +4,31 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
+import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 
 import '../../data/companion.dart';
+import '../files/file_export.dart';
+import 'animation_draft.dart';
 import 'pet_sprite.dart';
 
 /// Only the normalized pixels are written to the bridge, and only on Save.
 /// Neither the original file name nor EXIF data enter the settings request.
-class PortraitDraft {
+class PortraitDraft implements AvatarDraft {
   PortraitDraft._(this.preview, this.width, this.height, this.rgba);
+  @override
   final Uint8List preview;
+
+  @override
+  String get setting => 'portrait';
+
   final int width;
   final int height;
   final String rgba;
   static const maxBytes = 8 * 1024 * 1024;
 
+  @override
   Map<String, dynamic> toJson() => {'width': width, 'height': height, 'rgba': rgba};
 
   static Future<PortraitDraft> decode(Uint8List bytes) async {
@@ -80,8 +89,8 @@ class PortraitEditor extends StatefulWidget {
   final TextEditingController name;
   final TextEditingController personality;
   final String? petId;
-  final PortraitDraft? draft;
-  final void Function(String? petId, PortraitDraft? draft) onChanged;
+  final AvatarDraft? draft;
+  final void Function(String? petId, AvatarDraft? draft) onChanged;
 
   @override
   State<PortraitEditor> createState() => _PortraitEditorState();
@@ -117,12 +126,108 @@ class _PortraitEditorState extends State<PortraitEditor> {
     }
   }
 
-  Future<void> _generate(CompanionInfo info) async {
-    final draft = await showDialog<PortraitDraft>(
+  ImageProvider? get _base {
+    final draft = widget.draft;
+    if (draft is AnimationDraft) return MemoryImage(draft.preview);
+    final id = widget.petId;
+    if (id != null && !isSavedPortrait(id)) return petProvider(widget.api, id);
+    return null;
+  }
+
+  Future<void> _generate(CompanionInfo info, {bool animated = false, ArtDraft? suggestion}) async {
+    final draft = await showDialog<AvatarDraft>(
       context: context,
-      builder: (_) => _GeneratePortrait(api: widget.api, saved: info),
+      builder: (_) => _GeneratePortrait(
+        api: widget.api,
+        saved: info,
+        animated: animated,
+        suggestion: suggestion,
+        base: animated ? _base : null,
+      ),
     );
     if (mounted && draft != null) widget.onChanged(null, draft);
+  }
+
+  Future<void> _import() async {
+    final base = _base;
+    final choice = await showDialog<String>(
+      context: context,
+      builder: (ctx) => SimpleDialog(
+        title: const Text('匯入動畫'),
+        children: [
+          const Padding(
+            padding: EdgeInsets.symmetric(horizontal: 24, vertical: 8),
+            child: Text('靜態 PNG 或 WebP。完整圖集（16 MiB 以內）寬 1536、高 1872／2288／2496 px。工作動作（8 MiB 以內）用 4 欄 × 2 列，從左到右共 8 格。'),
+          ),
+          for (final option in [
+            ('atlas', '完整圖集'),
+            if (base != null) ('append', '保留目前頭像，只換工作動作'),
+            ('grid', '用 8 格動作建立新頭像'),
+          ])
+            SimpleDialogOption(onPressed: () => Navigator.pop(ctx, option.$1), child: Text(option.$2)),
+        ],
+      ),
+    );
+    if (!mounted || choice == null) return;
+    setState(() => _picking = true);
+    try {
+      final file = await openFile(
+        acceptedTypeGroups: const [
+          XTypeGroup(
+            label: 'PNG / WebP',
+            extensions: ['png', 'webp'],
+            mimeTypes: ['image/png', 'image/webp'],
+            uniformTypeIdentifiers: ['public.png', 'org.webmproject.webp'],
+          ),
+        ],
+      );
+      if (!mounted || file == null) return;
+      final limit = choice == 'atlas' ? AnimationDraft.maxAtlasBytes : AnimationDraft.maxGridBytes;
+      if (await file.length() > limit) throw const FormatException();
+      final draft = await AnimationDraft.decode(
+        await file.readAsBytes(),
+        grid: choice != 'atlas',
+        preserve: choice == 'append' ? base : null,
+      );
+      if (mounted) await _preview(draft);
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('無法匯入。請確認格式、尺寸、檔案大小與每格都有圖案，保留原頭像時也需能載入原圖集。')));
+      }
+    } finally {
+      if (mounted) setState(() => _picking = false);
+    }
+  }
+
+  Future<void> _preview(AnimationDraft? draft) async {
+    final selected = await showDialog<AnimationDraft>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, update) => AlertDialog(
+          title: const Text('動作預覽'),
+          scrollable: true,
+          content: SizedBox(
+            width: 320,
+            child: PetSprite(
+              petId: draft == null ? widget.petId : null,
+              preview: draft?.preview,
+              size: 150,
+              controls: true,
+              mood: PetMood.working,
+              frameMs: draft?.frameMs,
+              onFrameMsChanged: draft == null ? null : (ms) => update(() => draft = draft!.withFrameMs(ms)),
+            ),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx), child: Text(draft == null ? '關閉' : '取消')),
+            if (draft != null) FilledButton(onPressed: () => Navigator.pop(ctx, draft), child: const Text('使用動畫')),
+          ],
+        ),
+      ),
+    );
+    if (mounted && selected != null) widget.onChanged(null, selected);
   }
 
   @override
@@ -130,12 +235,15 @@ class _PortraitEditorState extends State<PortraitEditor> {
     final info = widget.api.info;
     final savedId = info?.petId;
     final custom = isSavedPortrait(savedId);
+    final savedAnimation = isSavedAnimation(savedId);
+    final animations = info?.supportsAnimations ?? false;
     final pets = info?.pets ?? const <CompanionPet>[];
     final draft = widget.draft;
     final id = widget.petId;
     final supported = info?.json['supportsPortraits'] == true;
     final den = info?.json['provider'] == 'den';
     final canGenerate = info != null && info.enabled && info.configured && !den;
+    final canAnimate = canGenerate && info.json['paused'] != true;
     final textStyle = Theme.of(context).textTheme.bodySmall;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -161,10 +269,15 @@ class _PortraitEditorState extends State<PortraitEditor> {
         const SizedBox(height: 14),
         Row(
           children: [
-            if (draft != null)
+            if (draft is PortraitDraft)
               Image.memory(draft.preview, width: 64, height: 64, fit: BoxFit.contain, semanticLabel: '新頭像預覽')
             else
-              PetSprite(petId: id, size: 64),
+              PetSprite(
+                petId: id,
+                preview: draft?.preview,
+                mood: draft != null ? PetMood.working : PetMood.idle,
+                frameMs: draft is AnimationDraft ? draft.frameMs : null,
+              ),
             const SizedBox(width: 12),
             Expanded(
               child: DropdownButtonFormField<String>(
@@ -174,14 +287,17 @@ class _PortraitEditorState extends State<PortraitEditor> {
                 decoration: const InputDecoration(labelText: '夥伴頭像'),
                 items: [
                   const DropdownMenuItem(value: ':cat', child: Text('預設貓咪')),
-                  if (draft != null) const DropdownMenuItem(value: ':draft', child: Text('新頭像（待儲存）')),
+                  if (draft != null)
+                    DropdownMenuItem(value: ':draft', child: Text(draft is AnimationDraft ? '新動畫（待儲存）' : '新頭像（待儲存）')),
+                  if (savedAnimation && !pets.any((p) => p.id == savedId))
+                    DropdownMenuItem(value: savedId, child: const Text('已儲存的動態頭像')),
                   if (custom) DropdownMenuItem(value: savedId, child: const Text('已儲存的靜態頭像')),
                   for (final p in pets)
                     DropdownMenuItem(
                       value: p.id,
                       child: Text(p.displayName, overflow: TextOverflow.ellipsis),
                     ),
-                  if (id != null && !(custom && id == savedId) && !pets.any((p) => p.id == id))
+                  if (id != null && !((custom || savedAnimation) && id == savedId) && !pets.any((p) => p.id == id))
                     DropdownMenuItem(value: id, child: const Text('目前頭像（未載入）')),
                 ],
                 onChanged: _picking
@@ -211,11 +327,61 @@ class _PortraitEditorState extends State<PortraitEditor> {
               ),
             ],
           ),
-          if (draft != null) Text('儲存設定後才會套用；保留比例與透明度，最長邊 512 px。', style: textStyle),
+          if (draft is PortraitDraft) Text('儲存設定後才會套用；保留比例與透明度，最長邊 512 px。', style: textStyle),
           if (custom && (draft != null || id != savedId)) Text('儲存後會清除原本的靜態頭像。', style: textStyle),
           if (!canGenerate) Text(den ? 'Den 不支援生圖。仍可自行選圖。' : '先儲存支援生圖的 API 連線並啟用夥伴。', style: textStyle),
         ] else
           Text('更新 bridge 即可選擇靜態圖片或產生新頭像。', style: textStyle),
+        Wrap(
+          spacing: 8,
+          runSpacing: 4,
+          children: [
+            if (animations) ...[
+              OutlinedButton.icon(
+                onPressed: _picking ? null : _import,
+                icon: const Icon(Icons.file_open_outlined, size: 18),
+                label: const Text('匯入動畫'),
+              ),
+              OutlinedButton.icon(
+                onPressed: _picking || !canAnimate ? null : () => _generate(info, animated: true),
+                icon: const Icon(Icons.movie_filter_outlined, size: 18),
+                label: const Text('AI 逐格動畫'),
+              ),
+            ],
+            if (savedAnimation)
+              TextButton.icon(
+                onPressed: _picking
+                    ? null
+                    : () => showFileExport(context, path: 'codeaw-animation.png', companionPetId: savedId),
+                icon: const Icon(Icons.download_outlined, size: 18),
+                label: const Text('匯出原動畫'),
+              ),
+            if (_base != null)
+              TextButton.icon(
+                onPressed: _picking ? null : () => _preview(draft is AnimationDraft ? draft : null),
+                icon: const Icon(Icons.play_circle_outline, size: 18),
+                label: const Text('預覽動作'),
+              ),
+          ],
+        ),
+        if (animations && info?.json['paused'] == true) Text('夥伴已暫停。恢復後才能產生動畫，仍可從檔案匯入。', style: textStyle),
+        if (draft is AnimationDraft) Text('按下「儲存」才會把動畫像素傳到電腦並套用，不會變更 Codex 寵物。', style: textStyle),
+        if (savedAnimation && (draft != null || id != savedId)) Text('儲存後會清除原本的動態頭像。', style: textStyle),
+        if (animations && info != null && info.artDrafts.isNotEmpty) ...[
+          const SizedBox(height: 8),
+          Text('聊天中的繪圖提案', style: Theme.of(context).textTheme.titleSmall),
+          Text('點選後可先修改描述。只有按下產生才會送出。', style: textStyle),
+          for (final suggestion in info.artDrafts)
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              title: Text(suggestion.animated ? '逐格動畫' : '靜態頭像'),
+              subtitle: Text(suggestion.prompt, maxLines: 2, overflow: TextOverflow.ellipsis),
+              trailing: const Icon(Icons.edit_outlined),
+              onTap: _picking || !canGenerate || (suggestion.animated && !canAnimate)
+                  ? null
+                  : () => _generate(info, animated: suggestion.animated, suggestion: suggestion),
+            ),
+        ],
         if (pets.isEmpty) Text('動態頭像可使用電腦 ~/.codex/pets 裡的 Codex 寵物。', style: textStyle),
       ],
     );
@@ -223,7 +389,11 @@ class _PortraitEditorState extends State<PortraitEditor> {
 }
 
 class _GeneratePortrait extends StatefulWidget {
-  const _GeneratePortrait({required this.api, required this.saved});
+  const _GeneratePortrait({required this.api, required this.saved, required this.animated, this.suggestion, this.base});
+
+  final bool animated;
+  final ArtDraft? suggestion;
+  final ImageProvider? base;
   final CompanionApi api;
   final CompanionInfo saved;
 
@@ -236,12 +406,18 @@ class _GeneratePortraitState extends State<_GeneratePortrait> {
   final _prompt = TextEditingController();
   String? _pending;
   String? _error;
-  PortraitDraft? _preview;
+  AvatarDraft? _preview;
+  static const _actions = {'working': '工作', 'spin': '轉圈', 'custom': '自訂動作'};
+  String _action = 'working';
+  bool _preserve = false;
   List<String> _suggestions = const [];
 
   @override
   void initState() {
     super.initState();
+    _prompt.text = widget.suggestion?.prompt ?? '';
+    if (_actions.containsKey(widget.suggestion?.action)) _action = widget.suggestion!.action;
+    _preserve = widget.base != null;
     unawaited(
       widget.api.portraitModels(widget.saved).then((models) {
         if (mounted && models.isNotEmpty) setState(() => _suggestions = models);
@@ -260,17 +436,33 @@ class _GeneratePortraitState extends State<_GeneratePortrait> {
       _error = null;
     });
     try {
-      final image = await widget.api.generatePortrait(
-        id: id,
-        model: _model.text.trim(),
-        prompt: _prompt.text.trim(),
-        expectedBaseUrl: widget.saved.baseUrl,
-      );
+      final image = widget.animated
+          ? await widget.api.generateAnimation(
+              id: id,
+              model: _model.text.trim(),
+              prompt: _prompt.text.trim(),
+              action: _action,
+              saved: widget.saved,
+            )
+          : await widget.api.generatePortrait(
+              id: id,
+              model: _model.text.trim(),
+              prompt: _prompt.text.trim(),
+              expectedBaseUrl: widget.saved.baseUrl,
+            );
       if (!mounted || _pending != id) return;
-      final preview = await PortraitDraft.decode(base64Decode(image));
+      final preview = widget.animated
+          ? await AnimationDraft.decode(base64Decode(image), grid: true, preserve: _preserve ? widget.base : null)
+          : await PortraitDraft.decode(base64Decode(image));
       if (mounted && _pending == id) setState(() => _preview = preview);
     } catch (_) {
-      if (mounted && _pending == id) setState(() => _error = '無法產生圖片。請確認已儲存的端點、模型及 base64 圖片支援。');
+      if (mounted && _pending == id) {
+        setState(
+          () => _error = widget.animated
+              ? '無法建立動畫。請確認模型支援 base64 圖片、8 格都有圖案，保留原頭像時也需能載入原圖集。'
+              : '無法產生圖片。請確認已儲存的端點、模型及 base64 圖片支援。',
+        );
+      }
     } finally {
       if (mounted && _pending == id) setState(() => _pending = null);
     }
@@ -293,18 +485,54 @@ class _GeneratePortraitState extends State<_GeneratePortrait> {
   @override
   Widget build(BuildContext context) {
     final pending = _pending != null;
+    final animated = widget.animated;
+    final preview = _preview;
     final uri = Uri.tryParse(widget.saved.baseUrl);
     final destination = uri != null && uri.hasAuthority ? uri.host : '已儲存的服務';
     return AlertDialog(
-      title: const Text('產生靜態頭像'),
+      title: Text(animated ? '產生逐格動畫' : '產生靜態頭像'),
+      insetPadding: const EdgeInsets.symmetric(horizontal: 18, vertical: 20),
       scrollable: true,
       content: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text('使用儲存的 $destination 連線，只送出下方的模型與描述，不含聊天、記憶或照片。每次產生可能收費，取消也可能已計費。'),
+          Text(
+            animated
+                ? '使用儲存的 $destination 連線，送出下方的模型、描述及分格動作指示。一次產生一張 4 × 2 圖片，作為工作時的 8 格循環。每次產生可能收費，取消也可能已計費。'
+                : '使用儲存的 $destination 連線，只送出下方的模型與描述，不含聊天、記憶或照片。每次產生可能收費，取消也可能已計費。',
+          ),
+          if (animated) ...[
+            DropdownButtonFormField<String>(
+              initialValue: _action,
+              decoration: const InputDecoration(labelText: '工作時的動作'),
+              items: [for (final a in _actions.entries) DropdownMenuItem(value: a.key, child: Text(a.value))],
+              onChanged: pending
+                  ? null
+                  : (value) => setState(() {
+                      _action = value ?? 'working';
+                      _preview = null;
+                    }),
+            ),
+            if (widget.base != null)
+              CheckboxListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('保留原圖集，只換工作動作'),
+                value: _preserve,
+                onChanged: pending
+                    ? null
+                    : (value) => setState(() {
+                        _preserve = value == true;
+                        _preview = null;
+                      }),
+              ),
+            Text(_preserve ? '原圖不會傳給生圖服務。請在描述中寫清楚外觀，並預覽角色是否一致。' : '其他動作會以第一格在本機製作。套用前請逐格確認位置與背景。'),
+          ],
           TextField(
             controller: _model,
+            onChanged: (_) {
+              if (_preview != null) setState(() => _preview = null);
+            },
             enabled: !pending,
             maxLength: 200,
             decoration: InputDecoration(
@@ -319,30 +547,42 @@ class _GeneratePortraitState extends State<_GeneratePortrait> {
                       enabled: !pending,
                       tooltip: '選擇生圖模型',
                       icon: const Icon(Icons.arrow_drop_down),
-                      onSelected: (id) => _model.text = id,
+                      onSelected: (id) => setState(() {
+                        _model.text = id;
+                        _preview = null;
+                      }),
                       itemBuilder: (_) => [for (final id in _suggestions) PopupMenuItem(value: id, child: Text(id))],
                     ),
             ),
           ),
           TextField(
             controller: _prompt,
+            onChanged: (_) {
+              if (_preview != null) setState(() => _preview = null);
+            },
             enabled: !pending,
             minLines: 2,
             maxLines: 6,
             maxLength: 1500,
-            decoration: const InputDecoration(labelText: '圖片描述', hintText: '例如：薄荷綠圍巾的小黑貓，方形頭像，淺色背景'),
+            decoration: InputDecoration(
+              labelText: '圖片描述',
+              hintText: animated ? '例如：戴薄荷綠圍巾的小黑貓，雙手輪流敲鍵盤' : '例如：薄荷綠圍巾的小黑貓，方形頭像，淺色背景',
+            ),
           ),
           if (pending) const LinearProgressIndicator(),
           if (_error != null) Text(_error!, style: TextStyle(color: Theme.of(context).colorScheme.error)),
-          if (_preview != null)
+          if (preview is AnimationDraft)
+            PetSprite(
+              preview: preview.preview,
+              controls: true,
+              size: 148,
+              mood: PetMood.working,
+              frameMs: preview.frameMs,
+              onFrameMsChanged: (ms) => setState(() => _preview = preview.withFrameMs(ms)),
+            )
+          else if (preview != null)
             Center(
-              child: Image.memory(
-                _preview!.preview,
-                width: 152,
-                height: 152,
-                fit: BoxFit.contain,
-                semanticLabel: '生成預覽',
-              ),
+              child: Image.memory(preview.preview, width: 152, height: 152, fit: BoxFit.contain, semanticLabel: '生成預覽'),
             ),
         ],
       ),
@@ -354,9 +594,23 @@ class _GeneratePortraitState extends State<_GeneratePortrait> {
           },
           child: const Text('取消'),
         ),
-        OutlinedButton(onPressed: pending ? null : _submit, child: Text(_preview == null ? '產生一張' : '再產生一張')),
+        OutlinedButton(
+          onPressed: pending ? null : _submit,
+          child: Text(
+            animated
+                ? _preview == null
+                      ? '產生 8 格'
+                      : '重新產生 8 格'
+                : _preview == null
+                ? '產生一張'
+                : '再產生一張',
+          ),
+        ),
         if (_preview != null)
-          FilledButton(onPressed: pending ? null : () => Navigator.pop(context, _preview), child: const Text('使用這張')),
+          FilledButton(
+            onPressed: pending ? null : () => Navigator.pop(context, _preview),
+            child: Text(animated ? '使用動畫' : '使用這張'),
+          ),
       ],
     );
   }

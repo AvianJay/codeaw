@@ -6,12 +6,14 @@ import 'package:go_router/go_router.dart';
 import '../../app_state.dart';
 import '../../data/companion.dart';
 import '../../data/session_controller.dart';
+import '../../data/timeline.dart';
 import '../chat/chat_page.dart';
 import '../chat/execution_options.dart';
 import '../common/adaptive.dart';
 import '../common/error_text.dart';
 import 'companion_manage.dart';
 import 'companion_provider_fields.dart';
+import 'pet_motion.dart';
 import 'pet_sprite.dart';
 
 /// The companion's own screen: its main chat under a header with the animated pet.
@@ -147,40 +149,29 @@ class _CompanionHeader extends StatefulWidget implements PreferredSizeWidget {
 
 class _CompanionHeaderState extends State<_CompanionHeader> {
   PetMood _mood = PetMood.waving;
-  bool _wasRunning = false;
-  int _seenMessages = -1;
-
-  PetMood _current() {
-    final c = widget.controller;
-    if (c.error != null) return PetMood.failed;
-    if (c.pending.isNotEmpty || c.timeline.state == 'requires_action') return PetMood.waiting;
-    if (c.running) return PetMood.running;
-    return PetMood.idle;
-  }
+  TurnSummaryItem? _turn;
 
   @override
   Widget build(BuildContext context) {
     final c = widget.controller;
+    final timeline = c.timeline;
     final scheme = Theme.of(context).colorScheme;
-    final running = c.running;
-    final current = _current();
-    final messages = c.timeline.items.length;
+    final current = activityMood(timeline, pending: c.pending.isNotEmpty, failed: c.error != null);
     if (current != PetMood.idle) {
       _mood = current;
-    } else if (_wasRunning && !running) {
-      _mood = PetMood.review;
-    } else if (_seenMessages >= 0 && messages > _seenMessages && !running) {
-      // Something arrived without the user asking: a wake-up message.
-      _mood = PetMood.jumping;
-    } else if (_mood == PetMood.running || _mood == PetMood.waiting || _mood == PetMood.failed) {
+    } else if (_turn != null && !c.loading) {
+      _mood = settledMood(timeline, _turn);
+    } else if (!_mood.once) {
       _mood = PetMood.idle;
     }
-    _wasRunning = running;
-    _seenMessages = messages;
+    _turn = timeline.currentTurn;
     final status = switch (current) {
       PetMood.failed => '出了點問題',
       PetMood.waiting => '等你回覆',
-      PetMood.running => c.timeline.activeTool?.title ?? '正在想…',
+      PetMood.thinking => '正在想…',
+      PetMood.responding => '正在回覆…',
+      PetMood.review => timeline.activeTool?.title ?? '正在檢查…',
+      PetMood.working || PetMood.running => timeline.activeTool?.title ?? '工作中…',
       _ => !c.client.isOnline ? '電腦離線' : widget.paused ? '已暫停' : '在線上',
     };
     return AppBar(
@@ -192,7 +183,12 @@ class _CompanionHeaderState extends State<_CompanionHeader> {
       titleSpacing: useWideLayout(context) ? 16 : 0,
       title: Row(
         children: [
-          PetSprite(petId: widget.petId, mood: _mood, size: 52),
+          PetSprite(
+            petId: widget.petId,
+            mood: _mood,
+            size: 52,
+            onTap: () => context.push('/companion/manage?tab=settings'),
+          ),
           const SizedBox(width: 10),
           Expanded(
             child: Column(

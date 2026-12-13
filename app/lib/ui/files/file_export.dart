@@ -18,9 +18,17 @@ Future<void> showFileExport(
   BuildContext context, {
   required String path,
   List<String>? paths,
+  String? companionPetId,
   FileExportAction action = FileExportAction.save,
 }) async {
-  final client = AppScope.read(context).client;
+  final state = AppScope.read(context);
+  final client = state.client;
+  final api = state.companion;
+  if (companionPetId != null &&
+      (api == null || api.info?.petId != companionPetId || !identical(api.client, client))) {
+    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('頭像已變更，請重新開啟設定。')));
+    return;
+  }
   if (client == null || !client.isOnline) {
     ScaffoldMessenger.of(
       context,
@@ -32,6 +40,7 @@ Future<void> showFileExport(
     barrierDismissible: false,
     builder: (_) => _FileExportDialog(
       client: client,
+      sprite: companionPetId == null ? null : api!.petUri(companionPetId),
       path: path,
       paths: paths,
       action: action,
@@ -42,11 +51,13 @@ Future<void> showFileExport(
 class _FileExportDialog extends StatefulWidget {
   const _FileExportDialog({
     required this.client,
+    required this.sprite,
     required this.path,
     required this.paths,
     required this.action,
   });
   final BridgeClient client;
+  final Uri? sprite;
   final String path;
   final List<String>? paths;
   final FileExportAction action;
@@ -91,7 +102,15 @@ class _FileExportDialogState extends State<_FileExportDialog> {
     }
 
     try {
-      final file = widget.paths == null
+      final file = widget.sprite != null
+          ? await platform.fetchDownload(
+              widget.sprite!,
+              widget.client.authHeaders,
+              name: _name,
+              onProgress: progress,
+              cancel: _cancel,
+            )
+          : widget.paths == null
           ? await widget.client.downloadFile(
               widget.path,
               name: _name,

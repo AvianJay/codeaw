@@ -33,19 +33,11 @@ class _ToolCatalogState extends State<ToolCatalog> {
             children: [
               Expanded(
                 child: TextField(
-                  decoration: const InputDecoration(
-                    prefixIcon: Icon(Icons.search),
-                    hintText: '搜尋工具或能力',
-                  ),
-                  onChanged: (text) =>
-                      setState(() => _query = text.trim().toLowerCase()),
+                  decoration: const InputDecoration(prefixIcon: Icon(Icons.search), hintText: '搜尋技能、工具或能力'),
+                  onChanged: (text) => setState(() => _query = text.trim().toLowerCase()),
                 ),
               ),
-              IconButton(
-                onPressed: _refresh,
-                icon: const Icon(Icons.refresh),
-                tooltip: '重新整理工具',
-              ),
+              IconButton(onPressed: _refresh, icon: const Icon(Icons.refresh), tooltip: '重新整理工具'),
             ],
           ),
         ),
@@ -61,30 +53,42 @@ class _ToolCatalogState extends State<ToolCatalog> {
                 return const Center(child: CircularProgressIndicator());
               }
               final tools = catalog.tools
-                  .where(
-                    (t) => '${t.name} ${t.id} ${t.capability}'
-                        .toLowerCase()
-                        .contains(_query),
-                  )
+                  .where((t) => '${t.name} ${t.id} ${t.capability}'.toLowerCase().contains(_query))
                   .toList();
-              return ListView.builder(
-                padding: const EdgeInsets.only(bottom: 24),
-                itemCount: tools.length + 1,
-                itemBuilder: (context, i) {
-                  if (i == 0) {
-                    return Padding(
-                      padding: const EdgeInsets.all(16),
-                      child: Text(
-                        tools.isEmpty
-                            ? '沒有符合的工具'
-                            : catalog.discovered
-                            ? 'MCP 工具來自主聊天上次連線。實際權限依本次工作與聊天模式而定。'
-                            : '主聊天執行後才會列出 MCP 工具。檢視清單不會啟動外部程式。',
-                        style: Theme.of(context).textTheme.bodySmall,
-                      ),
-                    );
-                  }
-                  return ToolTile(tool: tools[i - 1]);
+              return ListenableBuilder(
+                listenable: widget.api,
+                builder: (context, _) {
+                  final skills = (widget.api.info?.skills ?? const <CompanionSkill>[])
+                      .where((s) => '${s.title} ${s.id} ${s.description}'.toLowerCase().contains(_query))
+                      .toList();
+                  return ListView.builder(
+                    padding: const EdgeInsets.only(bottom: 24),
+                    itemCount: tools.length + skills.length + 1,
+                    itemBuilder: (context, i) {
+                      if (i == 0) {
+                        return Padding(
+                          padding: const EdgeInsets.all(16),
+                          child: Text(
+                            tools.isEmpty && skills.isEmpty
+                                ? '沒有符合的技能或工具'
+                                : catalog.discovered
+                                ? 'MCP 工具來自主聊天上次連線。實際權限依本次工作與聊天模式而定。'
+                                : '主聊天執行後才會列出 MCP 工具。檢視清單不會啟動外部程式。',
+                            style: Theme.of(context).textTheme.bodySmall,
+                          ),
+                        );
+                      }
+                      if (i <= skills.length) {
+                        final skill = skills[i - 1];
+                        return ListTile(
+                          leading: const Icon(Icons.auto_stories_outlined),
+                          title: Text(skill.title),
+                          subtitle: Text('內建技能 · ${skill.id}\n${skill.description}'),
+                        );
+                      }
+                      return ToolTile(tool: tools[i - skills.length - 1]);
+                    },
+                  );
                 },
               );
             },
@@ -137,12 +141,7 @@ class ToolTile extends StatelessWidget {
       subtitle: Text(
         '$source · ${tool.capability}\n${tool.available ? '可用' : '不可用'} · $detail${tool.scheduled ? ' · 可供排程使用' : ''}',
       ),
-      trailing: Text(
-        risk,
-        style: TextStyle(
-          color: tool.risk == 'high' ? scheme.error : scheme.onSurfaceVariant,
-        ),
-      ),
+      trailing: Text(risk, style: TextStyle(color: tool.risk == 'high' ? scheme.error : scheme.onSurfaceVariant)),
     );
   }
 }

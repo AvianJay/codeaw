@@ -7,7 +7,10 @@ import '../../app_state.dart';
 import '../../data/companion.dart';
 import '../../main.dart' show sessionRoute;
 import '../common/error_text.dart';
+import '../files/file_export.dart';
+import 'pet_sprite.dart';
 import 'companion_provider_fields.dart';
+import 'animation_draft.dart';
 import 'portrait_editor.dart';
 import 'tool_catalog.dart';
 import 'tasks_tab.dart';
@@ -783,7 +786,8 @@ class _CompanionSettingsFormState extends State<CompanionSettingsForm> {
   bool _fast = false;
   String _mode = 'ask';
   String? _pet;
-  PortraitDraft? _portrait;
+  String? _savedPet;
+  AvatarDraft? _portrait;
   bool _briefing = true;
   String _briefingTime = '07:30';
   bool _checkins = true;
@@ -816,7 +820,8 @@ class _CompanionSettingsFormState extends State<CompanionSettingsForm> {
     _effort = info.effort;
     _fast = info.fast;
     _mode = info.mode;
-    _pet = info.petId;
+    _savedPet = info.petId;
+    if (_portrait == null) _pet = info.petId;
     _briefing = info.briefing['enabled'] != false;
     _briefingTime = info.briefing['time'] as String? ?? '07:30';
     _checkins = info.checkins['enabled'] != false;
@@ -844,10 +849,31 @@ class _CompanionSettingsFormState extends State<CompanionSettingsForm> {
   }
 
   Future<void> _save() async {
+    final previous = _savedPet;
+    final replacing = isSavedAnimation(previous) && (_pet != previous || _portrait != null);
+    if (replacing) {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('取代已儲存的動畫？'),
+          content: const Text('儲存後，電腦會刪除這份舊動畫。如需保留，請先匯出 PNG 圖集。'),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
+            TextButton(
+              onPressed: () => showFileExport(ctx, path: 'codeaw-animation.png', companionPetId: previous),
+              child: const Text('先匯出'),
+            ),
+            FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('取代並儲存')),
+          ],
+        ),
+      );
+      if (!mounted || confirmed != true) return;
+    }
     setState(() => _saving = true);
     final ok = await _guard(context, () => widget.api.configure({
+          if (replacing) 'replaceAnimationId': previous,
           'enabled': _enabled,
-          if (_portrait != null) 'portrait': _portrait!.toJson(),
+          if (_portrait case final draft?) draft.setting: draft.toJson(),
           'persona': {'name': _name.text.trim(), 'personality': _personality.text.trim(), 'language': _language.text.trim(), 'petId': _pet},
           ..._provider!.settings(),
           'effort': _effort,
@@ -866,7 +892,7 @@ class _CompanionSettingsFormState extends State<CompanionSettingsForm> {
       _provider = CompanionProviderDraft(ok);
       setState(() {
         _portrait = null;
-        _pet = ok.petId;
+        _savedPet = _pet = ok.petId;
       });
       ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('已儲存')));
     }
