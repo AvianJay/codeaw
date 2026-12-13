@@ -81,7 +81,7 @@ function family(model: string): string {
 }
 
 /** Model ids that are clearly not chat models (images, video, speech, embeddings). */
-function chatModel(id: string): boolean {
+export function chatModel(id: string): boolean {
   return !/image|video|vd-|kl-|yt-|hy-|3d|tts|whisper|embed|audio|realtime|moderation|dall|sora|veo|imagen|-mt|^openai$/i.test(id);
 }
 

@@ -889,6 +889,23 @@ describe("companion agent", () => {
     expect(new SessionStore(tb!.loaded.dataDir).readMeta(sessionId)?.quotaBlocked).toBeUndefined();
   });
 
+  it("applies edited persona to the next turn in the same chat without sending portrait data", async () => {
+    const gateway = new FakeGateway();
+    const { c, sessionId } = await setup(gateway);
+    gateway.steps.push(say("你好"), say("收到"));
+    await prompt(c, sessionId, "之前的訊息");
+    const persona = { name: "阿碼", personality: "分清實測和推測", language: "繁體中文" };
+    const portrait = { width: 1, height: 1, rgba: "/wAA/w==" };
+    const info = await c.request("_codeaw/companion/configure", { settings: { persona, portrait } });
+    await prompt(c, sessionId, "下一則");
+    const turn = gateway.turns().at(-1);
+    expect(turn.instructions).toContain("You are 阿碼");
+    expect(turn.instructions).toContain("Personality: 分清實測和推測");
+    expect(JSON.stringify(turn.input)).toContain("之前的訊息");
+    expect(JSON.stringify(turn)).not.toContain(portrait.rgba);
+    expect(JSON.stringify(turn)).not.toContain(info.persona.petId);
+  });
+
   it("is configured from the app without exposing the key", async () => {
     const gateway = new FakeGateway();
     const { c } = await setup(gateway);

@@ -35,7 +35,10 @@ final Map<PetMood, _Track> _tracks = {
 const _cellWidth = 192.0;
 const _cellHeight = 208.0;
 
-/// An animated Codex pet from the bridge (`~/.codex/pets/<id>`), or a cat face when there is none.
+final _portraitId = RegExp(r'^codeaw-portrait-[0-9a-f]{64}$');
+bool isSavedPortrait(String? id) => id != null && _portraitId.hasMatch(id);
+
+/// An animated Codex pet, a static portrait, or the default cat face.
 class PetSprite extends StatefulWidget {
   const PetSprite({super.key, this.petId, this.mood = PetMood.idle, this.size = 64, this.onTap, this.animate = true});
   final bool animate;
@@ -49,6 +52,7 @@ class PetSprite extends StatefulWidget {
 }
 
 class _PetSpriteState extends State<PetSprite> with SingleTickerProviderStateMixin {
+  bool get _animated => widget.animate && widget.petId != null && !isSavedPortrait(widget.petId);
   ui.Image? _image;
   ImageStream? _stream;
   ImageStreamListener? _listener;
@@ -68,7 +72,7 @@ class _PetSpriteState extends State<PetSprite> with SingleTickerProviderStateMix
       final frame = _frame();
       if (frame != _lastFrame) setState(() {});
     });
-    if (widget.animate) _ticker.start();
+    if (_animated) _ticker.start();
   }
 
   (int, int)? _lastFrame;
@@ -82,8 +86,9 @@ class _PetSpriteState extends State<PetSprite> with SingleTickerProviderStateMix
   @override
   void didUpdateWidget(PetSprite old) {
     super.didUpdateWidget(old);
-    if (old.animate != widget.animate) {
-      if (widget.animate) {
+    if (_ticker.isActive != _animated) {
+      _started = _now = Duration.zero;
+      if (_animated) {
         _ticker.start();
       } else {
         _ticker.stop();
@@ -175,7 +180,7 @@ class _PetSpriteState extends State<PetSprite> with SingleTickerProviderStateMix
     } else {
       final grid = image.width % _cellWidth == 0 && image.height % _cellHeight == 0 && image.width >= _cellWidth * 8;
       final rows = grid ? image.height ~/ _cellHeight : 0;
-      var (row, column) = widget.animate ? _frame() : (0, 0);
+      var (row, column) = _animated ? _frame() : (0, 0);
       if (row >= rows) (row, column) = (0, 0);
       child = SizedBox(
         width: size * _cellWidth / _cellHeight,

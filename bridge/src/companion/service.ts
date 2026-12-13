@@ -12,8 +12,10 @@ import { estimateTokens } from "./context.js";
 import type { SessionManager } from "../session/manager.js";
 import { logger } from "../util/log.js";
 import { readJson, writeFileAtomic } from "../util/paths.js";
-import { COMPANION_AGENT_ID, CompanionBackend } from "./backend.js";
+import { COMPANION_AGENT_ID, CompanionBackend, chatModel } from "./backend.js";
+import { ProviderCredentials } from "./providers.js";
 import { ResponsesClient } from "./llm.js";
+import { isPortrait, portraitFile, withPortrait } from "./portraits.js";
 import { McpHub } from "./mcp-client.js";
 import { MemoryStore, MEMORY_TYPES } from "./memory.js";
 import { memoryExtractionPrompt } from "./prompt.js";
@@ -34,10 +36,16 @@ export const CHECKIN_PROMPT = `Routine check-in. Look at the "Coming up" list, p
 If something deserves the user's attention right now (a deadline within about a day they may not be ready for, a finished or failed task, something they asked you to watch), send a brief message about it.
 Otherwise stay silent.`;
 
+/** Suggestions only: advertised IDs don't prove image-generation support. */
+function modelChoices(ids: string[]) {
+  return { models: ids.filter(chatModel), imageModels: ids.filter(id => /image|dall[-_]?e|imagen|flux(?:[.-]|$)/i.test(id.split("/").at(-1)!)) };
+}
+
 export interface CompanionPet { id: string; displayName: string; description: string; mimeType: string; size: number }
 
 /** What the app may see of the companion's settings; the API key itself never leaves the PC. */
 export interface CompanionInfo {
+  provider: CompanionConfig["provider"];
   protocol: CompanionConfig["protocol"];
   paused: boolean;
   enabled: boolean;
@@ -51,6 +59,7 @@ export interface CompanionInfo {
   utilityModel?: string;
   mode: "full" | "ask";
   persona: CompanionConfig["persona"];
+  supportsPortraits: boolean;
   briefing: CompanionConfig["briefing"];
   checkins: CompanionConfig["checkins"];
   quietHours?: { from: string; to: string };
@@ -82,6 +91,8 @@ export class CompanionService {
   manager?: SessionManager;
   registry?: AgentRegistry;
   backend?: CompanionBackend;
+  private readonly credentials: ProviderCredentials;
+  private provisioning = false;
   private modelCache?: { at: number; key: string; models: string[] };
   private clientCache?: { key: string; client: ResponsesClient };
   private readonly stateFile: string;
@@ -89,6 +100,7 @@ export class CompanionService {
 
   constructor(private loaded: LoadedConfig, readonly hostName = os.hostname(), fetchImpl?: typeof fetch) {
     this.fetchImpl = fetchImpl ?? fetch;
+    this.credentials = new ProviderCredentials(loaded.home, this.fetchImpl);
     this.root = path.join(loaded.dataDir, "companion");
     this.stateFile = path.join(this.root, "state.json");
     this.memory = new MemoryStore(this.root);
@@ -132,7 +144,7 @@ export class CompanionService {
   filePaths(cwd: string) { return companionPaths(this.loaded, cwd); }
 
   get config(): CompanionConfig {
-    return this.loaded.config.companion ?? CompanionSchema.parse({});
+    return this.credentials.resolve(this.loaded.config.companion ?? CompanionSchema.parse({}));
   }
 
   agentConfig(): AgentConfig {
@@ -300,22 +312,61 @@ export class CompanionService {
     const c = this.config;
     return {
       enabled: !!this.loaded.config.companion?.enabled, configured: !!c.apiKey, agentId: COMPANION_AGENT_ID, homeSessionId: this.homeSessionId(),
+      provider: c.provider,
       paused: c.paused, protocol: c.protocol, baseUrl: c.baseUrl, model: c.model, effort: c.effort, fast: c.fast, ...(c.utilityModel ? { utilityModel: c.utilityModel } : {}), mode: c.mode,
+      supportsPortraits: true,
       persona: c.persona, briefing: c.briefing, checkins: c.checkins, ...(c.quietHours ? { quietHours: c.quietHours } : {}),
       importClaudeMcp: c.importClaudeMcp, disabledMcpServers: c.disabledMcpServers, mcpServers: this.mcpServerNames(),
     };
   }
 
+  async discoverModels(draft: Record<string, unknown>) {
+    const current = this.config;
+    const same = draft.provider === current.provider && draft.baseUrl === current.baseUrl && !draft.apiKey;
+    const key = `${current.baseUrl}\u0000${current.apiKey ?? ""}`;
+    if (same && draft.refresh !== true && this.modelCache?.key === key && Date.now() - this.modelCache.at < MODELS_TTL_MS) {
+      return { ...modelChoices(this.modelCache.models), cached: true };
+    }
+    try {
+      const result = await this.credentials.discover(current, draft);
+      if (same) this.modelCache = { at: Date.now(), key, models: result.models };
+      return { ...result, ...modelChoices(result.models) };
+    } catch (error) {
+      if (same && this.modelCache?.key === key) return { ...modelChoices(this.modelCache.models), cached: true, offline: true };
+      throw error;
+    }
+  }
+
+  async provisionCpa(cpa: Parameters<ProviderCredentials["provision"]>[0]) {
+    if (this.provisioning) throw new Error("正在設定 CPA，請稍候");
+    this.provisioning = true;
+    try {
+      const result = await this.credentials.provision(cpa);
+      return { ...result, ...modelChoices(result.models) };
+    } finally { this.provisioning = false; }
+  }
+
   /** Writes the given settings into the config file (keeping its comments) and applies them. */
   configure(patch: Record<string, any>): CompanionInfo {
-    const allowed = ["enabled", "protocol", "paused", "baseUrl", "apiKey", "model", "effort", "fast", "utilityModel", "mode", "persona", "briefing", "checkins", "quietHours", "importClaudeMcp", "disabledMcpServers"];
+    return withPortrait(this.root, this.config.persona.petId, patch, settings => this.applySettings(settings));
+  }
+
+  private applySettings(patch: Record<string, any>): CompanionInfo {
+    const allowed = ["enabled", "provider", "protocol", "paused", "baseUrl", "apiKey", "model", "effort", "fast", "utilityModel", "mode", "persona", "briefing", "checkins", "quietHours", "importClaudeMcp", "disabledMcpServers"];
     const original = fs.readFileSync(this.loaded.file, "utf8");
     const doc = YAML.parseDocument(original);
     if (doc.errors.length) throw new Error("The bridge config contains invalid YAML");
     if (!doc.has("companion")) doc.set("companion", doc.createNode({ enabled: true }));
     for (const [key, value] of Object.entries(patch ?? {})) {
       if (!allowed.includes(key)) throw new Error(`Unknown companion setting ${key}`);
-      if (key === "apiKey" && (value === "" || value === undefined)) continue;
+      if (key === "apiKey") {
+        if (value === null) {
+          doc.deleteIn(["companion", "apiKey"]);
+          doc.deleteIn(["companion", "credentialRef"]);
+        }
+        continue; // never write a supplied key into the config document
+      }
+      if ((key === "provider" || key === "baseUrl") && value == null) throw new Error("請指定服務與 API 位址");
       if (value === null) { doc.deleteIn(["companion", key]); continue; }
       if (key === "persona" || key === "briefing" || key === "checkins") {
         for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
@@ -328,6 +379,16 @@ export class CompanionService {
     if (!parsed.success) {
       const issue = parsed.error.issues[0];
       throw new Error(`Invalid companion setting ${issue.path.join(".")}: ${issue.message}`);
+    }
+    if (["provider", "apiKey", "baseUrl", "protocol"].some(k => k in patch)) {
+      const next = parsed.data.companion!;
+      const prepared = this.credentials.prepare(this.config, { provider: next.provider, baseUrl: next.baseUrl, apiKey: patch.apiKey });
+      doc.setIn(["companion", "baseUrl"], prepared.baseUrl);
+      if (prepared.provider === "den") doc.setIn(["companion", "protocol"], "chat");
+      if ("credentialRef" in prepared && patch.apiKey !== null) {
+        doc.deleteIn(["companion", "apiKey"]);
+        doc.setIn(["companion", "credentialRef"], prepared.credentialRef);
+      }
     }
     writeFileAtomic(this.loaded.file, doc.toString());
     const previousModelKey = `${this.config.baseUrl}${this.config.apiKey}`;
@@ -350,6 +411,7 @@ export class CompanionService {
     try { names = fs.readdirSync(dir); } catch { return []; }
     const pets: CompanionPet[] = [];
     for (const name of names) {
+      if (isPortrait(name)) continue;
       const file = this.petFile(name);
       if (!file) continue;
       const manifest = readJson<any>(path.join(dir, name, "pet.json"), {});
@@ -361,6 +423,7 @@ export class CompanionService {
 
   /** The spritesheet of a Codex pet, only from inside that pet's folder. */
   petFile(id: string): string | undefined {
+    if (isPortrait(id)) return id === this.config.persona.petId ? portraitFile(this.root, id) : undefined;
     if (!/^[A-Za-z0-9._-]{1,100}$/.test(id) || id.startsWith(".")) return undefined;
     const dir = path.join(codexHome(), "pets", id);
     const manifest = readJson<any>(path.join(dir, "pet.json"), undefined);

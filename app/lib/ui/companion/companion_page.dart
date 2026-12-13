@@ -11,6 +11,7 @@ import '../chat/execution_options.dart';
 import '../common/adaptive.dart';
 import '../common/error_text.dart';
 import 'companion_manage.dart';
+import 'companion_provider_fields.dart';
 import 'pet_sprite.dart';
 
 /// The companion's own screen: its main chat under a header with the animated pet.
@@ -76,7 +77,7 @@ class _CompanionPageState extends State<CompanionPage> {
     if (id == null) {
       final info = api.info;
       if (info != null && (!info.enabled || !info.configured)) {
-        return CompanionSetup(onDone: () { setState(() {}); unawaited(_open()); });
+        return CompanionSetup(key: ObjectKey(api), onDone: () { setState(() {}); unawaited(_open()); });
       }
       if (_error != null) {
         return _Message(title: '夥伴', text: errorText('${_error!}'), action: FilledButton(onPressed: _open, child: const Text('重試')));
@@ -236,48 +237,37 @@ class CompanionSetup extends StatefulWidget {
 }
 
 class _CompanionSetupState extends State<CompanionSetup> {
-  final _url = TextEditingController();
-  final _key = TextEditingController();
-  final _model = TextEditingController(text: 'claude-sonnet-5-5');
+  late final CompanionApi _api;
+  late final CompanionProviderDraft _provider;
   bool _saving = false;
   String? _error;
 
   @override
   void initState() {
     super.initState();
-    final info = AppScope.read(context).companion?.info;
-    if (info != null) {
-      if (info.baseUrl.isNotEmpty && info.baseUrl != 'https://api.openai.com/v1') _url.text = info.baseUrl;
-      if (info.model.isNotEmpty) _model.text = info.model;
-    }
+    _api = AppScope.read(context).companion!;
+    _provider = CompanionProviderDraft(_api.info!, firstRun: true);
   }
 
   @override
   void dispose() {
-    _url.dispose();
-    _key.dispose();
-    _model.dispose();
+    _provider.dispose();
     super.dispose();
   }
 
   Future<void> _save() async {
-    final api = AppScope.read(context).companion;
-    if (api == null) return;
+    if (!identical(_api, AppScope.read(context).companion)) return;
     setState(() { _saving = true; _error = null; });
     try {
-      await api.configure({
-        'enabled': true,
-        if (_url.text.trim().isNotEmpty) 'baseUrl': _url.text.trim(),
-        if (_key.text.trim().isNotEmpty) 'apiKey': _key.text.trim(),
-        if (_model.text.trim().isNotEmpty) 'model': _model.text.trim(),
-      });
-      if (!(api.info?.configured ?? false)) {
+      await _api.configure({'enabled': true, ..._provider.settings()});
+      if (!mounted) return;
+      if (!(_api.info?.configured ?? false)) {
         setState(() => _error = '請輸入 API key');
         return;
       }
       widget.onDone();
     } catch (e) {
-      setState(() => _error = errorText('$e'));
+      if (mounted) setState(() => _error = errorText('$e'));
     } finally {
       if (mounted) setState(() => _saving = false);
     }
@@ -296,11 +286,7 @@ class _CompanionSetupState extends State<CompanionSetup> {
           Text('夥伴住在你的電腦上，可以操作電腦、記住你的事、主動提醒你，並把寫程式的工作交給 Claude Code 或 Codex。',
               style: TextStyle(color: scheme.onSurfaceVariant, height: 1.4)),
           const SizedBox(height: 20),
-          TextField(controller: _url, decoration: const InputDecoration(labelText: 'API 位址（OpenAI 相容，例如 CPA 網址）', hintText: 'https://api.openai.com/v1')),
-          const SizedBox(height: 12),
-          TextField(controller: _key, obscureText: true, decoration: const InputDecoration(labelText: 'API key（只存在電腦上）')),
-          const SizedBox(height: 12),
-          TextField(controller: _model, decoration: const InputDecoration(labelText: '模型')),
+          CompanionProviderFields(api: _api, draft: _provider),
           if (_error != null) Padding(padding: const EdgeInsets.only(top: 12), child: Text(_error!, style: TextStyle(color: scheme.error))),
           const SizedBox(height: 20),
           FilledButton(onPressed: _saving ? null : _save, child: Text(_saving ? '儲存中…' : '開始使用')),

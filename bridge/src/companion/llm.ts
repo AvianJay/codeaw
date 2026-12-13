@@ -96,11 +96,39 @@ export class ResponsesClient {
   }
 
   async models(signal?: AbortSignal): Promise<string[]> {
-    const res = await this.fetchImpl(`${apiBase(this.opts.baseUrl)}/models`, { headers: this.headers(), signal });
-    if (!res.ok) throw new LlmError(`Model list failed (HTTP ${res.status})`, res.status);
-    const body: any = await res.json();
-    const data = Array.isArray(body?.data) ? body.data : [];
-    return data.map((m: any) => m?.id).filter((id: unknown): id is string => typeof id === "string" && id.length > 0 && id.length < 200);
+    const res = await this.fetchImpl(`${apiBase(this.opts.baseUrl)}/models`, {
+      headers: { ...this.headers(), Accept: "application/json" }, redirect: "error", signal,
+    });
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
+      throw new LlmError(`Model list failed (HTTP ${res.status})`, res.status);
+    }
+    const reader = res.body?.getReader();
+    if (!reader) throw new LlmError("Empty model list response");
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.length;
+      if (size > 4 * 1024 * 1024) {
+        await reader.cancel();
+        throw new LlmError("Model list exceeds 4 MiB");
+      }
+      chunks.push(value);
+    }
+    let body: any;
+    try { body = JSON.parse(Buffer.concat(chunks).toString("utf8")); }
+    catch { throw new LlmError("Invalid model list"); }
+    const data = Array.isArray(body) ? body : body?.data ?? body?.models;
+    if (!Array.isArray(data)) throw new LlmError("Invalid model list");
+    const ids = new Set<string>();
+    for (const entry of data) {
+      const id = typeof entry === "string" ? entry : entry?.id;
+      if (typeof id === "string" && id.trim() && id.length < 200 && !/[\x00-\x1f\x7f]/.test(id)
+          && !id.includes(this.opts.apiKey)) ids.add(id.trim());
+    }
+    return [...ids];
   }
 
   private headers(): Record<string, string> {
@@ -151,7 +179,7 @@ export class ResponsesClient {
   private async once(body: Record<string, unknown>, handlers: StreamHandlers, signal?: AbortSignal): Promise<TurnResult> {
     let res: Response;
     try {
-      res = await this.fetchImpl(`${apiBase(this.opts.baseUrl)}/${this.opts.protocol === "chat" ? "chat/completions" : "responses"}`, { method: "POST", headers: this.headers(), body: JSON.stringify(body), signal });
+      res = await this.fetchImpl(`${apiBase(this.opts.baseUrl)}/${this.opts.protocol === "chat" ? "chat/completions" : "responses"}`, { method: "POST", redirect: "error", headers: this.headers(), body: JSON.stringify(body), signal });
     } catch (error) {
       if (signal?.aborted) throw error;
       throw new LlmError(this.redact(`Cannot reach the model endpoint: ${(error as Error).message}`), undefined, true);

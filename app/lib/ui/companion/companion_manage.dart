@@ -7,7 +7,8 @@ import '../../app_state.dart';
 import '../../data/companion.dart';
 import '../../main.dart' show sessionRoute;
 import '../common/error_text.dart';
-import 'pet_sprite.dart';
+import 'companion_provider_fields.dart';
+import 'portrait_editor.dart';
 import 'tool_catalog.dart';
 import 'tasks_tab.dart';
 import '../usage/run_activity.dart';
@@ -45,7 +46,7 @@ class CompanionManagePage extends StatelessWidget {
           TasksTab(api: api),
           _ActivityTab(api: api, schedule: schedule),
           ToolCatalog(api: api),
-          CompanionSettingsForm(api: api),
+          CompanionSettingsForm(key: ObjectKey(api), api: api),
         ]),
       ),
     );
@@ -777,15 +778,12 @@ class _CompanionSettingsFormState extends State<CompanionSettingsForm> {
   final _name = TextEditingController();
   final _personality = TextEditingController();
   final _language = TextEditingController();
-  final _model = TextEditingController();
-  final _utility = TextEditingController();
-  final _url = TextEditingController();
-  final _key = TextEditingController();
-  String? _protocol;
+  CompanionProviderDraft? _provider;
   String _effort = 'medium';
   bool _fast = false;
   String _mode = 'ask';
   String? _pet;
+  PortraitDraft? _portrait;
   bool _briefing = true;
   String _briefingTime = '07:30';
   bool _checkins = true;
@@ -814,10 +812,7 @@ class _CompanionSettingsFormState extends State<CompanionSettingsForm> {
     _name.text = info.name;
     _personality.text = info.personality;
     _language.text = info.language;
-    _protocol = info.json['protocol'] as String?;
-    _model.text = info.model;
-    _utility.text = info.utilityModel ?? '';
-    _url.text = info.baseUrl;
+    _provider ??= CompanionProviderDraft(info);
     _effort = info.effort;
     _fast = info.fast;
     _mode = info.mode;
@@ -835,7 +830,8 @@ class _CompanionSettingsFormState extends State<CompanionSettingsForm> {
 
   @override
   void dispose() {
-    for (final c in [_name, _personality, _language, _model, _utility, _url, _key]) {
+    _provider?.dispose();
+    for (final c in [_name, _personality, _language]) {
       c.dispose();
     }
     super.dispose();
@@ -851,15 +847,12 @@ class _CompanionSettingsFormState extends State<CompanionSettingsForm> {
     setState(() => _saving = true);
     final ok = await _guard(context, () => widget.api.configure({
           'enabled': _enabled,
+          if (_portrait != null) 'portrait': _portrait!.toJson(),
           'persona': {'name': _name.text.trim(), 'personality': _personality.text.trim(), 'language': _language.text.trim(), 'petId': _pet},
-          'protocol': ?_protocol,
-          'model': _model.text.trim(),
-          'utilityModel': _utility.text.trim().isEmpty ? null : _utility.text.trim(),
+          ..._provider!.settings(),
           'effort': _effort,
           'fast': _fast,
           'mode': _mode,
-          'baseUrl': _url.text.trim(),
-          if (_key.text.trim().isNotEmpty) 'apiKey': _key.text.trim(),
           'briefing': {'enabled': _briefing, 'time': _briefingTime},
           'checkins': {'enabled': _checkins, 'everyHours': _every.round()},
           'quietHours': _quiet ? {'from': _quietFrom, 'to': _quietTo} : null,
@@ -869,7 +862,12 @@ class _CompanionSettingsFormState extends State<CompanionSettingsForm> {
     if (!mounted) return;
     setState(() => _saving = false);
     if (ok != null) {
-      _key.clear();
+      _provider!.dispose();
+      _provider = CompanionProviderDraft(ok);
+      setState(() {
+        _portrait = null;
+        _pet = ok.petId;
+      });
       ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('已儲存')));
     }
   }
@@ -888,23 +886,13 @@ class _CompanionSettingsFormState extends State<CompanionSettingsForm> {
       children: [
         SwitchListTile(contentPadding: EdgeInsets.zero, title: const Text('啟用夥伴'), value: _enabled, onChanged: (v) => setState(() => _enabled = v)),
         section('角色'),
-        Row(children: [
-          PetSprite(petId: _pet, mood: PetMood.idle, size: 56),
-          const SizedBox(width: 12),
-          Expanded(
-            child: DropdownButtonFormField<String?>(
-              initialValue: info?.pets.any((p) => p.id == _pet) == true ? _pet : null,
-              decoration: const InputDecoration(labelText: 'Codex 寵物'),
-              items: [
-                const DropdownMenuItem<String?>(value: null, child: Text('不使用（貓咪頭像）')),
-                for (final p in info?.pets ?? const <CompanionPet>[]) DropdownMenuItem<String?>(value: p.id, child: Text(p.displayName)),
-              ],
-              onChanged: (v) => setState(() => _pet = v),
-            ),
+        IgnorePointer(
+          ignoring: _saving,
+          child: PortraitEditor(
+            api: widget.api, name: _name, personality: _personality, petId: _pet, draft: _portrait,
+            onChanged: (id, image) => setState(() { _pet = id; _portrait = image; }),
           ),
-        ]),
-        if ((info?.pets ?? const []).isEmpty)
-          Padding(padding: const EdgeInsets.only(top: 6), child: Text('在電腦的 ~/.codex/pets 放入 Codex 寵物後就能選。', style: TextStyle(fontSize: 12, color: scheme.outline))),
+        ),
         const SizedBox(height: 8),
         TextField(controller: _name, decoration: const InputDecoration(labelText: '名字')),
         const SizedBox(height: 8),
@@ -912,18 +900,7 @@ class _CompanionSettingsFormState extends State<CompanionSettingsForm> {
         const SizedBox(height: 8),
         TextField(controller: _language, decoration: const InputDecoration(labelText: '語言')),
         section('模型'),
-        if (_protocol != null) DropdownButtonFormField<String>(
-          initialValue: _protocol, decoration: const InputDecoration(labelText: 'API 格式'),
-          items: const [DropdownMenuItem(value: 'responses', child: Text('Responses')), DropdownMenuItem(value: 'chat', child: Text('Chat Completions'))],
-          onChanged: (v) => setState(() => _protocol = v),
-        ),
-        TextField(controller: _model, decoration: const InputDecoration(labelText: '預設模型（聊天中也能切換）')),
-        const SizedBox(height: 8),
-        TextField(controller: _utility, decoration: const InputDecoration(
-          labelText: '記憶整理模型（選填）',
-          helperText: '填寫後會傳送對話片段與相關記憶索引，產生待審核建議，也用於對話摘要。',
-          helperMaxLines: 3,
-        )),
+        CompanionProviderFields(key: ObjectKey(_provider), api: widget.api, draft: _provider!),
         const SizedBox(height: 8),
         DropdownButtonFormField<String>(
           initialValue: _effort,
@@ -964,10 +941,6 @@ class _CompanionSettingsFormState extends State<CompanionSettingsForm> {
             value: !_disabled.contains(s.name),
             onChanged: (v) => setState(() => v == true ? _disabled.remove(s.name) : _disabled.add(s.name)),
           ),
-        section('連線'),
-        TextField(controller: _url, decoration: const InputDecoration(labelText: 'API 位址')),
-        const SizedBox(height: 8),
-        TextField(controller: _key, obscureText: true, decoration: InputDecoration(labelText: 'API key', hintText: info?.configured == true ? '已設定，留空就不變更' : '尚未設定')),
         const SizedBox(height: 24),
         FilledButton(onPressed: _saving ? null : _save, child: Text(_saving ? '儲存中…' : '儲存')),
       ],

@@ -77,6 +77,9 @@ const ClockSchema = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/);
 
 /** The built-in assistant (see docs/protocol.md "Companion"). Off until it has an API key. */
 export const CompanionSchema = z.object({
+  provider: z.enum(["custom", "den", "cpa"]).default("custom"),
+  /** Opaque bridge-only reference. Older local config files can still use apiKey. */
+  credentialRef: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   enabled: z.boolean().default(true),
   /** An OpenAI Responses-compatible endpoint, e.g. a CLIProxyAPI root or https://api.openai.com/v1. */
   baseUrl: z.string().default("https://api.openai.com/v1"),
