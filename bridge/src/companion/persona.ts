@@ -11,6 +11,33 @@ type Key = keyof typeof personaLimits;
 type Persona = CompanionConfig["persona"];
 export type PersonaPatch = Partial<Record<Key, string>>;
 
+export const directPersonaHelp = "用法：/persona 欄位 內容。欄位：name、character、vibe、emoji、personality、language、style。傳送即儲存；也可直接說「以後吐槽一點」或「把你的名字改成 Padoru」。";
+
+/** A direct command translates the paired user's literal text. A model tool
+ * call, quoted example, multi-block prompt or webpage never authorizes it. */
+export function directPersonaPatch(message: string, current: Persona): PersonaPatch | null | undefined {
+  const text = message.trim();
+  if (/^\/persona(?:\s|$)/i.test(text)) {
+    const m = /^\/persona[ \t]+([a-z]+)[ \t]+([^\r\n\u2028\u2029]+)$/i.exec(text);
+    if (!m || !Object.hasOwn(personaLimits, m[1].toLowerCase())) return null;
+    return { [m[1].toLowerCase()]: m[2] };
+  }
+  if (/[\r\n\u2028\u2029]/.test(text)) return;
+  const fields: Record<string, Key> = {
+    名字: "name", 名稱: "name", 角色: "character", 氣質: "vibe", 個性: "personality",
+    個性提示詞: "personality", 語言: "language", 招牌表情: "emoji", 說話風格: "style", 回覆風格: "style",
+  };
+  const set = /^(?:請)?把你的(名字|名稱|角色|氣質|個性提示詞|個性|語言|招牌表情|說話風格|回覆風格)改成[：: ]*([^「『“”」』<>。！？?!]+)[。！!]?$/u.exec(text);
+  if (set) return { [fields[set[1]]]: set[2] };
+  const preference = "(?:吐槽一點|(?:回答|回覆)(?:短|長|精簡|詳細)一點|說話(?:直接|溫柔|活潑)一點)";
+  const style = new RegExp(`^以後${preference}(?:[、，,]\\s*${preference}){0,2}[。！!]?$`, "u");
+  if (style.test(text)) {
+    const exact = text.replace(/[。！!]$/u, "");
+    const prior = current.style?.trim();
+    return { style: prior?.split("\n").includes(exact) ? prior : [prior, exact].filter(Boolean).join("\n") };
+  }
+}
+
 export function personaRevision(p: Persona): string {
   const values = (Object.keys(personaLimits) as Key[]).map(key => p[key] ?? "");
   return createHash("sha256").update(JSON.stringify(values)).digest("hex");

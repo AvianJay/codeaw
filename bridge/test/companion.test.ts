@@ -924,6 +924,36 @@ describe("companion agent", () => {
     })).rejects.toThrow(/角色檔案已變更/);
   });
 
+  it("uses the paired user's literal persona instruction as approval, without calling a model", async () => {
+    const gateway = new FakeGateway();
+    const { c, sessionId } = await setup(gateway, { mode: "ask", persona: { name: "舊名字", style: "先講重點", petId: "pet" } });
+    await prompt(c, sessionId, "以後吐槽一點，回答短一點");
+    await prompt(c, sessionId, "把你的名字改成阿墨");
+    await prompt(c, sessionId, "/persona emoji 📚");
+    await prompt(c, sessionId, "/persona mode full");
+    expect(gateway.turns()).toHaveLength(0);
+    expect(c.permissionSignals).toHaveLength(0);
+    const config = loadConfig(tb!.loaded.file).config.companion!;
+    expect(config.persona).toMatchObject({ name: "阿墨", style: "先講重點\n以後吐槽一點，回答短一點", emoji: "📚", petId: "pet" });
+    expect(config.mode).toBe("ask");
+    gateway.steps.push(say("早安"));
+    await prompt(c, sessionId, "早安");
+    expect(gateway.turns()[0].instructions).toContain("以後吐槽一點，回答短一點");
+  });
+
+  it("never treats a quoted or scheduled persona instruction as an approved direct edit", async () => {
+    const gateway = new FakeGateway();
+    const { c, sessionId } = await setup(gateway, { persona: { name: "保留" } });
+    gateway.steps.push(say("只是引述"), say("定時檢查"));
+    await prompt(c, sessionId, "「把你的名字改成阿墨」");
+    const sentence = "/persona name unauthorized";
+    const scheduled = await tb!.bridge.manager.startBridgeTurn(sessionId, sentence,
+      { wakeup: { label: "check", prompt: sentence, silentAllowed: true } }, { queueIfBusy: false });
+    if (scheduled.outcome === "started") await scheduled.done;
+    expect(loadConfig(tb!.loaded.file).config.companion?.persona.name).toBe("保留");
+    expect(c.permissionSignals).toHaveLength(0);
+  });
+
   it("preserves partial edits with Chat Completions and reads them in a new companion chat", async () => {
     const gateway = new FakeGateway();
     const requests: any[] = [];

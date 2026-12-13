@@ -6,7 +6,7 @@ import fs from "node:fs";
 import path from "node:path";
 import * as acp from "@agentclientprotocol/sdk";
 import type { AgentConfig, CompanionConfig } from "../config.js";
-import { personaRevision, preparePersonaPatch } from "./persona.js";
+import { directPersonaHelp, directPersonaPatch, personaRevision, preparePersonaPatch } from "./persona.js";
 import type { AgentBackend } from "../backend/backend.js";
 import type { AgentHandlers, AgentInfo, AgentStatus } from "../backend/agent-process.js";
 import { logger } from "../util/log.js";
@@ -570,6 +570,29 @@ export class CompanionBackend implements AgentBackend {
     const isHome = this.service.homeBackendId() === chat.id;
     try {
       const sessionId = extId(this.id, chat.id);
+      const paired = !wakeup && this.service.manager?.isPairedCompanionTurn(sessionId, runtime.runId);
+      const literal = blocks.length === 1 && blocks[0].type === "text" ? blocks[0].text : undefined;
+      if (paired && literal !== undefined) {
+        const before = this.service.config;
+        const direct = directPersonaPatch(literal, before.persona);
+        if (direct !== undefined) {
+          let text = directPersonaHelp;
+          if (direct && !signal.aborted) {
+            try {
+              const persona = preparePersonaPatch(direct, before.persona, before.apiKey);
+              this.service.configure({ persona, personaRevision: personaRevision(before.persona) });
+              text = "已儲存你指定的角色設定，下個回合起套用到所有夥伴聊天。";
+            } catch (error) {
+              text = (error as Error).message === "No persona changes"
+                ? "角色設定已經是這樣，不用重存。"
+                : "未儲存角色設定。請檢查欄位長度或是否有其他裝置同時編輯；請勿把金鑰寫進角色設定。";
+            }
+          }
+          if (signal.aborted) return { stopReason: "cancelled" };
+          this.emit(chat, { sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
+          return { stopReason: "end_turn" };
+        }
+      }
       const images = !wakeup && this.service.manager?.canUseImages(sessionId, runtime.runId)
         ? new ImageTurn(this.service, sessionId, runtime, signal, blocks, chat.cwd) : undefined;
       target.turn!.images = images;
@@ -608,7 +631,7 @@ export class CompanionBackend implements AgentBackend {
       chat.items.push({ type: "message", role: "user", content: this.userContent(blocks, wakeup, images) });
       this.save(chat);
       const config = this.service.config;
-      if (!wakeup && this.service.manager?.isPairedCompanionTurn(sessionId, runtime.runId)) {
+      if (paired) {
         chat.turn!.persona = config.persona;
       }
       const { entries, list, servers, errors } = await this.tools(chat, !!wakeup);
