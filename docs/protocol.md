@@ -1245,8 +1245,11 @@ do not inherit the companion memory store in their prompts. This is not OS isola
 schedules capped at 32768) budgets instructions, schemas, messages, images and
 output. The bridge estimates UTF-8 size even without usage and uses observed input
 usage only to tighten the estimate. It refits whole turns before each model call,
-keeping tool calls with results and rejecting an oversized current turn. Only an
-explicit `utilityModel` can summarize older turns against the foreground Run budget.
+keeping tool calls with results and rejecting an oversized current turn. On
+windows below 32768, if the current turn alone would not fit, the bridge may
+lower the output cap to as little as 1024 tokens. This never expands the total
+budget or admits extra history. Only an explicit `utilityModel` can summarize
+older turns against the foreground Run budget.
 If unavailable or unsuccessful, old turns stay on disk but are omitted as needed.
 
 **Memory.** `<dataDir>/companion/memory/` holds one Markdown file per fact (YAML front

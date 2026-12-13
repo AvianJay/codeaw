@@ -5,6 +5,7 @@ import YAML from "yaml";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CompanionSchema, loadConfig } from "../src/config.js";
 import { animationPixels } from "../src/companion/animation.js";
+import { fitContext } from "../src/companion/context.js";
 import { portraitPng, PortraitJobs } from "../src/companion/portraits.js";
 import { ArtInbox, creativeTools } from "../src/companion/skills.js";
 import { toolRegistry } from "../src/companion/registry.js";
@@ -245,5 +246,47 @@ describe("instruction-only companion skills", () => {
     const hidden = toolRegistry(creativeTools, [], "test-model", true);
     expect(hidden.entries.size).toBe(0);
     expect(hidden.list).toEqual([]);
+  });
+});
+
+describe("creative tools on small context windows", () => {
+  it("can still run a recipe and make a proposal in the minimum-size home chat", async () => {
+    const turns: any[] = [];
+    const { c, sessionId } = await setup(async (url, init) => {
+      if (String(url).endsWith("/models")) return Response.json({ data: [] });
+      turns.push(JSON.parse(String(init?.body)));
+      const output = [
+        { type: "function_call", call_id: "read", name: "skill_read", arguments: { id: "sprite-loop" } },
+        { type: "function_call", call_id: "draft", name: "animation_draft", arguments: { action: "working", prompt: "A small red robot" } },
+        { type: "message", role: "assistant", content: [{ type: "output_text", text: "Ready to review" }] },
+      ];
+      return Response.json({ status: "completed", output: [output[turns.length - 1]] });
+    }, { contextWindowTokens: 16384 });
+    await c.request("session/prompt", promptText(sessionId, "做一個工作動畫"));
+    expect(c.text(sessionId)).toContain("Ready to review");
+    expect(turns).toHaveLength(3);
+    expect(turns.every(turn => turn.max_output_tokens >= 1024 && turn.max_output_tokens <= 4096)).toBe(true);
+    expect(turns[2].input.map((item: any) => item.type)).toEqual([
+      "message", "function_call", "function_call_output", "function_call", "function_call_output",
+    ]);
+    expect((await c.request(rpc + "get", {})).artDrafts[0]).toMatchObject({ kind: "animation", action: "working" });
+  });
+
+  it("never trims an in-flight batch, recovers extra history or relaxes the calibrated budget", () => {
+    const items = [
+      { type: "message", role: "user", content: "last turn" },
+      { type: "message", role: "user", content: "new turn" },
+      { type: "function_call", call_id: "s", name: "skill_list", arguments: "{}" },
+      { type: "function_call_output", call_id: "s", output: "okay" },
+    ] as const;
+    const instructions = "x".repeat(24000);
+    const fit = fitContext([...items], instructions, [], 16384, 1.1);
+    expect(fit.input).toEqual(items.slice(1));
+    expect(fit.reserve).toBeGreaterThanOrEqual(1024);
+    expect(fit.reserve + Math.ceil(fit.estimated * 1.1) + 512).toBe(16384);
+    expect(() => fitContext([...items], instructions, [], 16384, 1.4)).toThrow(/budget/);
+    expect(fitContext([...items], "", [], 16384).reserve).toBe(4096);
+    expect(fitContext([...items], instructions, [], 65536).reserve).toBe(8192);
+    expect(() => fitContext([...items], "x".repeat(50000), [], 32768)).toThrow(/budget/);
   });
 });
