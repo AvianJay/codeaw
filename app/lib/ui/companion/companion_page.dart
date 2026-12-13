@@ -15,6 +15,7 @@ import 'companion_manage.dart';
 import 'companion_provider_fields.dart';
 import 'pet_motion.dart';
 import 'pet_performance.dart';
+import 'pet_pose.dart';
 import 'pet_sprite.dart';
 
 /// The companion's own screen: its main chat under a header with the animated pet.
@@ -186,6 +187,9 @@ class _CompanionHeaderState extends State<_CompanionHeader> {
         children: [
           PetPerformance(
             cues: c.motions,
+            poses: c.poses,
+            automaticPose: PetPose.forActivity(timeline),
+            allowEffects: c.client.isOnline && c.attached && !c.loading && !widget.paused,
             petId: widget.petId,
             mood: _mood,
             size: 52,

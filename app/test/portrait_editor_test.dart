@@ -354,6 +354,29 @@ void main() {
     expect(c.generated, isNull);
   });
 
+  testWidgets('new bridge preselects its first ranked suggestion without spending', (tester) async {
+    final c = await _open(tester, overrides: {'supportsImageTool': true});
+    await tester.tap(find.text('AI 生圖'));
+    await tester.pumpAndSettle();
+    final fields = find.descendant(of: find.byType(AlertDialog), matching: find.byType(TextField));
+    expect(tester.widget<TextField>(fields.first).controller!.text, 'test-image-id');
+    expect(c.generated, isNull);
+  });
+
+  testWidgets('stored image override wins over discovery without changing the chat model', (tester) async {
+    final c = await _open(tester, overrides: {'supportsImageTool': true, 'imageModel': 'custom/studio'});
+    await tester.tap(find.text('AI 生圖'));
+    await tester.pumpAndSettle();
+    final fields = find.descendant(of: find.byType(AlertDialog), matching: find.byType(TextField));
+    expect(tester.widget<TextField>(fields.first).controller!.text, 'custom/studio');
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    await _save(tester);
+    expect(c.saved!['imageModel'], 'custom/studio');
+    expect(c.saved!['model'], 'chat-test');
+    expect(c.generated, isNull);
+  });
+
   testWidgets('discovered image model IDs are editable suggestions, never auto-submitted', (tester) async {
     final c = await _open(tester);
     await tester.tap(find.text('AI 生圖'));

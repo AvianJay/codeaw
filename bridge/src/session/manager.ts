@@ -73,6 +73,7 @@ export interface ClientHandle {
 }
 
 export interface Turn {
+  freshImageTurn?: boolean;
   control?: TurnControl;
   task?: { valid(): boolean; silent: boolean };
   dispatched?: boolean;
@@ -298,6 +299,14 @@ export class SessionManager implements AgentHandlers, McpHost {
       this.followTimer = setInterval(() => void this.follow(), followMs);
       this.followTimer.unref();
     }
+  }
+
+  /** Only a paired interactive prompt, not a timer, quota continuation, child,
+   * replayed blob URI or permission delegated by another agent, can use images. */
+  canUseImages(sessionId: string, runId: string): boolean {
+    const s = this.sessions.get(sessionId);
+    return s?.meta.agentId === "companion" && s.turn?.runId === runId &&
+      s.turn.freshImageTurn === true && !s.turn.cancelled;
   }
 
   companionContext(sessionId: string, runId: string): RunContext {
@@ -938,6 +947,22 @@ export class SessionManager implements AgentHandlers, McpHost {
     if (this.store.isDeleted(sessionId) || this.deleting.has(sessionId)) return undefined;
     const s = this.sessions.get(sessionId) ?? this.fromDisk(sessionId);
     return s && { cwd: s.meta.cwd };
+  }
+
+  /** Never store a presentation override in the transcript, or present it
+   * on a different device's background tab. A lease is owned by one live run. */
+  poseCompanion(sessionId: string, runId: string, mode: string): boolean {
+    const session = this.requireLoaded(sessionId);
+    const turn = session.turn;
+    if (!runId || turn?.runId !== runId || turn.cancelled || session.meta.agentId !== "companion" ||
+        session.replaying || session.state !== "running" || this.runs.get(runId)?.kind !== "interactive") return false;
+    let sent = false;
+    for (const client of session.subscribers) {
+      if (!client.foreground || client.activeSessionId !== sessionId) continue;
+      void client.notify("_codeaw/companion/pose", { sessionId, runId, mode });
+      sent = true;
+    }
+    return sent;
   }
 
   /** A visual cue, not a log event. Reattaching or loading old pages must never replay it. */
@@ -2508,7 +2533,10 @@ export class SessionManager implements AgentHandlers, McpHost {
         this.startNext(s);
       });
     }
-    return this.runTurn(s, runId, promptId, blocks);
+    // Only a live, device-authored prompt can authorize an immediate image
+    // command. A queue, retry or fork must not inherit this authority.
+    return this.runTurn(s, runId, promptId, blocks, undefined,
+      agent.config.transport === "companion" ? { pairedPrompt: true } : undefined);
   }
 
   private runTurn(s: BridgeSession, runId: string, promptId: string, blocks: acp.ContentBlock[], delegation?: Turn["delegation"], promptMeta?: Record<string, unknown>, retryOf?: string, task?: Turn["task"]): Promise<acp.PromptResponse> {
@@ -2541,6 +2569,9 @@ export class SessionManager implements AgentHandlers, McpHost {
         if (turn.cancelled || (task && !task.valid())) result = { stopReason: "cancelled" };
         else {
           const native = agent.config.transport === "companion";
+          if (native && !delegation && !task && !retryOf && promptMeta?.pairedPrompt === true && this.runs.get(runId)?.kind === "interactive") {
+            turn.freshImageTurn = blocks.every(b => b.type !== "image" || !!b.data);
+          }
           if (!native) this.runs.consume(runId, "models");
           turn.dispatched = true;
           result = await agent.request<acp.PromptResponse>("session/prompt", { sessionId: s.meta.backendId, prompt: this.withImageData(blocks),

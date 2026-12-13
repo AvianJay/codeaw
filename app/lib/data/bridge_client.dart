@@ -385,6 +385,7 @@ class BridgeClient extends ChangeNotifier {
     switch (method) {
       case 'session/update' ||
           '_codeaw/companion/play' ||
+          '_codeaw/companion/pose' ||
           '_codeaw/event' ||
           '_codeaw/replay' ||
           '_codeaw/history/page' ||

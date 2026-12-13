@@ -147,6 +147,14 @@ class SessionController extends ChangeNotifier {
   final _motions = StreamController<List<String>>.broadcast();
   Stream<List<String>> get motions => _motions.stream;
 
+  // A temporary pose is independent of the one-shot queue. Never hydrate it
+  // from a tool result or attach it to a new turn, page or connection.
+  final _poses = StreamController<String>.broadcast();
+  Stream<String> get poses => _poses.stream;
+  void _clearPose() {
+    if (_poses.hasListener && !_poses.isClosed) _poses.add('auto');
+  }
+
   /// Set when the agent stopped a turn because its provider had no quota.
   /// The CpaController clears it by sending a continuation prompt after that
   /// provider becomes available again.
@@ -229,6 +237,7 @@ class SessionController extends ChangeNotifier {
       }
     }
     if (client.status != ConnStatus.online && attached) {
+      _clearPose();
       attached = false;
       desktopConnected = false;
       // The bridge re-sends still-open requests after we re-attach.
@@ -387,6 +396,7 @@ class SessionController extends ChangeNotifier {
 
   /// Stop receiving live updates (screen closed). The log keeps going on the bridge.
   void detach() {
+    _clearPose();
     _wantAttached = false;
     if (attached || loading) {
       client.notify('_codeaw/session/detach', {'sessionId': sessionId});
@@ -396,6 +406,16 @@ class SessionController extends ChangeNotifier {
 
   void onMessage(SessionMessage msg) {
     if (_disposed) return;
+    if (msg.method == '_codeaw/companion/pose') {
+      final mode = msg.params['mode'];
+      if (agentId == 'companion' && msg.sessionId == sessionId && attached && !loading &&
+          !_replayingFull && client.isOnline && client.isViewing(sessionId) &&
+          timeline.state == 'running' && pending.isEmpty && error == null &&
+          _activeRun != null && msg.params['runId'] == _activeRun && mode is String) {
+        _poses.add(mode);
+      }
+      return;
+    }
     if (msg.method == '_codeaw/companion/play') {
       final actions = msg.params['actions'];
       if (agentId == 'companion' && msg.sessionId == sessionId && !_replayingFull &&
@@ -416,6 +436,7 @@ class SessionController extends ChangeNotifier {
     }
     if (msg.method == '_codeaw/replay') {
       if (msg.params['mode'] == 'full') {
+        _clearPose();
         _incoming = Timeline();
         _incomingEpoch = msg.params['epoch'] as String?;
         _incomingBefore = (msg.params['before'] as num?)?.toInt();
@@ -441,7 +462,9 @@ class SessionController extends ChangeNotifier {
     }
     if (msg.method == '_codeaw/event') {
       final event = msg.params['event'] as Map?;
+      if (event?['type'] == 'error') _clearPose();
       if (event?['type'] == 'state') {
+        if (event?['state'] != 'running' || event?['runId'] != _activeRun) _clearPose();
         _activeRun = event?['state'] == 'idle' ? null : event?['runId'] as String?;
       }
       if (event?['type'] == 'error' && _isQuotaError(event?['message'])) {
@@ -644,6 +667,7 @@ class SessionController extends ChangeNotifier {
     final id = req.requestId.isEmpty
         ? '${DateTime.now().microsecondsSinceEpoch}'
         : req.requestId;
+    _clearPose();
     pending[id] = req;
     _notify();
     try {
@@ -1083,6 +1107,7 @@ class SessionController extends ChangeNotifier {
     }
     _toasts.close();
     _motions.close();
+    _poses.close();
     timeline.dispose();
     super.dispose();
   }

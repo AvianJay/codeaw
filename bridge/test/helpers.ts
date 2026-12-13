@@ -154,6 +154,7 @@ export class TestClient {
       .client({ name: "test-client" })
       .onNotification("session/update", record("session/update"))
       .onNotification("_codeaw/event", any, record("_codeaw/event"))
+      .onNotification("_codeaw/companion/pose", any, record("_codeaw/companion/pose"))
       .onNotification("_codeaw/companion/play", any, record("_codeaw/companion/play"))
       .onNotification("_codeaw/replay", any, record("_codeaw/replay"))
       .onNotification("_codeaw/history/page", any, record("_codeaw/history/page"))

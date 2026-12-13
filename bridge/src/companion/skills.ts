@@ -39,7 +39,10 @@ export function skillSummaries() {
 
 // These are editable atlas tracks. Thinking shares review cells and gaze is reserved.
 const target = z.enum(["idle", "working", "running", "runningLeft", "waving", "jumping", "failed", "waiting", "responding", "review"]);
-const motion = target.or(z.enum(["thinking", "look", "spin"]));
+// Presentation is not a turn outcome: there is deliberately no approval,
+// failure, completion, or arbitrary label in this set.
+const poses = z.enum(["thinking", "working", "coding", "reading", "searching", "writing", "testing", "review", "responding"]);
+const motion = z.enum([...new Set([...target.options, ...poses.options, "look", "spin"])]);
 type Draft = { kind: "portrait"; prompt: string } | { kind: "animation"; prompt: string; action: AnimationAction; target?: z.infer<typeof target> };
 export type ArtDraft = Draft & { id: string };
 export const artTtl = 30 * 60_000;
@@ -51,6 +54,7 @@ export interface ArtContext {
   playOnIdle?: boolean;
   propose(draft: Draft): string;
   play(actions: string[]): boolean;
+  pose(mode: string, runId: string): boolean;
 }
 
 class InvalidPrompt extends Error {}
@@ -97,7 +101,8 @@ function tool<S extends z.ZodObject>(
 ): BuiltinTool {
   const { $schema, ...parameters } = z.toJSONSchema(schema, { target: "draft-7" });
   return {
-    name, description, parameters, title: () => label, kind: name.endsWith("_draft") || name === "animation_play" ? "other" : "read",
+    name, description, parameters, title: () => label,
+    kind: name.endsWith("_draft") || name === "animation_play" || name === "animation_state" ? "other" : "read",
     async run(args, ctx) {
       if (ctx.scheduled || ctx.signal.aborted) throw new Error("Only available in an interactive turn");
       const parsed = schema.safeParse(args);
@@ -134,13 +139,17 @@ export const creativeTools: BuiltinTool[] = [
   tool("companion_state", "查看頭像狀態", "Get avatar type and image setup readiness. No files, credentials, images or prompts.",
     z.strictObject({}), (_, ctx) => {
       const { avatar, generationAvailable, frameMs, playOnIdle } = context(ctx);
-      return { avatar, generationAvailable, frameMs, playOnIdle, actions: action.options, targets: target.options, approval: "review generation and apply in chat" };
+      return { avatar, generationAvailable, frameMs, playOnIdle, actions: action.options, targets: target.options, poses: poses.options, approval: "review generation and apply in chat" };
     }),
   tool("animation_timing", "規劃八格節奏", "Plan an eight-frame loop. Returns supported frame duration and frame start times in ms.",
     z.strictObject({ durationMs: z.number().int().min(640).max(2400) }), ({ durationMs }) => {
       const frameMs = Math.round(durationMs / 8);
       return { frameMs, durationMs: 8 * frameMs, startsMs: Array.from({ length: 8 }, (_, i) => i * frameMs) };
     }),
+  tool("animation_state", "切換夥伴動作", "Choose a visual pose for this turn (up to 60s). auto resets it. No generation or settings change.",
+    z.strictObject({ mode: z.enum([...poses.options, "auto"]) }), ({ mode }, ctx) => ({
+      status: ctx.runId && context(ctx).pose(mode, ctx.runId) ? "sent_to_chat" : "no_viewer", mode,
+    })),
   tool("animation_play", "播放夥伴動作", "Play up to four actions in order now in the open companion chat. Spin is a local turn effect. No drawing or changes.",
     z.strictObject({ actions: z.array(motion).min(1).max(4) }), ({ actions }, ctx) => ({
       status: context(ctx).play(actions) ? "sent_to_chat" : "no_viewer", actions,

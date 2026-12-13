@@ -62,6 +62,8 @@ class CompanionInfo {
   bool get fast => json['fast'] == true;
   String get mode => json['mode'] as String? ?? 'ask';
   String? get utilityModel => json['utilityModel'] as String?;
+  String? get imageModel => json['imageModel'] as String?;
+  bool get supportsImageTool => json['supportsImageTool'] == true;
   Map<String, dynamic> get persona => (json['persona'] as Map?)?.cast<String, dynamic>() ?? const {};
   String get name => persona['name'] as String? ?? '喵喵';
   String get personality => persona['personality'] as String? ?? '';
@@ -349,16 +351,24 @@ class CompanionApi extends ChangeNotifier {
 
   /// Model IDs inferred by the bridge are suggestions, not capability guarantees.
   Future<List<String>> portraitModels(CompanionInfo saved) async {
-    if (saved.json['provider'] == null) return const [];
+    final preferred = <String>{if (saved.imageModel?.isNotEmpty == true) saved.imageModel!};
+    if (saved.json['provider'] == null) return preferred.toList();
     try {
       final result = await _call('models', {
         'provider': saved.json['provider'], 'baseUrl': saved.baseUrl,
       });
-      return (result['imageModels'] as List? ?? const []).whereType<String>()
-          .where((s) => s.trim().isNotEmpty && s.length <= 200).toSet().toList();
+      final suggestions = (result['imageModels'] as List? ?? const []).whereType<String>()
+          .where((s) => s.trim().isNotEmpty && s.length <= 200);
+      // New bridges rank exact provider routes centrally. Preserve the old
+      // chat card's GPT Image preference when connected to an older bridge.
+      if (!saved.supportsImageTool) {
+        preferred.addAll(suggestions.where((s) => s.split('/').last.toLowerCase().startsWith('gpt-image')));
+      }
+      preferred.addAll(suggestions);
     } catch (_) {
-      return const []; // Keep manual entry available even if /models is unavailable.
+      // A saved override still works when /models is unavailable.
     }
+    return preferred.toList();
   }
 
   Future<String> generatePortrait({

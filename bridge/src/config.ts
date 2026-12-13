@@ -96,6 +96,8 @@ export const CompanionSchema = z.object({
   dailyMemoryCalls: z.number().int().min(0).max(10000).default(20),
   /** Opt in to model-assisted summaries and memory suggestions. */
   utilityModel: z.string().optional(),
+  /** Explicit Images API override; an omitted value follows the saved provider's discovery. */
+  imageModel: z.string().trim().regex(/^[a-zA-Z0-9][a-zA-Z0-9._:+/-]{0,199}$/).optional(),
   /** Interactive permissions. Wake-ups always use a restricted tool set. */
   mode: z.enum(["full", "ask"]).default("ask"),
   persona: z.object({

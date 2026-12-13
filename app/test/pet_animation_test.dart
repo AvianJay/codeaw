@@ -230,6 +230,7 @@ void main() {
       bool reduce = false,
       bool animate = true,
       bool idleLoop = false,
+      bool hold = false,
       PetMood mood = PetMood.working,
     }) => tester.pumpWidget(
       MaterialApp(
@@ -238,7 +239,7 @@ void main() {
           child: TickerMode(
             enabled: enabled,
             child: Center(
-              child: PetSprite(preview: v3, mood: mood, animate: animate, frameMs: 100, playOnIdle: idleLoop),
+              child: PetSprite(preview: v3, mood: mood, animate: animate, holdPose: hold, frameMs: 100, playOnIdle: idleLoop),
             ),
           ),
         ),
@@ -268,6 +269,9 @@ void main() {
     expect(_source(tester), atlasCell(11, 7));
     await show(mood: PetMood.idle);
     expect(_source(tester), atlasCell(0, 0));
+    await show(mood: PetMood.thinking, hold: true);
+    await tester.pump(const Duration(milliseconds: 1320));
+    expect(_source(tester), atlasCell(8, 0));
     await show(mood: PetMood.thinking);
     await tester.pump(const Duration(milliseconds: 1320));
     expect(_source(tester), atlasCell(11, 0));

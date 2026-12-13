@@ -279,7 +279,7 @@ class _ComposerState extends State<Composer> with WidgetsBindingObserver {
         _message('無法讀取這張照片');
         return;
       }
-      final image = ClipboardImage(bytes, 'image/jpeg');
+      final image = ClipboardImage.fromBytes(bytes);
       setState(() {
         _images.add(image);
         _recentPicked[photo.id] = image;
@@ -316,7 +316,16 @@ class _ComposerState extends State<Composer> with WidgetsBindingObserver {
             );
       for (final file in files) {
         if (!current()) return;
-        final image = ClipboardImage(await file.readAsBytes(), _mimeType(file));
+        // The Android picker can resize/transcode a photo without changing
+        // its file name. Prefer the actual bytes over the original extension.
+        final bytes = await file.readAsBytes();
+        ClipboardImage image;
+        try {
+          image = ClipboardImage.fromBytes(bytes);
+        } on FormatException {
+          // Keep other formats available to chat providers that support them.
+          image = ClipboardImage(bytes, _mimeType(file));
+        }
         if (current()) setState(() => _images.add(image));
       }
     } catch (_) {
@@ -767,6 +776,10 @@ class _ComposerState extends State<Composer> with WidgetsBindingObserver {
     return KeyEventResult.ignored;
   }
 
+  bool get _hasImageCommand =>
+      c.agentId == 'companion' &&
+      c.timeline.commands.any((cmd) => cmd['name'] == 'image');
+
   List<_AttachAction?> _attachActions() {
     final images = _supportsImages;
     final mobile =
@@ -797,6 +810,16 @@ class _ComposerState extends State<Composer> with WidgetsBindingObserver {
           Icons.content_paste_rounded,
           '貼上剪貼簿圖片',
           () => _pasteImage(notifyEmpty: true),
+        ),
+      if (command && _hasImageCommand && !c.running && c.editing == null)
+        _AttachAction(
+          Icons.auto_fix_high_rounded,
+          '直接生圖',
+          () {
+            _replace(0, 0, '/image ');
+            _focus.requestFocus();
+          },
+          shortcut: '/image',
         ),
       if (images) null,
       _AttachAction(Icons.attach_file_rounded, '上傳檔案', _pickFiles),
@@ -973,6 +996,15 @@ class _ComposerState extends State<Composer> with WidgetsBindingObserver {
                       onCancel: c.submittingEdit ? null : c.cancelEdit,
                     ),
                   if (!(compact && keyboard)) ConfigBar(controller: c),
+                  if (_hasImageCommand &&
+                      RegExp(r'^/(?:image|畫圖)\s', caseSensitive: false).hasMatch(_text.text.trimLeft()))
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+                      child: Text(
+                        '送出即生圖 1 張，可能計費。附上的相片會傳給生圖服務。',
+                        style: Theme.of(context).textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
+                      ),
+                    ),
                   if (_readingImages > 0 && _fileUpload == null)
                     const LinearProgressIndicator(),
                   if (_fileUpload case final progress?)

@@ -475,7 +475,7 @@ class _GeneratePortraitState extends State<_GeneratePortrait> {
   @override
   void initState() {
     super.initState();
-    _model.text = widget.initialModel ?? '';
+    _model.text = widget.initialModel ?? widget.saved.imageModel ?? '';
     _prompt.text = widget.suggestion?.prompt ?? '';
     if (_actions.containsKey(widget.suggestion?.action)) _action = widget.suggestion!.action;
     _preserve = widget.base != null;
@@ -489,7 +489,9 @@ class _GeneratePortraitState extends State<_GeneratePortrait> {
         if (mounted && models.isNotEmpty) {
           setState(() {
             _suggestions = models;
-            if (_chat && _model.text.isEmpty && !widget.generate) _model.text = models.first;
+            if ((_chat || widget.saved.supportsImageTool) && _model.text.isEmpty && !widget.generate) {
+              _model.text = models.first;
+            }
           });
         }
       }),

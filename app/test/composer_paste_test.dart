@@ -156,6 +156,7 @@ Future<({SessionController controller, _Client client})> _show(
   WidgetTester tester,
   _Clipboard clipboard, {
   bool images = true,
+  bool companionImageCommand = false,
   Future<List<XFile>> Function()? pickFiles,
   ThemeData? theme,
 }) async {
@@ -163,7 +164,11 @@ Future<({SessionController controller, _Client client})> _show(
   tester.view.devicePixelRatio = 1;
   addTearDown(tester.view.reset);
   final client = _Client(images: images);
-  final controller = SessionController(client, 'codex:one');
+  final controller = SessionController(client, companionImageCommand ? 'companion:one' : 'codex:one');
+  if (companionImageCommand) {
+    client.agents = [AgentInfo(id: 'companion', name: 'Companion', status: 'ready', image: true)];
+    controller.timeline.commands = [{'name': 'image', 'input': {'hint': '圖片描述'}}];
+  }
   addTearDown(() {
     controller.dispose();
     client.dispose();
@@ -248,6 +253,35 @@ void main() {
       }),
     );
   }
+
+  testWidgets(
+    'paired mobile composer discloses the cost and passes /image plus photo bytes together',
+    (tester) async {
+      final clipboard = _Clipboard()
+        ..result = Future.value(ImagePaste(images: [ClipboardImage.fromBytes(_png)]));
+      final h = await _show(tester, clipboard, companionImageCommand: true);
+      await tester.tap(find.byTooltip('附加'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('直接生圖'));
+      await tester.pumpAndSettle();
+      expect(tester.widget<TextField>(_input).controller!.text, '/image ');
+      expect(find.textContaining('可能計費'), findsOneWidget);
+      await tester.enterText(_input, '/image 換成藍色背景');
+      await tester.tap(find.byTooltip('附加'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('貼上剪貼簿圖片'));
+      await tester.pumpAndSettle();
+      expect(h.client.prompts, isEmpty);
+      await tester.tap(find.byTooltip('送出'));
+      await tester.pumpAndSettle();
+      expect(h.client.prompts.single['prompt'], [
+        {'type': 'text', 'text': '/image 換成藍色背景'},
+        {'type': 'image', 'mimeType': 'image/png', 'data': base64Encode(_png)},
+      ]);
+      expect(tester.takeException(), isNull);
+    },
+    variant: TargetPlatformVariant({TargetPlatform.android}),
+  );
 
   testWidgets('ordinary paste replaces only selected text and supports undo', (
     tester,

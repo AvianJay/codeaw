@@ -30,6 +30,7 @@ class PetSprite extends StatefulWidget {
     this.onTap,
     this.animate = true,
     this.performing = false,
+    this.holdPose = false,
     this.controls = false,
     this.frameMs,
     this.onFrameMsChanged,
@@ -39,6 +40,7 @@ class PetSprite extends StatefulWidget {
 
   final bool animate;
   final bool performing;
+  final bool holdPose;
   final String? petId;
   final Uint8List? preview;
   final PetMood mood;
@@ -109,7 +111,7 @@ class _PetSpriteState extends State<PetSprite> with WidgetsBindingObserver {
     super.didUpdateWidget(old);
     if (old.petId != widget.petId || old.preview != widget.preview) {
       _load();
-    } else if (old.mood != widget.mood || old.animate != widget.animate) {
+    } else if (old.mood != widget.mood || old.animate != widget.animate || old.holdPose != widget.holdPose) {
       _start(widget.mood);
     } else if (old.playOnIdle != widget.playOnIdle && _playing == PetMood.idle) {
       _start(_playing);
@@ -203,7 +205,7 @@ class _PetSpriteState extends State<PetSprite> with WidgetsBindingObserver {
         if (_index == 0 && !widget.controls && !widget.performing) {
           if (_playing.once) {
             _playing = PetMood.idle;
-          } else if (version == 3 && (_playing == PetMood.thinking || _playing == PetMood.running)) {
+          } else if (!widget.holdPose && version == 3 && (_playing == PetMood.thinking || _playing == PetMood.running)) {
             // Show the user-drawn work cycle even on long inference-only turns.
             _playing = PetMood.working;
           }

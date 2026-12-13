@@ -16,6 +16,9 @@ import { fitContext, estimateTokens } from "./context.js";
 import { compactionPrompt, memoryExtractionPrompt, SILENT, systemPrompt } from "./prompt.js";
 import { builtinTools, clip, type BuiltinTool, type ToolContext, type ToolOutput } from "./tools.js";
 import { supportsWebSearch, toolRegistry, unavailableScripts, type ToolDescriptor, type ToolEntry } from "./registry.js";
+import { handleImageSourcesCommand } from "./image-sources.js";
+import { ImageTurn, type PreparedImage } from "./image-tool.js";
+import { imageEndpoint } from "./portraits.js";
 import type { CompanionService } from "./service.js";
 
 const log = logger("companion");
@@ -48,7 +51,7 @@ interface Chat extends SavedChat {
   /** The chat's own servers from session/new or resume (the bridge's codeaw server). Never saved. */
   servers: McpServerDef[];
   /** `hold`: updates kept back while a check-in may still turn out silent. */
-  turn?: { runtime: RunContext; abort: AbortController; hold?: acp.SessionUpdate[] };
+  turn?: { runtime: RunContext; abort: AbortController; images?: ImageTurn; hold?: acp.SessionUpdate[] };
   allowAlways: Set<string>;
   observed?: ToolDescriptor[];
 }
@@ -184,6 +187,10 @@ export class CompanionBackend implements AgentBackend {
   }
 
   private async setup(chat: Chat): Promise<acp.NewSessionResponse> {
+    this.update(chat, { sessionUpdate: "available_commands_update", availableCommands: imageEndpoint(this.service.config) ? [
+      { name: "image", description: "直接生圖 1 張（可能計費）；附上的相片會傳給生圖服務，不經聊天模型", input: { hint: "圖片描述，可搭配 1 至 4 張相片" } },
+      { name: "image-sources", description: "查看或設定本聊天允許使用的參考圖來源", input: { hint: "list、allow、remove、clear" } },
+    ] : [] });
     return { sessionId: chat.id, configOptions: await this.configOptions(chat), modes: this.modes(chat) };
   }
 
@@ -272,17 +279,21 @@ export class CompanionBackend implements AgentBackend {
     for (const update of held) this.update(chat, update);
   }
 
-  private userContent(blocks: acp.ContentBlock[], wakeup?: WakeupMeta): InputContent[] {
+  private userContent(blocks: acp.ContentBlock[], wakeup?: WakeupMeta, images?: ImageTurn): InputContent[] {
     const content: InputContent[] = [];
     if (wakeup) {
       content.push({ type: "input_text", text: `[Wake-up: ${wakeup.label ?? "schedule"}]\n${wakeup.prompt ?? textOf(blocks)}` +
         (wakeup.silentAllowed ? `\n(You may stay silent: if nothing is worth the user's attention now, reply exactly ${SILENT}.)` : "") });
       return content;
     }
+    let index = 0;
     for (const b of blocks as any[]) {
       if (b.type === "text" && b.text) content.push({ type: "input_text", text: b.text });
-      else if (b.type === "image" && b.data) content.push({ type: "input_image", image_url: `data:${b.mimeType || "image/png"};base64,${b.data}` });
-      else if (b.type === "resource_link") {
+      else if (b.type === "image" && b.data) {
+        const ref = images?.handles[index++];
+        if (ref) content.push({ type: "input_text", text: "[image_create reference for this user turn: " + ref + "]" });
+        content.push({ type: "input_image", image_url: `data:${b.mimeType || "image/png"};base64,${b.data}` });
+      } else if (b.type === "resource_link") {
         const file = typeof b.uri === "string" && b.uri.startsWith("file:") ? decodeURIComponent(b.uri.replace(/^file:\/\/\/?/, "").replace(/^([A-Za-z]:)/, "$1")) : b.uri;
         content.push({ type: "input_text", text: `[Attached file: ${b.name ?? ""} at ${file}${b.size ? `, ${b.size} bytes` : ""}]` });
       } else if (b.type === "resource" && b.resource) {
@@ -360,7 +371,8 @@ export class CompanionBackend implements AgentBackend {
     }
     const wanted = [...defs.values()].filter((d) => !disabled.has(d.name));
     const { connections, errors } = wakeup ? { connections: [], errors: [] } : await this.service.hub.connect(wanted);
-    const { entries, list, collisions } = toolRegistry(this.builtins, connections, chat.model, wakeup, cfg.protocol === "responses");
+    const native = chat.turn?.images && imageEndpoint(cfg) ? this.builtins : this.builtins.filter(tool => tool.name !== "image_create");
+    const { entries, list, collisions } = toolRegistry(native, connections, chat.model, wakeup, cfg.protocol === "responses");
     if (collisions.size) errors.push(`Excluded ${collisions.size} ambiguous MCP tool names`);
     if (!wakeup) chat.observed = [...entries.values()].filter(e => e.source === "mcp").map(e => e.descriptor);
     const servers = connections.map(conn => ({ name: conn.def.name, tools: conn.tools.length,
@@ -412,14 +424,26 @@ export class CompanionBackend implements AgentBackend {
     return content;
   }
 
-  private async runTool(chat: Chat, call: { callId: string; name: string; arguments: string }, entries: Map<string, ToolEntry>, signal: AbortSignal, written: Set<string>): Promise<InputItem> {
+  private async runTool(chat: Chat, call: { callId: string; name: string; arguments: string }, entries: Map<string, ToolEntry>, signal: AbortSignal, written: Set<string>, directImage = false): Promise<InputItem> {
     const toolCallId = call.callId || "t_" + crypto.randomBytes(5).toString("hex");
     let args: any = {};
     let parseError: string | undefined;
     try { args = call.arguments ? JSON.parse(call.arguments) : {}; } catch (error) { parseError = `Invalid JSON arguments: ${(error as Error).message}`; }
     const entry = entries.get(call.name);
     if (!args || typeof args !== "object" || Array.isArray(args)) { parseError = "Arguments must be an object"; args = {}; }
+    let image: PreparedImage | undefined;
+    if (entry?.descriptor.id === "native:image_create") {
+      try {
+        if (!chat.turn?.images) throw new Error("生圖只接受本人即時傳送的文字和新附相片。");
+        image = await chat.turn.images.prepare(args);
+      } catch (error) {
+        // Do not put invalid paths, secrets, bytes or arbitrary fields in the event log.
+        args = {};
+        parseError = (error as Error).message;
+      }
+    }
     const shown = this.display(entry, call.name, args, chat);
+    if (image) shown.title = image.title;
     if (entry?.descriptor.id === "bridge:show_files") shown.title = "Publish files to paired devices · show_files";
     this.emit(chat, { sessionUpdate: "tool_call", toolCallId, ...shown, status: "pending", rawInput: args,
       ...(entry && { _meta: { codeaw: { effects: entry.descriptor.effects, capability: entry.descriptor.capability } } }) });
@@ -450,7 +474,7 @@ export class CompanionBackend implements AgentBackend {
         };
         operation = runtime.prepare(toolCallId, descriptor.id, [descriptor.version, args], target);
       }
-      if (!await this.approve(chat, toolCallId, entry, shown, args, signal, operation?.id)) return finish({ text: "The user declined this action.", isError: true });
+      if (!(directImage && image) && !await this.approve(chat, toolCallId, entry, shown, args, signal, operation?.id)) return finish({ text: "The user declined this action.", isError: true });
       if (signal.aborted) return finish({ text: "Cancelled", isError: true });
       if (!this.service.enabled || !this.service.config.apiKey || (entry.source === "mcp" && (!entry.conn.alive || this.service.config.disabledMcpServers.includes(entry.server) ||
         (entry.conn.def.source === "claude" && !this.service.config.importClaudeMcp)))) {
@@ -461,7 +485,7 @@ export class CompanionBackend implements AgentBackend {
       if (entry.source === "builtin") {
         const ctx: ToolContext = {
           cwd: chat.cwd, filePath: this.service.filePaths(chat.cwd), runId: runtime.runId, sessionId: extId(this.id, chat.id), signal, scheduled: chat.transient, memory: this.service.memory, scheduler: this.service.scheduler,
-          homeSessionId: this.service.homeSessionId(),
+          homeSessionId: this.service.homeSessionId(), createImage: image?.run,
           art: chat.transient ? undefined : this.service.artContext(extId(this.id, chat.id)),
           progress: (text) => this.emit(chat, { sessionUpdate: "tool_call_update", toolCallId, content: [{ type: "content", content: { type: "text", text: "```\n" + clip(text.trim(), 8000) + "\n```" } }] }),
         };
@@ -514,13 +538,43 @@ export class CompanionBackend implements AgentBackend {
     let blocked = false;
     const isHome = this.service.homeBackendId() === chat.id;
     try {
+      const sessionId = extId(this.id, chat.id);
+      const images = !wakeup && this.service.manager?.canUseImages(sessionId, runtime.runId)
+        ? new ImageTurn(this.service, sessionId, runtime, signal, blocks, chat.cwd) : undefined;
+      target.turn!.images = images;
+      // Parse only the paired user's actual command, never model text, tool
+      // arguments, file contents or a second block obtained via an @mention.
+      if (!wakeup && /^\/image-sources(?:\s|$)/i.test(textOf(blocks))) {
+        const help = "請直接傳送 /image-sources，不支援排隊、引述或夾帶附件。";
+        const text = images && blocks.length === 1 && blocks[0].type === "text"
+          ? handleImageSourcesCommand(blocks[0].text.trim(), { service: this.service, sessionId, runId: runtime.runId,
+              cwd: chat.cwd, signal }) ?? help : help;
+        this.emit(chat, { sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
+        return { stopReason: "end_turn" };
+      }
+      const command = !wakeup && /^\/(?:image|畫圖)(?:\s|$)/i.exec(textOf(blocks));
+      if (command) {
+        const prompt = textOf(blocks).slice(command[0].length).trim();
+        let text = "用法：/image 圖片描述。送出即產生一張圖片，可能計費；可附 1 至 4 張相片作為參考。";
+        if (!images) text = "僅接受本人即時傳送的文字和新附相片，請重新附上圖片。";
+        else if (prompt && blocks.filter(b => b.type === "text").length === 1) {
+          runtime.beforeTools(1);
+          const { entries } = toolRegistry(this.builtins, [], chat.model, false);
+          const output = await this.runTool(chat, { name: "image_create", callId: "img_" + crypto.randomUUID(),
+            arguments: JSON.stringify({ prompt, references: images.handles }) }, entries, signal, written, true);
+          if (output.type === "function_call_output" && typeof output.output === "string") text = output.output;
+        }
+        if (signal.aborted) return { stopReason: "cancelled" };
+        this.emit(chat, { sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
+        return { stopReason: "end_turn" };
+      }
       if (!chat.titled) {
         chat.titled = true;
         const title = isHome ? this.service.config.persona.name : textOf(blocks).replace(/\s+/g, " ").slice(0, 60);
         if (title) this.update(chat, { sessionUpdate: "session_info_update", title });
       }
       this.pruneImages(chat);
-      chat.items.push({ type: "message", role: "user", content: this.userContent(blocks, wakeup) });
+      chat.items.push({ type: "message", role: "user", content: this.userContent(blocks, wakeup, images) });
       this.save(chat);
       const { entries, list, servers, errors } = await this.tools(chat, !!wakeup);
       const canDelegate = [...entries.values()].some(e => e.descriptor.id === "bridge:create_conversation");

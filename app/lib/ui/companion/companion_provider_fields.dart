@@ -18,6 +18,7 @@ class CompanionProviderDraft {
     }
     model.text = saved.model;
     utility.text = saved.utilityModel ?? '';
+    image.text = saved.imageModel ?? '';
     ready = saved.configured;
   }
 
@@ -27,6 +28,7 @@ class CompanionProviderDraft {
   final apiKey = TextEditingController();
   final model = TextEditingController();
   final utility = TextEditingController();
+  final image = TextEditingController();
   late String provider;
   String? protocol;
   bool ready = false;
@@ -69,6 +71,10 @@ class CompanionProviderDraft {
       ...endpoint,
       'protocol': ?protocol,
       'model': model.text.trim(),
+      if (saved.supportsImageTool && !firstRun)
+        'imageModel': provider == 'den' || image.text.trim().isEmpty
+            ? null
+            : image.text.trim(),
       if (!firstRun)
         'utilityModel': utility.text.trim().isEmpty
             ? null
@@ -77,7 +83,7 @@ class CompanionProviderDraft {
   }
 
   void dispose() {
-    for (final controller in [url, apiKey, model, utility]) {
+    for (final controller in [url, apiKey, model, utility, image]) {
       controller.dispose();
     }
   }
@@ -103,6 +109,8 @@ class _ProviderFieldsState extends State<CompanionProviderFields>
   final _keyFocus = FocusNode();
   final _modelFocus = FocusNode();
   final _utilityFocus = FocusNode();
+  final _imageFocus = FocusNode();
+  List<String> _imageModels = [];
   List<String> _models = [];
   int _revision = 0;
   bool _editedModel = false;
@@ -123,6 +131,7 @@ class _ProviderFieldsState extends State<CompanionProviderFields>
   void dispose() {
     _keyFocus.dispose();
     _utilityFocus.dispose();
+    _imageFocus.dispose();
     _modelFocus.dispose();
     _admin.dispose();
     super.dispose();
@@ -141,6 +150,10 @@ class _ProviderFieldsState extends State<CompanionProviderFields>
     _revision++;
     d.discovering = false;
     _models = [];
+    _imageModels = [];
+    d.image.text = d.matchesSaved && d.apiKey.text.isEmpty
+        ? d.saved.imageModel ?? ''
+        : '';
     _message = null;
     if (address) {
       // Never forward even an unsaved key to a different address.
@@ -175,6 +188,9 @@ class _ProviderFieldsState extends State<CompanionProviderFields>
 
   void _accept(Map<String, dynamic> result) {
     _models = (result['models'] as List).whereType<String>().toList();
+    _imageModels = (result['imageModels'] as List? ?? const [])
+        .whereType<String>()
+        .toList();
     _message = result['offline'] == true
         ? '無法更新，暫時使用此端點上次取得的清單。'
         : _models.isEmpty
@@ -283,7 +299,8 @@ class _ProviderFieldsState extends State<CompanionProviderFields>
           'id': 'model',
           'currentValue': field.text.trim(),
           'options': [
-            for (final id in _models) {'value': id},
+            for (final id in field == d.image ? _imageModels : _models)
+              {'value': id},
           ],
         }),
         custom: () => Navigator.pop(ctx, ''),
@@ -468,6 +485,29 @@ class _ProviderFieldsState extends State<CompanionProviderFields>
           if (!d.firstRun) ...[
             const SizedBox(height: 8),
             _modelField(utility: true),
+            if (d.saved.supportsImageTool && !den) ...[
+              const SizedBox(height: 8),
+              TextField(
+                controller: d.image,
+                focusNode: _imageFocus,
+                autocorrect: false,
+                enableSuggestions: false,
+                decoration: InputDecoration(
+                  labelText: '生圖模型（留空自動選擇）',
+                  hintText: '例如 gpt-image-2.6',
+                  helperText:
+                      '優先使用服務列出的 gpt-image-2.6。聊天輸入 /image 描述 即直接生圖 1 張，可能計費；附上的相片會送至此服務。',
+                  helperMaxLines: 4,
+                  suffixIcon: _imageModels.isEmpty
+                      ? null
+                      : IconButton(
+                          tooltip: '選擇預設生圖模型',
+                          onPressed: () => _choose(d.image, _imageFocus),
+                          icon: const Icon(Icons.manage_search_rounded),
+                        ),
+                ),
+              ),
+            ],
           ],
         ],
       ),

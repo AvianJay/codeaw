@@ -76,14 +76,7 @@ class _CompanionArtCardState extends State<CompanionArtCard> {
       if (!mounted || !identical(_api, api)) return;
       setState(() {
         _saved = saved;
-        _model =
-            models
-                .where(
-                  (m) =>
-                      m.split('/').last.toLowerCase().startsWith('gpt-image'),
-                )
-                .firstOrNull ??
-            models.firstOrNull;
+        _model = models.firstOrNull;
       });
     } catch (_) {
       if (mounted && identical(_api, api)) setState(() => _failed = true);

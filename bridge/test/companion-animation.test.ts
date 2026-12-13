@@ -230,8 +230,43 @@ describe("companion animation editor", () => {
 });
 
 describe("instruction-only companion skills", () => {
+  it("limits animation_state to the current run's foreground viewers without replay or spend", async () => {
+    const modes = [{ mode: "completed" }, { mode: "coding", approved: true }, { mode: "coding" }, { mode: "auto" }];
+    const calls: any[] = [];
+    const { server, c, sessionId } = await setup(async (url, init) => {
+      if (String(url).endsWith("/models")) return Response.json({ data: [] });
+      if (String(url).includes("/images/")) throw new Error("Unexpected image generation");
+      const input = JSON.parse(String(init?.body));
+      const args = modes[calls.length];
+      calls.push(input);
+      return Response.json({ status: "completed", output: [args
+        ? { type: "function_call", name: "animation_state", call_id: "m" + calls.length, arguments: args }
+        : { type: "message", role: "assistant", content: [{ type: "output_text", text: "Done." }] }] });
+    }, { mode: "ask" });
+    const other = await TestClient.connect(server.url, server.tokenFor("paused-tablet"));
+    const poses = (viewer: TestClient) => viewer.received.filter(r => r.method === rpc + "pose").map(r => r.params);
+    try {
+      await other.request("session/load", { sessionId, cwd: "", mcpServers: [] });
+      await other.notify("_codeaw/client/state", { foreground: false, activeSessionId: sessionId });
+      await other.request(rpc + "get", {}); // Flush notification on the second socket.
+      await c.notify("_codeaw/client/state", { foreground: true, activeSessionId: sessionId });
+      await c.request("session/prompt", promptText(sessionId, "Code then release your pose"));
+      expect(calls).toHaveLength(modes.length + 1);
+      const outputs = calls.at(-1).input.filter((i: any) => i.type === "function_call_output").map((i: any) => i.output);
+      expect(outputs.slice(0, 2).every((s: string) => s.startsWith("Error:"))).toBe(true);
+      expect(JSON.parse(outputs[2])).toEqual({ mode: "coding", status: "sent_to_chat" });
+      const runId = c.events(sessionId, "state").find(p => p.event.state === "running")?.event.runId;
+      expect(runId).toEqual(expect.any(String));
+      expect(poses(c)).toEqual([{ sessionId, runId, mode: "coding" }, { sessionId, runId, mode: "auto" }]);
+      expect(poses(other)).toEqual([]);
+      expect(c.permissionSignals).toHaveLength(0);
+      await c.request("session/load", { sessionId, cwd: "", mcpServers: [] });
+      expect(poses(c)).toHaveLength(2);
+    } finally { other.close(); }
+  });
+
   it("sends ephemeral in-chat playback without spending, prompting or replaying it after reattach", async () => {
-    const actions = ["waving", "spin", "jumping"];
+    const actions = ["waving", "spin", "jumping", "coding"];
     const inputs = [
       { actions: [] }, { actions: ["url"] }, { actions: Array(5).fill("spin") },
       { actions, approved: true }, { actions },
@@ -263,7 +298,7 @@ describe("instruction-only companion skills", () => {
     const actions = [
       ["skill_read", { id: "../../other" }], ["skill_read", { id: "sprite-loop", command: "other" }],
       ["animation_draft", { action: "spin", prompt: "robot", approved: true }], ["drawing_draft", { prompt: "https://private.test" }],
-      ["companion_state", {}], ["drawing_draft", { prompt: "Tiny red car" }],
+      ["companion_state", {}], ["drawing_draft", { prompt: "Tiny red car" }], ["animation_state", { mode: "testing" }],
     ] as const;
     const { c, sessionId } = await setup(async (url, init) => {
       if (String(url).endsWith("/models")) return Response.json({ data: [] });
@@ -277,7 +312,10 @@ describe("instruction-only companion skills", () => {
     await c.request("session/prompt", promptText(sessionId, "Draw a car"));
     const messages = turns.at(-1).messages.filter((m: any) => m.role === "tool");
     expect(messages.slice(0, 4).every((m: any) => m.content.startsWith("Error:"))).toBe(true);
-    expect(JSON.parse(messages[4].content)).toMatchObject({ generationAvailable: false });
+    expect(JSON.parse(messages[4].content)).toMatchObject({
+      generationAvailable: false, poses: expect.arrayContaining(["thinking", "working", "coding"]),
+    });
+    expect(JSON.parse(messages[6].content)).toEqual({ mode: "testing", status: "no_viewer" });
     expect(JSON.parse(messages[5].content)).toMatchObject({ status: "prompt_only" });
     expect((await c.request(rpc + "get", {})).artDrafts).toEqual([{ id: expect.any(String), kind: "portrait", prompt: "Tiny red car" }]);
     await expect(c.request(rpc + "animation/generate", request)).rejects.toThrow();

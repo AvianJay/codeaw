@@ -15,6 +15,7 @@ import { readJson, writeFileAtomic } from "../util/paths.js";
 import { COMPANION_AGENT_ID, CompanionBackend, chatModel } from "./backend.js";
 import { ProviderCredentials } from "./providers.js";
 import { ResponsesClient } from "./llm.js";
+import { imageChoices } from "./image-tool.js";
 import { imageEndpoint, isAnimation, isPortrait, portraitFile, withPortrait } from "./portraits.js";
 import type { AnimationPlayback } from "./animation.js";
 import { ArtInbox, artTtl, skillSummaries, type ArtContext, type ArtDraft } from "./skills.js";
@@ -40,7 +41,7 @@ Otherwise stay silent.`;
 
 /** Suggestions only: advertised IDs don't prove image-generation support. */
 function modelChoices(ids: string[]) {
-  return { models: ids.filter(chatModel), imageModels: ids.filter(id => /image|dall[-_]?e|imagen|flux(?:[.-]|$)/i.test(id.split("/").at(-1)!)) };
+  return { models: ids.filter(chatModel), imageModels: imageChoices(ids) };
 }
 
 export interface CompanionPet { id: string; displayName: string; description: string; mimeType: string; size: number }
@@ -59,6 +60,8 @@ export interface CompanionInfo {
   effort: string;
   fast: boolean;
   utilityModel?: string;
+  supportsImageTool: boolean;
+  imageModel?: string;
   mode: "full" | "ask";
   persona: CompanionConfig["persona"];
   supportsPortraits: boolean;
@@ -145,8 +148,12 @@ export class CompanionService {
 
   catalog() {
     const home = this.backend?.homeTools();
-    return { tools: toolCatalog(builtinTools(this.fetchImpl), home?.model ?? this.config.model,
-      this.enabled && !!this.config.apiKey, home?.observed, this.config.protocol === "responses"), discovered: !!home?.observed };
+    const config = this.config;
+    const tools = toolCatalog(builtinTools(this.fetchImpl), home?.model ?? config.model,
+      this.enabled && !!config.apiKey, home?.observed, config.protocol === "responses");
+    const images = tools.find(tool => tool.id === "native:image_create");
+    if (images && !imageEndpoint(config)) Object.assign(images, { available: false, reason: "setup" });
+    return { tools, discovered: !!home?.observed };
   }
 
   filePaths(cwd: string) { return companionPaths(this.loaded, cwd); }
@@ -324,6 +331,7 @@ export class CompanionService {
       generationAvailable: this.enabled && !c.paused && !!imageEndpoint(c),
       ...(isAnimation(pet) && c.animationFrameMs && { frameMs: c.animationFrameMs, playOnIdle: !!c.animationPlayOnIdle }),
       play: actions => this.manager?.playCompanionAnimation(sessionId, actions) ?? false,
+      pose: (mode, runId) => !c.paused && (this.manager?.poseCompanion(sessionId, runId, mode) ?? false),
       propose: draft => {
         const id = this.artInbox.propose(draft, c.apiKey, sessionId);
         this.manager?.showCard(sessionId, {
@@ -341,6 +349,7 @@ export class CompanionService {
       enabled: !!this.loaded.config.companion?.enabled, configured: !!c.apiKey, agentId: COMPANION_AGENT_ID, homeSessionId: this.homeSessionId(),
       provider: c.provider,
       paused: c.paused, protocol: c.protocol, baseUrl: c.baseUrl, model: c.model, effort: c.effort, fast: c.fast, ...(c.utilityModel ? { utilityModel: c.utilityModel } : {}), mode: c.mode,
+      supportsImageTool: true, ...(c.imageModel && { imageModel: c.imageModel }),
       supportsPortraits: true, supportsAnimations: true,
       ...(isAnimation(c.persona.petId) && c.animationFrameMs && {
         animationFrameMs: c.animationFrameMs, ...(c.animationPlayOnIdle && { animationPlayOnIdle: true }),
@@ -416,11 +425,18 @@ export class CompanionService {
   }
 
   private applySettings(patch: Record<string, any>, playback?: AnimationPlayback | null): CompanionInfo {
-    const allowed = ["enabled", "provider", "protocol", "paused", "baseUrl", "apiKey", "model", "effort", "fast", "utilityModel", "mode", "persona", "briefing", "checkins", "quietHours", "importClaudeMcp", "disabledMcpServers"];
+    const allowed = ["enabled", "provider", "protocol", "paused", "baseUrl", "apiKey", "model", "effort", "fast", "utilityModel", "imageModel", "mode", "persona", "briefing", "checkins", "quietHours", "importClaudeMcp", "disabledMcpServers"];
     const original = fs.readFileSync(this.loaded.file, "utf8");
     const doc = YAML.parseDocument(original);
     if (doc.errors.length) throw new Error("The bridge config contains invalid YAML");
     if (!doc.has("companion")) doc.set("companion", doc.createNode({ enabled: true }));
+    if (typeof patch.imageModel === "string" && ([this.config.apiKey, patch.apiKey].some(key =>
+        typeof key === "string" && key.length >= 8 && patch.imageModel.includes(key)) ||
+        /(?:^|\/)(?:sk-|codeaw_|tako_)[\w-]{8,}/i.test(patch.imageModel))) {
+      throw new Error("請填入生圖模型 ID，不要輸入金鑰。");
+    }
+    if (!("imageModel" in patch) && (("provider" in patch && patch.provider !== this.config.provider) ||
+        ("baseUrl" in patch && patch.baseUrl !== this.config.baseUrl))) doc.deleteIn(["companion", "imageModel"]);
     for (const [key, value] of Object.entries(patch ?? {})) {
       if (!allowed.includes(key)) throw new Error(`Unknown companion setting ${key}`);
       if (key === "apiKey") {
