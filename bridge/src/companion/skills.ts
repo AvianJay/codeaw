@@ -44,6 +44,7 @@ export interface ArtContext {
   avatar: "default" | "portrait" | "animation" | "codex";
   generationAvailable: boolean;
   frameMs?: number;
+  playOnIdle?: boolean;
   propose(draft: Draft): string;
 }
 
@@ -117,8 +118,8 @@ export const creativeTools: BuiltinTool[] = [
     })),
   tool("companion_state", "查看頭像狀態", "Get avatar type and image setup readiness. No files, credentials, images or prompts.",
     z.strictObject({}), (_, ctx) => {
-      const { avatar, generationAvailable, frameMs } = context(ctx);
-      return { avatar, generationAvailable, frameMs, actions: action.options, approval: "review generation and save separately" };
+      const { avatar, generationAvailable, frameMs, playOnIdle } = context(ctx);
+      return { avatar, generationAvailable, frameMs, playOnIdle, actions: action.options, approval: "review generation and save separately" };
     }),
   tool("animation_timing", "規劃八格節奏", "Plan an eight-frame loop. Returns supported frame duration and frame start times in ms.",
     z.strictObject({ durationMs: z.number().int().min(640).max(2400) }), ({ durationMs }) => {

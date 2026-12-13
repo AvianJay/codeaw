@@ -4,7 +4,7 @@ import path from "node:path";
 import { crc32, deflateSync } from "node:zlib";
 import type { CompanionConfig } from "../config.js";
 import { apiBase } from "./llm.js";
-import { animationPixels, animationRequest, checkFrameImage, framePrompt, type AnimationAction } from "./animation.js";
+import { animationPixels, animationRequest, checkFrameImage, framePrompt, type AnimationAction, type AnimationPlayback } from "./animation.js";
 
 // Reserved IDs are content-addressed so a client never mistakes a cached old portrait for its replacement.
 const PORTRAIT_ID = /^codeaw-portrait-[0-9a-f]{64}$/;
@@ -76,7 +76,7 @@ export function portraitFile(root: string, id: string): string | undefined {
 /** Swap only after config validation and persistence. Keep the previous picture on any failed save. */
 export function withPortrait<T extends { persona: { petId?: string } }>(
   root: string, previous: string | undefined, settings: Record<string, any>,
-  apply: (patch: Record<string, any>, frameMs?: number | null) => T,
+  apply: (patch: Record<string, any>, playback?: AnimationPlayback | null) => T,
 ): T {
   const { portrait, animation, replaceAnimationId, ...patch } = settings;
   const replacing = portrait !== undefined || animation !== undefined || patch.persona === null ||
@@ -109,7 +109,7 @@ export function withPortrait<T extends { persona: { petId?: string } }>(
   }
   let result: T;
   try {
-    result = apply(patch, sheet ? sheet.frameMs : replacing ? null : undefined);
+    result = apply(patch, sheet ? sheet.playback : replacing ? null : undefined);
   } catch (error) {
     if (created && previous !== patch.persona?.petId) {
       try { fs.unlinkSync(created); } catch { /* avoid masking a config error */ }

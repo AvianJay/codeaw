@@ -1319,7 +1319,7 @@ image, not an animation grid. Saving another pet or setting `persona.petId`
 to null removes the previous portrait. No original file or metadata is uploaded.
 
 When `get` advertises `supportsAnimations: true`, `configure` accepts
-`settings.animation: {approved: true, version, width, height, rgba, frameMs?}`
+`settings.animation: {approved: true, version, width, height, rgba, frameMs?, playOnIdle?}`
 **instead of** `settings.portrait`. The user must preview and explicitly save
 the edited or imported sheet. `rgba` is canonical base64 of unpremultiplied
 RGBA8 rows, not the original image file. All supported layouts are 8 columns
@@ -1332,9 +1332,12 @@ of 192×208 cells; widths and heights are exact and do not overlap.
 | 3 | 1536×2496 | v2 + one 8-frame working/action loop |
 
 Only v3 accepts `frameMs` (integer 80–300, default 125). Its value is returned
-as top-level `animationFrameMs` until the avatar changes. Each required cel
-must have a nontransparent pixel. The bridge clears hidden RGB and unused cels,
-packs a private PNG in the portrait directory and sets `persona.petId` to
+as top-level `animationFrameMs` until the avatar changes. Only v3 can opt in
+to playing the same action loop while idle with `playOnIdle: true`. The bridge
+then returns top-level `animationPlayOnIdle: true`. Omitting this flag on a
+new sheet uses the normal idle track; the idle and gaze artwork is retained.
+Each required cel must have a nontransparent pixel. The bridge clears hidden
+RGB and unused cels, packs a private PNG in the portrait directory and sets `persona.petId` to
 `codeaw-animation-<SHA256 of PNG>`. Only the active upload is served through
 the authenticated sprite URL. The previous upload is kept if validation fails
 and removed on replacement/reset. Before replacing or resetting a saved

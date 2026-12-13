@@ -5,6 +5,8 @@ import { z } from "zod";
 const cellWidth = 192, cellHeight = 208, columns = 8;
 const rowLengths = [6, 8, 8, 4, 5, 8, 6, 6, 6, 8, 8, 8] as const;
 const rows = { 1: 9, 2: 11, 3: 12 } as const;
+export interface AnimationPlayback { frameMs: number; playOnIdle: boolean }
+
 const upload = z.strictObject({
   approved: z.literal(true),
   version: z.union([z.literal(1), z.literal(2), z.literal(3)]),
@@ -12,6 +14,7 @@ const upload = z.strictObject({
   height: z.number().int(),
   rgba: z.string(),
   frameMs: z.number().int().min(80).max(300).optional(),
+  playOnIdle: z.boolean().optional(),
 });
 
 /** Only paired settings can provide normalized pixels. Never accept a filename,
@@ -19,8 +22,8 @@ const upload = z.strictObject({
 export function animationPixels(input: unknown) {
   const parsed = upload.safeParse(input);
   if (!parsed.success) throw new Error("Invalid or unapproved animation");
-  const { width, height, version, rgba, frameMs } = parsed.data;
-  if (height !== rows[version] * cellHeight || (version !== 3 && frameMs !== undefined) ||
+  const { width, height, version, rgba, frameMs, playOnIdle } = parsed.data;
+  if (height !== rows[version] * cellHeight || (version !== 3 && (frameMs !== undefined || playOnIdle !== undefined)) ||
       rgba.length !== 4 * Math.ceil(width * height * 4 / 3)) throw new Error("Invalid animation layout");
   const pixels = Buffer.from(rgba, "base64");
   if (pixels.length !== width * height * 4 || pixels.toString("base64") !== rgba) throw new Error("Invalid animation pixels");
@@ -43,7 +46,8 @@ export function animationPixels(input: unknown) {
     }
     if (visible.includes(0)) throw new Error("Animation has an empty frame");
   }
-  return { width, height, pixels, frameMs: version === 3 ? frameMs ?? 125 : null };
+  const playback: AnimationPlayback | null = version === 3 ? { frameMs: frameMs ?? 125, playOnIdle: playOnIdle === true } : null;
+  return { width, height, pixels, playback };
 }
 
 export const action = z.enum(["working", "spin", "custom"]);

@@ -122,14 +122,15 @@ describe("companion animation editor", () => {
 
     const configure = (settings: unknown) => c.request(rpc + "configure", { settings });
     // This is intentionally the full >19 MiB WS payload from the editor, not a service shortcut.
-    const saved = await configure({ animation: { ...atlas(3), frameMs: 144 } });
+    const saved = await configure({ animation: { ...atlas(3), frameMs: 144, playOnIdle: true } });
     const id = saved.persona.petId;
     expect(id).toMatch(/^codeaw-animation-[a-f0-9]{64}$/);
     expect(saved.animationFrameMs).toBe(144);
+    expect(saved.animationPlayOnIdle).toBe(true);
     const file = fs.readFileSync(server.loaded.file, "utf8");
     expect(file.length).toBeLessThan(12000);
     expect(file).not.toContain(request.prompt);
-    expect(loadConfig(server.loaded.file).config.companion?.animationFrameMs).toBe(144);
+    expect(loadConfig(server.loaded.file).config.companion).toMatchObject({ animationFrameMs: 144, animationPlayOnIdle: true });
     const url = server.http + "/api/companion/pet/" + id + "/sprite";
     const auth = { headers: { Authorization: "Bearer " + server.tokenFor("paired") } };
     expect((await fetch(url)).status).toBe(401);
@@ -144,7 +145,8 @@ describe("companion animation editor", () => {
     expect(pixels.readUInt32BE(1 + 4 * 7 * 192)).toBe(0);
 
     // An old client can rename the companion without clobbering its timing or active atlas.
-    expect((await configure({ persona: { name: "新名字", petId: id } })).animationFrameMs).toBe(144);
+    expect(await configure({ persona: { name: "新名字", petId: id } })).toMatchObject({ animationFrameMs: 144, animationPlayOnIdle: true });
+    await expect(configure({ animationPlayOnIdle: false })).rejects.toThrow(/Unknown/);
     await expect(configure({ persona: { petId: null } })).rejects.toThrow(/Confirm replacement/);
     await expect(configure({ persona: null })).rejects.toThrow(/Confirm replacement/);
     await expect(configure({ persona: { petId: null }, replaceAnimationId: id + "stale" })).rejects.toThrow(/Confirm replacement/);
@@ -155,6 +157,8 @@ describe("companion animation editor", () => {
     const portrait = await configure({ replaceAnimationId: id, portrait: { width: 1, height: 1, rgba: "AgME/w==" } });
     expect(portrait.persona.petId).toMatch(/^codeaw-portrait-/);
     expect(portrait.animationFrameMs).toBeUndefined();
+    expect(portrait.animationPlayOnIdle).toBeUndefined();
+    expect(loadConfig(server.loaded.file).config.companion?.animationPlayOnIdle).toBeUndefined();
     expect((await fetch(url, auth)).status).toBe(404);
     await expect(configure({ persona: { petId: id } })).rejects.toThrow();
     expect(generation).toHaveLength(1);
@@ -162,11 +166,11 @@ describe("companion animation editor", () => {
 
   it("accepts v1 and v2 unchanged, requires explicit approval, layout, timing, complete cells and canonical straight RGBA", () => {
     const sheet = atlas(2);
-    expect(animationPixels(sheet).frameMs).toBeNull();
+    expect(animationPixels(sheet).playback).toBeNull();
     expect(animationPixels(atlas(1)).height).toBe(1872);
-    expect(animationPixels(atlas(3)).frameMs).toBe(125);
+    expect(animationPixels(atlas(3)).playback).toEqual({ frameMs: 125, playOnIdle: false });
     expect(() => animationPixels(atlas(2, true))).toThrow(/empty frame/);
-    for (const patch of [{ approved: false }, { approved: "true" }, { height: 2496 }, { version: 4 }, { width: 1 }, { frameMs: 100 },
+    for (const patch of [{ approved: false }, { approved: "true" }, { height: 2496 }, { version: 4 }, { width: 1 }, { frameMs: 100 }, { playOnIdle: true }, { version: 3, playOnIdle: 1 },
       { version: 3, frameMs: 79 }, { version: 3, frameMs: 301 }, { rgba: sheet.rgba.slice(1) }, { rgba: "_" + sheet.rgba.slice(1) },
       { file: "not-an-image" }]) {
       expect(() => animationPixels({ ...sheet, ...patch })).toThrow();

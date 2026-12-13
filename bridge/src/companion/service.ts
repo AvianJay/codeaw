@@ -16,6 +16,7 @@ import { COMPANION_AGENT_ID, CompanionBackend, chatModel } from "./backend.js";
 import { ProviderCredentials } from "./providers.js";
 import { ResponsesClient } from "./llm.js";
 import { imageEndpoint, isAnimation, isPortrait, portraitFile, withPortrait } from "./portraits.js";
+import type { AnimationPlayback } from "./animation.js";
 import { ArtInbox, skillSummaries, type ArtContext, type ArtDraft } from "./skills.js";
 import { McpHub } from "./mcp-client.js";
 import { MemoryStore, MEMORY_TYPES } from "./memory.js";
@@ -63,6 +64,7 @@ export interface CompanionInfo {
   supportsPortraits: boolean;
   supportsAnimations: boolean;
   animationFrameMs?: number;
+  animationPlayOnIdle?: boolean;
   skills: ReturnType<typeof skillSummaries>;
   artDrafts: ArtDraft[];
   briefing: CompanionConfig["briefing"];
@@ -320,7 +322,7 @@ export class CompanionService {
     return {
       avatar: isAnimation(pet) ? "animation" : isPortrait(pet) ? "portrait" : pet ? "codex" : "default",
       generationAvailable: this.enabled && !c.paused && !!imageEndpoint(c),
-      ...(isAnimation(pet) && c.animationFrameMs && { frameMs: c.animationFrameMs }),
+      ...(isAnimation(pet) && c.animationFrameMs && { frameMs: c.animationFrameMs, playOnIdle: !!c.animationPlayOnIdle }),
       propose: draft => this.artInbox.propose(draft, c.apiKey),
     };
   }
@@ -332,7 +334,9 @@ export class CompanionService {
       provider: c.provider,
       paused: c.paused, protocol: c.protocol, baseUrl: c.baseUrl, model: c.model, effort: c.effort, fast: c.fast, ...(c.utilityModel ? { utilityModel: c.utilityModel } : {}), mode: c.mode,
       supportsPortraits: true, supportsAnimations: true,
-      ...(isAnimation(c.persona.petId) && c.animationFrameMs && { animationFrameMs: c.animationFrameMs }),
+      ...(isAnimation(c.persona.petId) && c.animationFrameMs && {
+        animationFrameMs: c.animationFrameMs, ...(c.animationPlayOnIdle && { animationPlayOnIdle: true }),
+      }),
       skills: skillSummaries(), artDrafts: this.artInbox.list(),
       persona: c.persona, briefing: c.briefing, checkins: c.checkins, ...(c.quietHours ? { quietHours: c.quietHours } : {}),
       importClaudeMcp: c.importClaudeMcp, disabledMcpServers: c.disabledMcpServers, mcpServers: this.mcpServerNames(),
@@ -367,10 +371,10 @@ export class CompanionService {
 
   /** Writes the given settings into the config file (keeping its comments) and applies them. */
   configure(patch: Record<string, any>): CompanionInfo {
-    return withPortrait(this.root, this.config.persona.petId, patch, (settings, frameMs) => this.applySettings(settings, frameMs));
+    return withPortrait(this.root, this.config.persona.petId, patch, (settings, playback) => this.applySettings(settings, playback));
   }
 
-  private applySettings(patch: Record<string, any>, frameMs?: number | null): CompanionInfo {
+  private applySettings(patch: Record<string, any>, playback?: AnimationPlayback | null): CompanionInfo {
     const allowed = ["enabled", "provider", "protocol", "paused", "baseUrl", "apiKey", "model", "effort", "fast", "utilityModel", "mode", "persona", "briefing", "checkins", "quietHours", "importClaudeMcp", "disabledMcpServers"];
     const original = fs.readFileSync(this.loaded.file, "utf8");
     const doc = YAML.parseDocument(original);
@@ -394,8 +398,12 @@ export class CompanionService {
         }
       } else doc.setIn(["companion", key], value);
     }
-    if (frameMs === null) doc.deleteIn(["companion", "animationFrameMs"]);
-    else if (frameMs !== undefined) doc.setIn(["companion", "animationFrameMs"], frameMs);
+    if (playback !== undefined) {
+      if (playback) doc.setIn(["companion", "animationFrameMs"], playback.frameMs);
+      else doc.deleteIn(["companion", "animationFrameMs"]);
+      if (playback?.playOnIdle) doc.setIn(["companion", "animationPlayOnIdle"], true);
+      else doc.deleteIn(["companion", "animationPlayOnIdle"]);
+    }
     const parsed = ConfigSchema.safeParse(doc.toJSON());
     if (!parsed.success) {
       const issue = parsed.error.issues[0];
