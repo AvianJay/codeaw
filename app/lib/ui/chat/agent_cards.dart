@@ -3,6 +3,7 @@ import 'package:go_router/go_router.dart';
 
 import '../../data/session_controller.dart';
 import '../../data/timeline.dart';
+import '../companion/art_card.dart';
 import '../common/app_theme.dart';
 import '../common/image_preview.dart';
 import '../common/markdown_image.dart';
@@ -17,6 +18,8 @@ class AgentCardView extends StatelessWidget {
   @override
   Widget build(BuildContext context) => switch (item.kind) {
         'files' => _FilesCard(item, controller: controller),
+        'companion_art' when controller.agentId == 'companion' && item.card['draftId'] is String =>
+          CompanionArtCard(key: ValueKey(item.cardId), controller: controller, card: item.card),
         'conversation' when item.card['sessionId'] is String => ListTile(
           leading: const Icon(Icons.forum_outlined),
           title: Text('${item.card['title'] ?? 'ACP 對話'}'),

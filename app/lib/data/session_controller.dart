@@ -143,6 +143,10 @@ class SessionController extends ChangeNotifier {
   final _toasts = StreamController<String>.broadcast();
   Stream<String> get toasts => _toasts.stream;
 
+  // One-shot visual cues are deliberately absent from the chat log/cache.
+  final _motions = StreamController<List<String>>.broadcast();
+  Stream<List<String>> get motions => _motions.stream;
+
   /// Set when the agent stopped a turn because its provider had no quota.
   /// The CpaController clears it by sending a continuation prompt after that
   /// provider becomes available again.
@@ -392,6 +396,14 @@ class SessionController extends ChangeNotifier {
 
   void onMessage(SessionMessage msg) {
     if (_disposed) return;
+    if (msg.method == '_codeaw/companion/play') {
+      final actions = msg.params['actions'];
+      if (agentId == 'companion' && msg.sessionId == sessionId && !_replayingFull &&
+          actions is List && actions.isNotEmpty && actions.length <= 4 && actions.every((v) => v is String)) {
+        _motions.add(List<String>.from(actions));
+      }
+      return;
+    }
     if (msg.method == '_codeaw/history/page') {
       _applyOlderPage(msg.params);
       return;
@@ -1070,6 +1082,7 @@ class SessionController extends ChangeNotifier {
       p.token.cancel();
     }
     _toasts.close();
+    _motions.close();
     timeline.dispose();
     super.dispose();
   }

@@ -100,12 +100,21 @@ describe("companion animation editor", () => {
     const info = await c.request(rpc + "get", {});
     expect(info.skills).toEqual(outputs[0]);
     expect(info.supportsAnimations).toBe(true);
-    expect(info.artDrafts).toEqual([{ id: outputs[4].id, kind: "animation", prompt: request.prompt, action: request.action }]);
+    expect(info.artDrafts).toEqual([{ id: outputs[4].id, kind: "animation", prompt: request.prompt, action: request.action, target: "idle" }]);
+    const card = c.events(sessionId, "card").map(p => p.event.card).find(card => card.kind === "companion_art");
+    expect(card).toEqual({ kind: "companion_art", animated: true, target: "idle", draftId: outputs[4].id, expiresAt: expect.any(Number) });
+    const review = { draftId: card.draftId, sessionId, expectedPetId: null, expectedProvider: "custom" };
+    expect(await c.request(rpc + "art/review", { ...review, sessionId: "companion:other" })).toEqual({});
+    expect((await c.request(rpc + "art/review", review)).artDrafts).toEqual(info.artDrafts);
     expect(info.persona.petId).toBeUndefined();
     expect(generation).toHaveLength(0);
     expect(JSON.stringify([outputs, info])).not.toContain(apiKey);
     const edited = "Cobalt robot";
-    const result = await c.request(rpc + "animation/generate", { ...request, prompt: edited });
+    for (const changed of [{ sessionId: "companion:other" }, { expectedPetId: "stale" }, { expectedProvider: "cpa" }]) {
+      await expect(c.request(rpc + "animation/generate", { ...request, artReview: { ...review, ...changed } })).rejects.toThrow(/changed/);
+    }
+    expect(generation).toHaveLength(0);
+    const result = await c.request(rpc + "animation/generate", { ...request, prompt: edited, artReview: review });
     expect(result).toEqual({ action: "spin", columns: 4, rows: 2, image });
     await expect(c.request(rpc + "animation/generate", request)).rejects.toThrow(/already requested/);
     expect(generation).toHaveLength(1);
@@ -122,7 +131,13 @@ describe("companion animation editor", () => {
 
     const configure = (settings: unknown) => c.request(rpc + "configure", { settings });
     // This is intentionally the full >19 MiB WS payload from the editor, not a service shortcut.
-    const saved = await configure({ animation: { ...atlas(3), frameMs: 144, playOnIdle: true } });
+    await expect(configure({ artReview: review, enabled: false })).rejects.toThrow();
+    await expect(configure({ artReview: { ...review, expectedPetId: "stale" }, animation: {} })).rejects.toThrow(/changed/);
+    const saved = await configure({ artReview: review, animation: { ...atlas(3), frameMs: 144, playOnIdle: true } });
+    expect(saved.artDrafts).toEqual([]);
+    expect(await c.request(rpc + "art/review", review)).toEqual({});
+    await expect(c.request(rpc + "animation/generate", { ...request, id: "stale", artReview: review })).rejects.toThrow(/expired/);
+    expect(generation).toHaveLength(1);
     const id = saved.persona.petId;
     expect(id).toMatch(/^codeaw-animation-[a-f0-9]{64}$/);
     expect(saved.animationFrameMs).toBe(144);
@@ -215,6 +230,34 @@ describe("companion animation editor", () => {
 });
 
 describe("instruction-only companion skills", () => {
+  it("sends ephemeral in-chat playback without spending, prompting or replaying it after reattach", async () => {
+    const actions = ["waving", "spin", "jumping"];
+    const inputs = [
+      { actions: [] }, { actions: ["url"] }, { actions: Array(5).fill("spin") },
+      { actions, approved: true }, { actions },
+    ];
+    const turns: any[] = [];
+    const { c, sessionId } = await setup(async (url, init) => {
+      if (String(url).endsWith("/models")) return Response.json({ data: [] });
+      if (String(url).includes("/images/")) throw new Error("Unexpected provider request");
+      turns.push(JSON.parse(String(init!.body)));
+      const args = inputs[turns.length - 1];
+      return Response.json({ status: "completed", output: [args
+        ? { type: "function_call", name: "animation_play", call_id: "p" + turns.length, arguments: args }
+        : { type: "message", role: "assistant", content: [{ type: "output_text", text: "Playing" }] }] });
+    }, { mode: "ask" });
+    await c.request("session/prompt", promptText(sessionId, "Wave, spin and jump!"));
+    expect(turns).toHaveLength(inputs.length + 1);
+    const outputs = turns.at(-1).input.filter((i: any) => i.type === "function_call_output").map((i: any) => i.output);
+    expect(outputs.slice(0, 4).every((v: string) => v.startsWith("Error:"))).toBe(true);
+    expect(JSON.parse(outputs.at(-1))).toEqual({ status: "sent_to_chat", actions });
+    const cues = () => c.received.filter(r => r.method === rpc + "play").map(r => r.params);
+    expect(cues()).toEqual([{ sessionId, actions }]);
+    expect(c.permissionSignals).toHaveLength(0);
+    expect((await c.request(rpc + "get", {})).artDrafts).toEqual([]);
+    await c.request("session/load", { sessionId, cwd: "", mcpServers: [] });
+    expect(cues()).toHaveLength(1);
+  });
   it("works in Chat Completions, rejects unauthorized arguments and never exposes Den credentials to image APIs", async () => {
     const turns: any[] = [];
     const actions = [

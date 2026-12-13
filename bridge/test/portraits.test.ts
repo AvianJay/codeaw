@@ -127,7 +127,7 @@ describe("companion portraits", () => {
     ]) {
       const vendor = vi.fn<typeof fetch>().mockResolvedValue(response);
       const result = jobs.generate(CompanionSchema.parse(settings), vendor, request, new AbortController().signal);
-      await expect(result).rejects.toThrow("Image generation failed. Check the image model and base64 output support.");
+      await expect(result).rejects.toThrow(/^Image generation failed \[IMAGE_[A-Z0-9_]+\]$/);
       expect(vendor).toHaveBeenCalledOnce();
     }
   });

@@ -8,9 +8,11 @@ import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 
+import '../../app_state.dart';
 import '../../data/companion.dart';
 import '../files/file_export.dart';
 import 'animation_draft.dart';
+import 'image_failure.dart';
 import 'pet_sprite.dart';
 
 /// Only the normalized pixels are written to the bridge, and only on Save.
@@ -392,10 +394,56 @@ class _PortraitEditorState extends State<PortraitEditor> {
   }
 }
 
+/// The approval card already displayed the exact prompt, model, destination and
+/// cost warning. Only its affirmative button sets [generate]; replay never does.
+Future<bool> showChatArtReview(
+  BuildContext context, {
+  required CompanionApi api,
+  required CompanionInfo saved,
+  required String sessionId,
+  required String? model,
+  required bool generate,
+}) async {
+  final suggestion = saved.artDrafts.single;
+  final pet = saved.petId;
+  final applied = await showDialog<AvatarDraft>(
+    context: context,
+    barrierDismissible: false,
+    builder: (_) => _GeneratePortrait(
+      api: api,
+      saved: saved,
+      animated: suggestion.animated,
+      suggestion: suggestion,
+      base: suggestion.animated && pet != null && !isSavedPortrait(pet) ? petProvider(api, pet) : null,
+      initialModel: model,
+      generate: generate,
+      review: {
+        'draftId': suggestion.id,
+        'sessionId': sessionId,
+        'expectedPetId': pet,
+        'expectedProvider': saved.json['provider'],
+      },
+    ),
+  );
+  return applied != null;
+}
+
 class _GeneratePortrait extends StatefulWidget {
-  const _GeneratePortrait({required this.api, required this.saved, required this.animated, this.suggestion, this.base});
+  const _GeneratePortrait({
+    required this.api,
+    required this.saved,
+    required this.animated,
+    this.suggestion,
+    this.base,
+    this.review,
+    this.initialModel,
+    this.generate = false,
+  });
 
   final bool animated;
+  final bool generate;
+  final String? initialModel;
+  final Map<String, dynamic>? review;
   final ArtDraft? suggestion;
   final ImageProvider? base;
   final CompanionApi api;
@@ -414,52 +462,97 @@ class _GeneratePortraitState extends State<_GeneratePortrait> {
   AvatarDraft? _preview;
   static const _actions = {'working': '工作', 'spin': '轉圈', 'custom': '自訂動作'};
   String _action = 'working';
+  PetMood get _target =>
+      PetMood.values
+          .where((m) => m != PetMood.look && m != PetMood.thinking && m.name == widget.suggestion?.target)
+          .firstOrNull ??
+      PetMood.working;
+  bool _saving = false;
+  bool get _chat => widget.review != null;
   bool _preserve = false;
   List<String> _suggestions = const [];
 
   @override
   void initState() {
     super.initState();
+    _model.text = widget.initialModel ?? '';
     _prompt.text = widget.suggestion?.prompt ?? '';
     if (_actions.containsKey(widget.suggestion?.action)) _action = widget.suggestion!.action;
     _preserve = widget.base != null;
+    if (widget.generate && _chat) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && identical(AppScope.read(context).companion, widget.api)) _submit();
+      });
+    }
     unawaited(
       widget.api.portraitModels(widget.saved).then((models) {
-        if (mounted && models.isNotEmpty) setState(() => _suggestions = models);
+        if (mounted && models.isNotEmpty) {
+          setState(() {
+            _suggestions = models;
+            if (_chat && _model.text.isEmpty && !widget.generate) _model.text = models.first;
+          });
+        }
       }),
     );
   }
 
-  Future<void> _submit() async {
-    if (_pending != null || _model.text.trim().isEmpty || _prompt.text.trim().isEmpty) {
+  // Keep a successful generation in memory after a local merge failure.
+  // Rebuilding the preview never submits the paid request a second time.
+  Uint8List? _retryGrid;
+
+  Future<void> _submit({bool retry = false}) async {
+    if (_saving || _pending != null || (retry && _retryGrid == null)) return;
+    if (_chat && !identical(AppScope.read(context).companion, widget.api)) {
+      setState(() => _error = '連線已切換，請返回聊天重新確認。');
+      return;
+    }
+    if (!retry && (_model.text.trim().isEmpty || _prompt.text.trim().isEmpty)) {
       setState(() => _error = '請填入模型和圖片描述。');
       return;
     }
     FocusScope.of(context).unfocus();
     final id = DateTime.now().microsecondsSinceEpoch.toString();
+    Uint8List? bytes = retry ? _retryGrid : null;
+    var received = retry;
     setState(() {
       _pending = id;
       _error = null;
+      _retryGrid = null;
+      _preview = null;
     });
     try {
-      final image = widget.animated
-          ? await widget.api.generateAnimation(
-              id: id,
-              model: _model.text.trim(),
-              prompt: _prompt.text.trim(),
-              action: _action,
-              saved: widget.saved,
-            )
-          : await widget.api.generatePortrait(
-              id: id,
-              model: _model.text.trim(),
-              prompt: _prompt.text.trim(),
-              expectedBaseUrl: widget.saved.baseUrl,
-            );
-      if (!mounted || _pending != id) return;
+      if (!retry) {
+        final image = widget.animated
+            ? await widget.api.generateAnimation(
+                id: id,
+                model: _model.text.trim(),
+                prompt: _prompt.text.trim(),
+                action: _action,
+                saved: widget.saved,
+                review: widget.review,
+              )
+            : await widget.api.generatePortrait(
+                id: id,
+                model: _model.text.trim(),
+                prompt: _prompt.text.trim(),
+                expectedBaseUrl: widget.saved.baseUrl,
+                review: widget.review,
+              );
+        if (!mounted || _pending != id) return;
+        received = true;
+        bytes = base64Decode(image);
+      }
+      if (bytes == null) return;
       final preview = widget.animated
-          ? await AnimationDraft.decode(base64Decode(image), grid: true, preserve: _preserve ? widget.base : null)
-          : await PortraitDraft.decode(base64Decode(image));
+          ? await AnimationDraft.decode(
+              bytes,
+              grid: true,
+              preserve: _preserve ? widget.base : null,
+              target: _target,
+              frameMs: _preserve ? widget.saved.animationFrameMs : 125,
+              playOnIdle: _preserve && _target != PetMood.working && widget.saved.animationPlayOnIdle,
+            )
+          : await PortraitDraft.decode(bytes);
       if (mounted && _pending == id) {
         setState(() => _preview = preview);
         WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -467,16 +560,48 @@ class _GeneratePortraitState extends State<_GeneratePortrait> {
           if (target != null) unawaited(Scrollable.ensureVisible(target));
         });
       }
-    } catch (_) {
+    } catch (error) {
       if (mounted && _pending == id) {
-        setState(
-          () => _error = widget.animated
-              ? '無法建立動畫。請確認模型支援 base64 圖片、8 格都有圖案，保留原頭像時也需能載入原圖集。'
-              : '無法產生圖片。請確認已儲存的端點、模型及 base64 圖片支援。',
-        );
+        setState(() {
+          if (error is AnimationBaseException) _retryGrid = bytes;
+          _error = imageFailureMessage(error, animated: widget.animated, received: received);
+        });
       }
     } finally {
       if (mounted && _pending == id) setState(() => _pending = null);
+    }
+  }
+
+  Future<void> _applyInChat() async {
+    final preview = _preview;
+    if (preview == null ||
+        _pending != null ||
+        _saving ||
+        !_chat ||
+        !identical(AppScope.read(context).companion, widget.api)) {
+      return;
+    }
+    final previous = widget.saved.petId;
+    setState(() {
+      _saving = true;
+      _error = null;
+    });
+    try {
+      // Apply only these reviewed pixels. Never copy a cached settings form
+      // over the provider, persona, credentials, schedules or another editor.
+      await widget.api.configure({
+        preview.setting: preview.toJson(),
+        'artReview': widget.review,
+        if (isSavedAnimation(previous)) 'replaceAnimationId': previous,
+      });
+      if (mounted) Navigator.pop(context, preview);
+    } catch (_) {
+      if (mounted) {
+        setState(() {
+          _saving = false;
+          _error = '無法確認儲存結果。請檢查連線、提案是否過期或頭像是否已變更。不要重複生圖。';
+        });
+      }
     }
   }
 
@@ -496,7 +621,7 @@ class _GeneratePortraitState extends State<_GeneratePortrait> {
 
   @override
   Widget build(BuildContext context) {
-    final pending = _pending != null;
+    final pending = _pending != null || _saving;
     final animated = widget.animated;
     final preview = _preview;
     final uri = Uri.tryParse(widget.saved.baseUrl);
@@ -511,25 +636,28 @@ class _GeneratePortraitState extends State<_GeneratePortrait> {
         children: [
           Text(
             animated
-                ? '使用儲存的 $destination 連線，送出下方的模型、描述及分格動作指示。一次產生一張 4 × 2 圖片，作為工作時的 8 格循環。每次產生可能收費，取消也可能已計費。'
+                ? '使用儲存的 $destination 連線，送出下方的模型、描述及分格動作指示。一次產生一張 4 × 2 圖片，套用到${_target.label}動作。每次產生可能收費，取消也可能已計費。'
                 : '使用儲存的 $destination 連線，只送出下方的模型與描述，不含聊天、記憶或照片。每次產生可能收費，取消也可能已計費。',
           ),
           if (animated) ...[
-            DropdownButtonFormField<String>(
-              initialValue: _action,
-              decoration: const InputDecoration(labelText: '工作時的動作'),
-              items: [for (final a in _actions.entries) DropdownMenuItem(value: a.key, child: Text(a.value))],
-              onChanged: pending
-                  ? null
-                  : (value) => setState(() {
-                      _action = value ?? 'working';
-                      _preview = null;
-                    }),
-            ),
-            if (widget.base != null)
+            if (_chat)
+              Text('夥伴已選擇：${_actions[_action]} → ${_target.label}')
+            else
+              DropdownButtonFormField<String>(
+                initialValue: _action,
+                decoration: const InputDecoration(labelText: '工作時的動作'),
+                items: [for (final a in _actions.entries) DropdownMenuItem(value: a.key, child: Text(a.value))],
+                onChanged: pending
+                    ? null
+                    : (value) => setState(() {
+                        _action = value ?? 'working';
+                        _preview = null;
+                      }),
+              ),
+            if (widget.base != null && !_chat)
               CheckboxListTile(
                 contentPadding: EdgeInsets.zero,
-                title: const Text('保留原圖集，只換工作動作'),
+                title: Text('保留原圖集，只換${_target.label}動作'),
                 value: _preserve,
                 onChanged: pending
                     ? null
@@ -538,7 +666,7 @@ class _GeneratePortraitState extends State<_GeneratePortrait> {
                         _preview = null;
                       }),
               ),
-            Text(_preserve ? '原圖不會傳給生圖服務。請在描述中寫清楚外觀，並預覽角色是否一致。' : '其他動作會以第一格在本機製作。套用前請逐格確認位置與背景。'),
+            Text(_preserve ? '保留其餘動作，原圖不會傳給生圖服務。' : '其他動作會以第一格在本機製作。套用前請逐格確認位置與背景。'),
           ],
           TextField(
             controller: _model,
@@ -583,37 +711,55 @@ class _GeneratePortraitState extends State<_GeneratePortrait> {
           ),
           if (pending) const LinearProgressIndicator(),
           if (_error != null) Text(_error!, style: TextStyle(color: Theme.of(context).colorScheme.error)),
+          if (_retryGrid != null)
+            TextButton(onPressed: pending ? null : () => _submit(retry: true), child: const Text('沿用剛才的圖片重做預覽（不再生圖）')),
           if (preview is AnimationDraft)
             PetSprite(
               key: _previewKey,
               preview: preview.preview,
               controls: true,
               size: 148,
-              mood: PetMood.working,
+              mood: _target,
               frameMs: preview.frameMs,
               playOnIdle: preview.playOnIdle,
-              onPlayOnIdleChanged: (enabled) => setState(() => _preview = preview.withPlayOnIdle(enabled)),
-              onFrameMsChanged: (ms) => setState(() => _preview = preview.withFrameMs(ms)),
+              onPlayOnIdleChanged: _target != PetMood.working
+                  ? null
+                  : (enabled) => setState(() => _preview = preview.withPlayOnIdle(enabled)),
+              onFrameMsChanged: _target != PetMood.working
+                  ? null
+                  : (ms) => setState(() => _preview = preview.withFrameMs(ms)),
             )
           else if (preview != null)
             Center(
               child: Image.memory(preview.preview, width: 152, height: 152, fit: BoxFit.contain, semanticLabel: '生成預覽'),
             ),
+          if (_chat && preview != null && isSavedAnimation(widget.saved.petId)) ...[
+            const Text('取代後電腦會刪除舊動畫。需要備份請先匯出。'),
+            TextButton(
+              onPressed: pending
+                  ? null
+                  : () => showFileExport(context, path: 'codeaw-animation.png', companionPetId: widget.saved.petId),
+              child: const Text('先匯出舊動畫'),
+            ),
+          ] else if (_chat && preview != null && isSavedPortrait(widget.saved.petId))
+            const Text('儲存將取代並刪除原本的靜態頭像。'),
         ],
       ),
       actions: [
         TextButton(
-          onPressed: () {
-            _cancel();
-            Navigator.pop(context);
-          },
+          onPressed: _saving
+              ? null
+              : () {
+                  _cancel();
+                  Navigator.pop(context);
+                },
           child: const Text('取消'),
         ),
         OutlinedButton(
           onPressed: pending ? null : _submit,
           child: Text(
             animated
-                ? _preview == null
+                ? _preview == null && _retryGrid == null
                       ? '產生 8 格'
                       : '重新產生 8 格'
                 : _preview == null
@@ -623,8 +769,20 @@ class _GeneratePortraitState extends State<_GeneratePortrait> {
         ),
         if (_preview != null)
           FilledButton(
-            onPressed: pending ? null : () => Navigator.pop(context, _preview),
-            child: Text(animated ? '使用動畫' : '使用這張'),
+            onPressed: pending
+                ? null
+                : _chat
+                ? _applyInChat
+                : () => Navigator.pop(context, _preview),
+            child: Text(
+              _chat
+                  ? isSavedAnimation(widget.saved.petId) || isSavedPortrait(widget.saved.petId)
+                        ? '取代並儲存'
+                        : '套用並儲存'
+                  : animated
+                  ? '使用動畫'
+                  : '使用這張',
+            ),
           ),
       ],
     );

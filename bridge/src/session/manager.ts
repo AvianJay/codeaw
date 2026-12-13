@@ -940,6 +940,14 @@ export class SessionManager implements AgentHandlers, McpHost {
     return s && { cwd: s.meta.cwd };
   }
 
+  /** A visual cue, not a log event. Reattaching or loading old pages must never replay it. */
+  playCompanionAnimation(sessionId: string, actions: string[]): boolean {
+    const session = this.requireLoaded(sessionId);
+    if (session.meta.agentId !== "companion") return false;
+    for (const client of session.subscribers) void client.notify("_codeaw/companion/play", { sessionId, actions });
+    return session.subscribers.size !== 0;
+  }
+
   showCard(sessionId: string, card: Card, share: string[] = []): string {
     const s = this.requireLoaded(sessionId);
     if (share.length) {

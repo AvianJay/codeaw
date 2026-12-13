@@ -51,6 +51,7 @@ const native = new Map<string, [string, string, ToolDescriptor["risk"], ToolDesc
   ["skill_read", ["skills.read", "read", "low", "none"]],
   ["companion_state", ["companion.art.state", "read", "low", "none"]],
   ["animation_timing", ["companion.art.timing", "read", "low", "none"]],
+  ["animation_play", ["companion.art.play", "display", "low", "none"]],
   ["drawing_draft", ["companion.art.drawing", "draft", "low", "none"]],
   ["animation_draft", ["companion.art.animation", "draft", "low", "none"]],
 ]);

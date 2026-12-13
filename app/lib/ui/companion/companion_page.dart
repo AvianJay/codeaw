@@ -14,6 +14,7 @@ import '../common/error_text.dart';
 import 'companion_manage.dart';
 import 'companion_provider_fields.dart';
 import 'pet_motion.dart';
+import 'pet_performance.dart';
 import 'pet_sprite.dart';
 
 /// The companion's own screen: its main chat under a header with the animated pet.
@@ -183,7 +184,8 @@ class _CompanionHeaderState extends State<_CompanionHeader> {
       titleSpacing: useWideLayout(context) ? 16 : 0,
       title: Row(
         children: [
-          PetSprite(
+          PetPerformance(
+            cues: c.motions,
             petId: widget.petId,
             mood: _mood,
             size: 52,

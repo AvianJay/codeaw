@@ -29,6 +29,7 @@ class PetSprite extends StatefulWidget {
     this.size = 64,
     this.onTap,
     this.animate = true,
+    this.performing = false,
     this.controls = false,
     this.frameMs,
     this.onFrameMsChanged,
@@ -37,6 +38,7 @@ class PetSprite extends StatefulWidget {
   });
 
   final bool animate;
+  final bool performing;
   final String? petId;
   final Uint8List? preview;
   final PetMood mood;
@@ -72,7 +74,7 @@ class _PetSpriteState extends State<PetSprite> with WidgetsBindingObserver {
   bool get _idleLoop => _version == 3 && (widget.playOnIdle ?? _saved?.animationPlayOnIdle ?? false);
 
   // Override playback only. Original idle cells and pointer gaze remain intact.
-  PetMood _track(PetMood mood) => _idleLoop && mood == PetMood.idle ? PetMood.working : mood;
+  PetMood _track(PetMood mood) => !widget.performing && _idleLoop && mood == PetMood.idle ? PetMood.working : mood;
 
   @override
   void initState() {
@@ -193,11 +195,12 @@ class _PetSpriteState extends State<PetSprite> with WidgetsBindingObserver {
     if (_timer?.isActive ?? false) return;
     final track = _track(_playing);
     _index %= track.count(version);
-    _timer = Timer(track.duration(_index, version, _frameMs), () {
+    final interval = widget.performing ? const Duration(milliseconds: 125) : track.duration(_index, version, _frameMs);
+    _timer = Timer(interval, () {
       if (!mounted) return;
       setState(() {
         _index = (_index + 1) % _track(_playing).count(version);
-        if (_index == 0 && !widget.controls) {
+        if (_index == 0 && !widget.controls && !widget.performing) {
           if (_playing.once) {
             _playing = PetMood.idle;
           } else if (version == 3 && (_playing == PetMood.thinking || _playing == PetMood.running)) {

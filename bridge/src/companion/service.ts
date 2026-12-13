@@ -17,7 +17,7 @@ import { ProviderCredentials } from "./providers.js";
 import { ResponsesClient } from "./llm.js";
 import { imageEndpoint, isAnimation, isPortrait, portraitFile, withPortrait } from "./portraits.js";
 import type { AnimationPlayback } from "./animation.js";
-import { ArtInbox, skillSummaries, type ArtContext, type ArtDraft } from "./skills.js";
+import { ArtInbox, artTtl, skillSummaries, type ArtContext, type ArtDraft } from "./skills.js";
 import { McpHub } from "./mcp-client.js";
 import { MemoryStore, MEMORY_TYPES } from "./memory.js";
 import { memoryExtractionPrompt } from "./prompt.js";
@@ -316,14 +316,22 @@ export class CompanionService {
     return [...out.entries()].map(([name, source]) => ({ name, source }));
   }
 
-  artContext(): ArtContext {
+  artContext(sessionId: string): ArtContext {
     const c = this.config;
     const pet = c.persona.petId;
     return {
       avatar: isAnimation(pet) ? "animation" : isPortrait(pet) ? "portrait" : pet ? "codex" : "default",
       generationAvailable: this.enabled && !c.paused && !!imageEndpoint(c),
       ...(isAnimation(pet) && c.animationFrameMs && { frameMs: c.animationFrameMs, playOnIdle: !!c.animationPlayOnIdle }),
-      propose: draft => this.artInbox.propose(draft, c.apiKey),
+      play: actions => this.manager?.playCompanionAnimation(sessionId, actions) ?? false,
+      propose: draft => {
+        const id = this.artInbox.propose(draft, c.apiKey, sessionId);
+        this.manager?.showCard(sessionId, {
+          kind: "companion_art", draftId: id, animated: draft.kind === "animation", expiresAt: Date.now() + artTtl,
+          ...(draft.kind === "animation" && { target: draft.target }),
+        });
+        return id;
+      },
     };
   }
 
@@ -369,8 +377,41 @@ export class CompanionService {
     } finally { this.provisioning = false; }
   }
 
+  /** Only a live proposal from this exact chat can be opened from an old history card. */
+  reviewArt(params: Record<string, unknown>) {
+    const draft = this.artInbox.review(params.draftId, params.sessionId);
+    return draft ? { ...this.info(), artDrafts: [draft] } : {};
+  }
+
+  /** Validate a chat card again at dispatch, not just when it was opened.
+   * Keep manual editor requests and provider payloads unchanged. */
+  artRequest(params: Record<string, any>, kind: "portrait" | "animation") {
+    if (!("artReview" in params)) return params;
+    const { artReview, ...request } = params;
+    const draft = this.artInbox.review(artReview?.draftId, artReview?.sessionId);
+    const c = this.config;
+    if (!draft || draft.kind !== kind || c.paused || !this.enabled ||
+        artReview.expectedPetId !== (c.persona.petId ?? null) || artReview.expectedProvider !== c.provider ||
+        (draft.kind === "animation" && draft.action !== request.action)) {
+      throw new Error("The draft expired or the provider or avatar changed. No image request was sent.");
+    }
+    return request;
+  }
+
   /** Writes the given settings into the config file (keeping its comments) and applies them. */
   configure(patch: Record<string, any>): CompanionInfo {
+    if ("artReview" in patch) {
+      const { artReview, ...settings } = patch;
+      const draft = this.artInbox.review(artReview?.draftId, artReview?.sessionId);
+      if (!draft || artReview.expectedPetId !== (this.config.persona.petId ?? null) ||
+          !settings[draft.kind] || Object.keys(settings).some(k => k !== draft.kind && k !== "replaceAnimationId")) {
+        throw new Error("The draft expired or the avatar changed. Review the current artwork first.");
+      }
+      const result = withPortrait(this.root, this.config.persona.petId, settings,
+        (data, playback) => this.applySettings(data, playback));
+      this.artInbox.remove(draft.id);
+      return { ...result, artDrafts: this.artInbox.list() };
+    }
     return withPortrait(this.root, this.config.persona.petId, patch, (settings, playback) => this.applySettings(settings, playback));
   }
 

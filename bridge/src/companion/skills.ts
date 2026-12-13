@@ -11,16 +11,16 @@ const recipes = [
     steps: [
       "Use only the visual details the user asked to include. Choose a clear silhouette, two or three colors and one distinguishing feature.",
       "Compose a short, self-contained description for a centered square portrait that reads at 48 px. Avoid fine lettering and busy scenery.",
-      "Use drawing_draft once. Tell the user to edit and confirm the prompt and cost in companion settings. This is not an image yet.",
+      "Use drawing_draft once. The user can review and generate directly on the chat card. This is not an image yet.",
     ],
   },
   {
     id: "sprite-loop", title: "八格循環動畫", description: "設計工作中、旋轉或自訂動作，逐格規劃再交給使用者預覽。",
     steps: [
-      "Choose working, spin or custom. Use animation_timing for the requested loop length. Keep one baseline, scale, palette and visual anchor.",
+      "Use animation_play to perform an existing action or sequence now. For new art, choose working, spin or custom and the best target yourself. Use idle for a default spin, working for typing, review for thinking. Keep a consistent baseline, scale and palette.",
       "For custom motion describe eight distinct beats in order: begin, anticipate, accelerate, reach, follow through, recoil, recover, settle toward the start. Do not duplicate the first pose.",
       "Use animation_draft with only approved visual details. The editor adds the 4 × 2 grid. No existing avatar, photo or chat is attached.",
-      "Tell the user to review the prompt, provider and cost in companion settings, preview the frames and save separately. Do not claim generation or a change of avatar.",
+      "The chat card lets the user confirm generation, preview and apply in this conversation. Do not claim generation or a change of avatar.",
     ],
   },
   {
@@ -37,8 +37,12 @@ export function skillSummaries() {
   return recipes.map(({ id, title, description }) => ({ id, title, description }));
 }
 
-type Draft = { kind: "portrait"; prompt: string } | { kind: "animation"; prompt: string; action: AnimationAction };
+// These are editable atlas tracks. Thinking shares review cells and gaze is reserved.
+const target = z.enum(["idle", "working", "running", "runningLeft", "waving", "jumping", "failed", "waiting", "responding", "review"]);
+const motion = target.or(z.enum(["thinking", "look", "spin"]));
+type Draft = { kind: "portrait"; prompt: string } | { kind: "animation"; prompt: string; action: AnimationAction; target?: z.infer<typeof target> };
 export type ArtDraft = Draft & { id: string };
+export const artTtl = 30 * 60_000;
 
 export interface ArtContext {
   avatar: "default" | "portrait" | "animation" | "codex";
@@ -46,21 +50,32 @@ export interface ArtContext {
   frameMs?: number;
   playOnIdle?: boolean;
   propose(draft: Draft): string;
+  play(actions: string[]): boolean;
 }
 
 class InvalidPrompt extends Error {}
 
 /** Suggestions only. No model can enumerate drafts from other chats, spend a
- * generation credit or persist/replace artwork. Only paired settings read this list. */
+ * generation credit or persist/replace artwork. Cards carry an opaque reference only. */
 export class ArtInbox {
-  private pending: Array<{ expires: number; draft: ArtDraft }> = [];
+  private pending: Array<{ expires: number; draft: ArtDraft; sessionId?: string }> = [];
 
   list(now = Date.now()): ArtDraft[] {
     this.pending = this.pending.filter(item => item.expires > now);
     return this.pending.map(item => ({ ...item.draft }));
   }
 
-  propose(draft: Draft, key?: string): string {
+  review(id: unknown, sessionId: unknown): ArtDraft | undefined {
+    if (!sessionId || typeof sessionId !== "string") return;
+    this.list();
+    return this.pending.find(item => item.draft.id === id && item.sessionId === sessionId)?.draft;
+  }
+
+  remove(id: string) {
+    this.pending = this.pending.filter(item => item.draft.id !== id);
+  }
+
+  propose(draft: Draft, key?: string, sessionId?: string): string {
     if ((key && draft.prompt.includes(key)) ||
         /https?:\/\/|data:|file:|\bBearer\s+|\b(?:sk-|codeaw_|tako_)[\w-]{8,}|[\x00-\x08\x0b-\x1f\x7f\u202a-\u202e\u2066-\u2069]/i.test(draft.prompt)) {
       throw new InvalidPrompt("Use a plain visual description without links, tokens or control characters");
@@ -68,7 +83,7 @@ export class ArtInbox {
     const id = randomUUID();
     const now = Date.now();
     this.list(now);
-    this.pending.unshift({ expires: now + 30 * 60_000, draft: { ...draft, id } });
+    this.pending.unshift({ expires: now + artTtl, draft: { ...draft, id }, sessionId });
     this.pending.length = Math.min(4, this.pending.length);
     return id;
   }
@@ -82,7 +97,7 @@ function tool<S extends z.ZodObject>(
 ): BuiltinTool {
   const { $schema, ...parameters } = z.toJSONSchema(schema, { target: "draft-7" });
   return {
-    name, description, parameters, title: () => label, kind: name.endsWith("_draft") ? "other" : "read",
+    name, description, parameters, title: () => label, kind: name.endsWith("_draft") || name === "animation_play" ? "other" : "read",
     async run(args, ctx) {
       if (ctx.scheduled || ctx.signal.aborted) throw new Error("Only available in an interactive turn");
       const parsed = schema.safeParse(args);
@@ -105,7 +120,7 @@ function propose(ctx: ToolContext, draft: Draft) {
   const art = context(ctx);
   return {
     id: art.propose(draft), status: "prompt_only", generationAvailable: art.generationAvailable,
-    next: "Review the prompt in companion settings within 30 minutes. Generation may cost money. Preview and save separately.",
+    next: "A review card is in this chat. Confirm generation there within 30 minutes; it may cost money. Preview before applying.",
   };
 }
 
@@ -119,15 +134,20 @@ export const creativeTools: BuiltinTool[] = [
   tool("companion_state", "查看頭像狀態", "Get avatar type and image setup readiness. No files, credentials, images or prompts.",
     z.strictObject({}), (_, ctx) => {
       const { avatar, generationAvailable, frameMs, playOnIdle } = context(ctx);
-      return { avatar, generationAvailable, frameMs, playOnIdle, actions: action.options, approval: "review generation and save separately" };
+      return { avatar, generationAvailable, frameMs, playOnIdle, actions: action.options, targets: target.options, approval: "review generation and apply in chat" };
     }),
   tool("animation_timing", "規劃八格節奏", "Plan an eight-frame loop. Returns supported frame duration and frame start times in ms.",
     z.strictObject({ durationMs: z.number().int().min(640).max(2400) }), ({ durationMs }) => {
       const frameMs = Math.round(durationMs / 8);
       return { frameMs, durationMs: 8 * frameMs, startsMs: Array.from({ length: 8 }, (_, i) => i * frameMs) };
     }),
-  tool("drawing_draft", "草擬靜態頭像", "Suggest an editable portrait prompt in companion settings. No image request or save.",
+  tool("animation_play", "播放夥伴動作", "Play up to four actions in order now in the open companion chat. Spin is a local turn effect. No drawing or changes.",
+    z.strictObject({ actions: z.array(motion).min(1).max(4) }), ({ actions }, ctx) => ({
+      status: context(ctx).play(actions) ? "sent_to_chat" : "no_viewer", actions,
+    })),
+  tool("drawing_draft", "草擬靜態頭像", "Show a portrait review card in chat. No image request or save.",
     z.strictObject({ prompt }), ({ prompt }, ctx) => propose(ctx, { kind: "portrait", prompt })),
-  tool("animation_draft", "草擬逐格動畫", "Suggest an editable eight-frame loop prompt in companion settings. No image request or save.",
-    z.strictObject({ action, prompt }), ({ action, prompt }, ctx) => propose(ctx, { kind: "animation", action, prompt })),
+  tool("animation_draft", "草擬逐格動畫", "Show a new loop review card in chat. Choose target yourself (review includes thinking). No image request or save.",
+    z.strictObject({ action, prompt, target: target.optional() }),
+    ({ action, prompt, target }, ctx) => propose(ctx, { kind: "animation", action, prompt, target: target ?? (action === "spin" ? "idle" : "working") })),
 ];

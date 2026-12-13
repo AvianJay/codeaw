@@ -1176,7 +1176,7 @@ Node sandbox is provided. An attempted unavailable runtime call blocks its batch
 the separate, privileged `shell` tool is not a substitute for isolation.
 
 **Companion artwork skills.** Normal interactive turns on either model protocol
-also expose six typed native tools. The paired app can show the built-in catalog
+also expose seven typed native tools. The paired app can show the built-in catalog
 from `get.skills` (an array of `{id, title, description}`). No skill files, paths,
 URLs, installers, executable code, external tools or extra permissions are loaded.
 
@@ -1187,17 +1187,39 @@ URLs, installers, executable code, external tools or extra permissions are loade
 | `companion_state` | `{}` | Avatar kind, generation setup, supported actions and current loop timing if set; no paths, images, credentials or prompts |
 | `animation_timing` | `{durationMs: 640..2400}` | Nearest supported eight-frame loop duration, frame interval and eight start times in ms |
 | `drawing_draft` | `{prompt}` | Suggest an editable static avatar description |
-| `animation_draft` | `{prompt, action}` | Suggest an editable working, spin or custom loop description |
+| `animation_draft` | `{prompt, action, target?}` | Suggest an editable working, spin or custom loop and choose the destination track |
+| `animation_play` | `{actions: [...]}` | Send a temporary sequence of 1–4 actions to the open chat. Never generates or saves artwork. |
+
+Track names: `idle`, `working`, `running`, `runningLeft`, `waving`, `jumping`,
+`failed`, `waiting`, `responding` and `review`. Omitted targets default to
+`idle` for spins, otherwise `working`. Thinking shares the review track;
+gaze cells are reserved. Playback adds `thinking`, `look` and a local `spin`
+effect. A successful play emits a live-only `_codeaw/companion/play`
+notification with `{sessionId, actions}` to attached subscribers. It is not a
+history entry or guarantee that a device displayed it. The app respects
+reduced motion; the latest cue replaces any active sequence.
 
 Drafts are text suggestions, **not** generation, approval, or image storage.
 Only interactive turns can suggest them, even in `full` mode. Strict schemas
 reject extra arguments such as approval flags, credentials and attachments. Draft
 prompts are limited to 1,500 characters. The paired app reads `get.artDrafts`:
-up to four newest `{id, kind: "portrait"|"animation", prompt, action?}` entries
+up to four newest `{id, kind: "portrait"|"animation", prompt, action?, target?}` entries
 across the bridge. The in-memory list expires entries after 30 minutes and
 doesn't survive bridge restart. As with other tools, the originating chat can
 still contain the tool call in its history. Draft IDs grant no authority; the
 user can edit the text and separately confirm the exact provider and request.
+
+The bridge emits a `companion_art` card containing `draftId`, `animated`,
+`target?` and `expiresAt` (Unix milliseconds) only. The app resolves the live
+draft in its originating chat via `art/review`; replay does not generate artwork.
+For a card-initiated request, include `artReview: {draftId, sessionId, expectedPetId,
+expectedProvider}` in the generation parameters and the subsequent configure
+settings. Use null for an absent pet. The bridge validates the live draft,
+provider and avatar immediately before dispatch, removes this context from
+the image request, and consumes the draft only upon a successful avatar save.
+The app packs eight generated poses into the chosen track, sampling to its
+native length for shorter tracks. Existing v3 work timing and gaze are
+preserved; replacing idle disables the optional work-on-idle override.
 
 **Native files.** `copy_file` (up to 64 MiB) and `move_file` (same filesystem
 with hard-link support) take `source` and `destination` and never overwrite.
@@ -1285,6 +1307,7 @@ files. Restoration by opaque ID never replaces an existing fact.
 | `_codeaw/companion/get` | – | settings without the key (`configured` says whether one is set), `mcpServers`, `pets` |
 | `_codeaw/companion/configure` | `{settings}` (any of `enabled`, `paused`, `protocol`, `baseUrl`, `apiKey`, `model`, `effort`, `fast`, `utilityModel`, `mode`, `persona`, `briefing`, `checkins`, `quietHours` (null clears), `importClaudeMcp`, `disabledMcpServers`) | like `get`; written to `config.yaml` keeping comments |
 | `_codeaw/companion/home` | – | `{sessionId}` of the home chat, created on first use |
+| `_codeaw/companion/art/review` | `{sessionId, draftId}` | Companion info scoped to this one live draft, or `{}` for a stale or unrelated reference |
 | `_codeaw/companion/pets` | – | `{pets: [{id, displayName, description, mimeType, size}]}` from `$CODEX_HOME/pets` |
 | `_codeaw/companion/portrait/generate` | `{id, model, prompt, expectedBaseUrl}` | `{image}` (base64 preview only); explicitly requested, potentially billable |
 | `_codeaw/companion/animation/generate` | `{id, model, prompt, action, expectedBaseUrl, expectedProvider, approved: true}` | `{image, columns: 4, rows: 2, action}`; one potentially billable grid, not a save |
@@ -1351,8 +1374,16 @@ Generation is a separate paired-device operation, not a tool or chat turn.
 The bridge checks that the saved, enabled, non-Den provider with a key still
 matches `expectedBaseUrl`, then makes one non-redirecting request to
 `POST <apiBase>/images/generations` with `{model, prompt, n: 1}` over HTTPS
-or loopback HTTP. Only `data[0].b64_json` is accepted (8 MiB decoded; no URL
-downloads). One job per connection, 120-second timeout, no automatic retries.
+or loopback HTTP. The bridge normalizes a single inline result to canonical
+base64. Supported forms are `data[0].b64_json`, `data[0].url` containing an
+inline image data URI, `output[].type = image_generation_call` with a
+completed `result`, an Images API `image_generation.completed` event, or a
+PNG/JPEG/WebP response with the corresponding image content type. It does
+not follow external image URLs or use partial frames. A portrait is limited
+to 8 MiB decoded (12 MiB envelope); a frame grid to 16 MiB (24 MiB envelope).
+One job per connection, 300-second deadline, no automatic retries. Failures
+report bounded codes such as `[IMAGE_TIMEOUT]`, `[IMAGE_HTTP_429]` and
+`[IMAGE_URL]`, never upstream bodies, prompts or credentials.
 Cancellation or disconnect cannot guarantee that the provider stopped billing.
 Preview does not change settings: the client must explicitly submit a
 normalized frame or sheet through `configure` to use it.
@@ -1365,10 +1396,15 @@ submissions and refuses to repeat an ID, including after cancellation. An
 `action` of `working`, `spin` or `custom` selects the motion brief. The bridge
 adds fixed instructions for eight coherent poses in a 4×2 grid to the reviewed
 text, never an existing avatar, photo, chat attachment, memory or draft ID.
-The provider must return one base64 image, not eight separate images. The app
+The provider must return one inline image, not eight separate images. The app
 must decode a static sheet, validate its dimensions and inspect the eight cells
 before packing or saving it. Alignment and character consistency depend on
 the image model: preview the loop and reject bad results before saving.
+The app rounds shared cell boundaries for odd width or height, validates all
+eight frames, and samples the loop evenly for shorter target rows. It replaces
+only the selected motion, preserving other tracks and any gaze rows. A failed
+source atlas load can be retried from the same in-memory grid without calling
+the image endpoint again.
 Existing static portrait generation remains compatible with older clients.
 
 ### Local tasks

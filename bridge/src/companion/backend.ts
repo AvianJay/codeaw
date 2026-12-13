@@ -462,7 +462,7 @@ export class CompanionBackend implements AgentBackend {
         const ctx: ToolContext = {
           cwd: chat.cwd, filePath: this.service.filePaths(chat.cwd), runId: runtime.runId, sessionId: extId(this.id, chat.id), signal, scheduled: chat.transient, memory: this.service.memory, scheduler: this.service.scheduler,
           homeSessionId: this.service.homeSessionId(),
-          art: chat.transient ? undefined : this.service.artContext(),
+          art: chat.transient ? undefined : this.service.artContext(extId(this.id, chat.id)),
           progress: (text) => this.emit(chat, { sessionUpdate: "tool_call_update", toolCallId, content: [{ type: "content", content: { type: "text", text: "```\n" + clip(text.trim(), 8000) + "\n```" } }] }),
         };
         const out = await entry.tool.run(args, ctx);

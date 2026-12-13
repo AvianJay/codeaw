@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:codeaw/acp/jsonrpc.dart';
 import 'package:codeaw/app_state.dart';
 import 'package:codeaw/data/bridge_client.dart';
 import 'package:codeaw/data/companion.dart';
@@ -178,6 +179,63 @@ void main() {
     expect(settings.keys, isNot(contains('prompt')));
     expect(settings.keys, isNot(contains('replaceAnimationId')));
     expect(c.cancelled, isNull);
+  });
+
+  testWidgets('CPA failures describe the stage without showing the upstream body', (tester) async {
+    final c = await _open(tester, overrides: {'supportsAnimations': true, 'provider': 'cpa'});
+    c.wait = Completer();
+    await tester.tap(find.text('AI 逐格動畫'));
+    await tester.pumpAndSettle();
+    final fields = find.descendant(of: find.byType(AlertDialog), matching: find.byType(TextField));
+    await tester.enterText(fields.at(0), 'gpt-image-2.6');
+    await tester.enterText(fields.at(1), '貓咪轉圈');
+    await tester.tap(find.text('產生 8 格'));
+    await tester.pump();
+    c.wait!.completeError(RpcError(-32602, 'Image generation failed [IMAGE_HTTP_429] NEVER_SHOW_THIS'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('HTTP 429'), findsOneWidget);
+    expect(find.textContaining('NEVER_SHOW_THIS'), findsNothing);
+    expect(c.saved, isNull);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('a missing original atlas can reuse one paid grid for a local preview', (tester) async {
+    // The test HTTP client intentionally fails the original pet's sprite load.
+    final c = await _open(
+      tester,
+      overrides: {
+        'supportsAnimations': true,
+        'persona': {'name': 'cat', 'petId': 'miu-meo'},
+      },
+    );
+    await tester.tap(find.text('AI 逐格動畫'));
+    await tester.pumpAndSettle();
+    final dialog = find.byType(AlertDialog);
+    final fields = find.descendant(of: dialog, matching: find.byType(TextField));
+    await tester.enterText(fields.at(0), 'gpt-image-2.6');
+    await tester.enterText(fields.at(1), '貓咪轉圈');
+    await tester.tap(find.text('產生 8 格'));
+    await tester.pump();
+    expect(c.generated, isNotNull);
+    final retry = find.textContaining('沿用剛才的圖片重做預覽（不再生圖）');
+    await _waitFor(tester, retry);
+    expect(find.textContaining('已收到新圖'), findsOneWidget);
+    c.generated = null;
+    final checkbox = find.descendant(of: dialog, matching: find.byType(CheckboxListTile)).first;
+    await tester.ensureVisible(checkbox);
+    await tester.pumpAndSettle();
+    await tester.tap(checkbox);
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(retry);
+    await tester.pumpAndSettle();
+    await tester.tap(retry);
+    await tester.pump();
+    await _waitFor(tester, find.byTooltip('下一格'));
+    expect(c.generated, isNull);
+    expect(c.saved, isNull);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
   });
 
   testWidgets('animation cancel aborts the same job and ignores a late paid response', (tester) async {

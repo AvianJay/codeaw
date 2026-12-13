@@ -158,10 +158,11 @@ export class FrontendConnection implements ClientHandle {
         return { sessionId: await c.ensureHome() };
       }))
       .onRequest("_codeaw/companion/tools/list", passthrough, () => companionCall(c => c.catalog()))
+      .onRequest("_codeaw/companion/art/review", passthrough, ctx => companionCall(c => c.reviewArt(ctx.params)))
       .onRequest("_codeaw/companion/portrait/generate", passthrough, ctx =>
-        companionCall(c => this.portraits.generate(c.config, c.fetchImpl, ctx.params, ctx.signal)))
+        companionCall(c => this.portraits.generate(c.config, c.fetchImpl, c.artRequest(ctx.params, "portrait"), ctx.signal)))
       .onRequest("_codeaw/companion/animation/generate", passthrough, ctx =>
-        companionCall(c => this.portraits.generateAnimation(c.config, c.fetchImpl, ctx.params, ctx.signal)))
+        companionCall(c => this.portraits.generateAnimation(c.config, c.fetchImpl, c.artRequest(ctx.params, "animation"), ctx.signal)))
       .onRequest("_codeaw/companion/portrait/cancel", passthrough, ctx =>
         ({ cancelled: typeof ctx.params.id === "string" && this.portraits.cancel(ctx.params.id) }))
       .onRequest("_codeaw/companion/pets", passthrough, () => companionCall((c) => ({ pets: c.pets() })))

@@ -4,14 +4,13 @@ import path from "node:path";
 import { crc32, deflateSync } from "node:zlib";
 import type { CompanionConfig } from "../config.js";
 import { apiBase } from "./llm.js";
-import { animationPixels, animationRequest, checkFrameImage, framePrompt, type AnimationAction, type AnimationPlayback } from "./animation.js";
+import { readGeneratedImage, ImageFailure } from "./generated-image.js";
+import { animationPixels, animationRequest, framePrompt, type AnimationAction, type AnimationPlayback } from "./animation.js";
 
 // Reserved IDs are content-addressed so a client never mistakes a cached old portrait for its replacement.
 const PORTRAIT_ID = /^codeaw-portrait-[0-9a-f]{64}$/;
 const ANIMATION_ID = /^codeaw-animation-[0-9a-f]{64}$/;
 const MAX_EDGE = 512;
-const MAX_GENERATED_BYTES = 8 * 1024 * 1024;
-const MAX_JSON_BYTES = 12 * 1024 * 1024;
 
 function chunk(type: string, payload: Buffer): Buffer {
   const bytes = Buffer.alloc(payload.length + 12);
@@ -123,34 +122,6 @@ export function withPortrait<T extends { persona: { petId?: string } }>(
   return result;
 }
 
-async function readGeneratedImage(response: Response, grid: boolean): Promise<string> {
-  const reader = response.body?.getReader();
-  if (!reader) throw new Error("Empty response");
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      size += value.byteLength;
-      if (size > MAX_JSON_BYTES) throw new Error("Response too large");
-      chunks.push(value);
-    }
-  } finally {
-    await reader.cancel().catch(() => {});
-  }
-  const data = JSON.parse(Buffer.concat(chunks).toString("utf8"))?.data;
-  const encoded = Array.isArray(data) ? data[0]?.b64_json : undefined;
-  // Do not fetch arbitrary image URLs returned by a provider.
-  if (typeof encoded !== "string" || !encoded.length || encoded.length > 4 * Math.ceil(MAX_GENERATED_BYTES / 3)) {
-    throw new Error("Expected base64 image");
-  }
-  const decoded = Buffer.from(encoded, "base64");
-  if (decoded.length > MAX_GENERATED_BYTES || decoded.toString("base64") !== encoded) throw new Error("Bad image");
-  if (grid) checkFrameImage(decoded);
-  return encoded;
-}
-
 /** Not a capability probe. Reuse only the saved model endpoint/key, never
  * a Den or pairing token, URL credentials, a query or an insecure remote host. */
 export function imageEndpoint(config: CompanionConfig): URL | undefined {
@@ -212,7 +183,9 @@ export class PortraitJobs {
       this.submitted.add(id);
     }
     const controller = new AbortController();
-    const combined = AbortSignal.any([signal, controller.signal, AbortSignal.timeout(120_000)]);
+    // A high-detail sprite sheet can take more than two minutes on CPA.
+    const deadline = AbortSignal.timeout(300_000);
+    const combined = AbortSignal.any([signal, controller.signal, deadline]);
     this.pending = { id, controller };
     try {
       const response = await fetchImpl(endpoint.toString(), {
@@ -222,14 +195,16 @@ export class PortraitJobs {
       });
       if (!response.ok) {
         await response.body?.cancel().catch(() => {});
-        throw new Error("Generation failed");
+        throw new ImageFailure(`HTTP_${response.status}`);
       }
       const image = await readGeneratedImage(response, !!action);
       combined.throwIfAborted();
       return { image };
-    } catch {
-      // Do not relay a vendor's raw response, request URL, prompt or credentials.
-      throw new Error(combined.aborted ? "Image request cancelled or timed out" : "Image generation failed. Check the image model and base64 output support.");
+    } catch (error) {
+      if (deadline.aborted) throw new ImageFailure("TIMEOUT");
+      if (combined.aborted) throw new Error("Image request cancelled");
+      if (error instanceof ImageFailure) throw error;
+      throw new ImageFailure("NETWORK");
     } finally {
       if (this.pending?.controller === controller) this.pending = undefined;
     }

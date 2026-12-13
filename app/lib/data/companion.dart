@@ -87,7 +87,13 @@ class CompanionInfo {
     for (final draft in (json['artDrafts'] as List? ?? const []).take(4))
       if (draft case {'kind': final String kind, 'prompt': final String prompt}
           when (kind == 'animation' || kind == 'portrait') && prompt.trim().isNotEmpty && prompt.length <= 1500)
-        (animated: kind == 'animation', prompt: prompt, action: draft['action'] is String ? draft['action'] as String : 'working'),
+        (
+          id: draft['id'] is String ? draft['id'] as String : '',
+          animated: kind == 'animation',
+          prompt: prompt,
+          action: draft['action'] is String ? draft['action'] as String : 'working',
+          target: draft['target'] is String ? draft['target'] as String : 'working',
+        ),
   ];
 
   List<CompanionSkill> get skills => [
@@ -102,7 +108,7 @@ class CompanionInfo {
       .toList();
 }
 
-typedef ArtDraft = ({bool animated, String prompt, String action});
+typedef ArtDraft = ({String id, bool animated, String prompt, String action, String target});
 typedef CompanionSkill = ({String id, String title, String description});
 
 class CompanionMemory {
@@ -256,6 +262,12 @@ class CompanionApi extends ChangeNotifier {
     return info!;
   }
 
+  Future<CompanionInfo?> reviewArt(String sessionId, String draftId) async {
+    final review = CompanionInfo(await _call('art/review', {'sessionId': sessionId, 'draftId': draftId}));
+    final drafts = review.artDrafts;
+    return drafts.length == 1 && drafts.first.id == draftId ? review : null;
+  }
+
   Future<Map<String, dynamic>> discoverModels(Map<String, dynamic> endpoint, {bool refresh = false}) =>
       _call('models', {...endpoint, 'refresh': refresh});
 
@@ -354,9 +366,11 @@ class CompanionApi extends ChangeNotifier {
     required String model,
     required String prompt,
     required String expectedBaseUrl,
+    Map<String, dynamic>? review,
   }) async {
     final result = await _call('portrait/generate', {
       'id': id, 'model': model, 'prompt': prompt, 'expectedBaseUrl': expectedBaseUrl,
+      'artReview': ?review,
     });
     return result['image'] as String;
   }
@@ -368,6 +382,7 @@ class CompanionApi extends ChangeNotifier {
     required String prompt,
     required String action,
     required CompanionInfo saved,
+    Map<String, dynamic>? review,
   }) async {
     final result = await _call('animation/generate', {
       'id': id,
@@ -376,6 +391,7 @@ class CompanionApi extends ChangeNotifier {
       'action': action,
       'expectedBaseUrl': saved.baseUrl,
       'expectedProvider': saved.json['provider'],
+      'artReview': ?review,
       'approved': true,
     });
     if (result['columns'] != 4 || result['rows'] != 2 || result['action'] != action) {

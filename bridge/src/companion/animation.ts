@@ -79,12 +79,14 @@ export function framePrompt(subject: string, motion: AnimationAction): string {
 
 /** The app decodes and checks individual cels before preview. Reject non-image
  * provider responses here too, before crossing the paired connection. */
-export function checkFrameImage(bytes: Buffer): void {
+export function checkFrameImage(bytes: Buffer, grid = true): void {
   if (bytes.length >= 33 && bytes.subarray(0, 8).toString("hex") === "89504e470d0a1a0a" &&
       bytes.toString("ascii", 12, 16) === "IHDR") {
     const w = bytes.readUInt32BE(16), h = bytes.readUInt32BE(20);
-    if (w >= 128 && h >= 64 && w % 4 === 0 && h % 2 === 0 &&
-        w <= 8192 && h <= 8192 && w * h <= 24_000_000) return;
+    // The app rounds the grid boundaries, so odd edges are legitimate.
+    if (w < (grid ? 128 : 1) || h < (grid ? 64 : 1) ||
+        w > 8192 || h > 8192 || w * h > 24_000_000) throw new RangeError("Image size");
+    return;
   }
   if (bytes.length >= 24 && ((bytes.readUInt16BE(0) === 0xffd8 && bytes[2] === 0xff) ||
       (bytes.toString("ascii", 0, 4) === "RIFF" && bytes.toString("ascii", 8, 12) === "WEBP"))) return;

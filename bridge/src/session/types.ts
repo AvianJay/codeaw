@@ -21,6 +21,7 @@ export interface CardFile {
 
 /** Something an agent asked the app to present, through the bridge's own MCP tools. */
 export type Card =
+  | { kind: "companion_art"; draftId: string; animated: boolean; target?: string; expiresAt: number }
   | { kind: "files"; turnPromptId?: string; title?: string; files: CardFile[] }
   | { kind: "conversation"; sessionId: string; title: string }
   | { kind: "replies"; replies: string[] }
