@@ -93,6 +93,21 @@ export class BridgeRuntime {
   private async handle(request: ControlRequest): Promise<unknown> {
     switch (request.command) {
       case "status": return this.status();
+      // Local IPC only. Pairing and selection edits never traverse an HTTP
+      // listener, a model tool, or the generic ACP command dispatcher.
+      case "denStatus": return this.bridge?.den.status();
+      case "denRefresh": {
+        if (!this.bridge) throw new Error("Bridge is not running");
+        const den = this.bridge.den;
+        await den.refresh();
+        return den.status();
+      }
+      case "denRuns": {
+        if (!this.bridge) throw new Error("Bridge is not running");
+        const manager = this.bridge.manager;
+        if (typeof request.runId === "string") return manager.denRun(request.runId);
+        return manager.listRuns({ all: true }).runs.map(({ runId, kind, state, updatedAt }) => ({ runId, kind, state, updatedAt }));
+      }
       case "poll": { const page = this.page; this.page = undefined; return { ...this.status(), page }; }
       case "show": {
         if (request.page !== undefined && !["pair", "settings", "devices", "agents", "updates"].includes(String(request.page))) throw new Error("Unknown desktop page");

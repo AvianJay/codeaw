@@ -34,8 +34,10 @@ export class Controls {
       const now = Date.now();
       const status = expired || now >= a.expiresAt ? "expired" : "resolved";
       const accepted = db.prepare(`UPDATE approvals SET status=?,decision=?,decidedAt=?,revision=revision+1
-        WHERE requestId=? AND sessionId=? AND digest=? AND revision=1 AND status='pending' RETURNING requestId`)
-        .get(status, status === "expired" ? "cancel" : decision, now, a.requestId, a.sessionId, a.digest);
+        WHERE requestId=? AND sessionId=? AND digest=? AND runId=? AND operationId=? AND kind=? AND expiresAt=?
+          AND revision=1 AND status='pending' RETURNING requestId`)
+        .get(status, status === "expired" ? "cancel" : decision, now, a.requestId, a.sessionId, a.digest,
+          a.runId ?? "", a.operationId ?? "", a.kind, a.expiresAt);
       return !!accepted && status === "resolved";
     });
   }

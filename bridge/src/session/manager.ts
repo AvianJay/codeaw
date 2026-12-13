@@ -328,6 +328,18 @@ export class SessionManager implements AgentHandlers, McpHost {
     return { reconciled: true };
   }
 
+  /** Trusted local IPC / outbound publisher only. Never load a session or
+   * trigger a provider, and never treat a storage fault as a deletion. */
+  denRun(runId: string) {
+    const run = this.runs.get(runId);
+    this.requireRuntime();
+    if (!run) return;
+    const { kind, state, revision, attempt, createdAt, updatedAt } = run;
+    const attention: "input" | "approval" | "quota" | undefined = (state === "waiting" && (run.reason === "approval" || run.reason === "input")) ||
+      (state === "paused" && run.reason === "quota") ? run.reason : undefined;
+    return { runId, kind, state, revision, attempt, createdAt, updatedAt, attention };
+  }
+
   runDetails(params: Record<string, unknown>) {
     const s = this.requireLoaded(params.sessionId);
     const run = typeof params.runId === "string" ? this.runs.get(params.runId)

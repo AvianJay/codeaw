@@ -51,7 +51,13 @@ export class PathGuard {
     private readonly readableRoots: () => string[] = () => [],
     /** Single files an agent showed to the user; takes a resolved path. */
     private readonly shared: (file: string) => boolean = () => false,
+    /** Resolved local credentials: not workspaces, even in all-paths mode. */
+    private readonly privateRoots: readonly string[] = [],
   ) {}
+
+  isPrivate(real: string): boolean {
+    return this.privateRoots.some(root => isInside(root, real));
+  }
 
   get allowsAllPaths(): boolean { return this.allowAllPaths(); }
 
@@ -60,6 +66,7 @@ export class PathGuard {
     const out: { path: string; source: "config" | "session" | "filesystem" }[] = [];
     const add = (p: string, source: "config" | "session" | "filesystem") => {
       const real = realPath(p);
+      if (this.isPrivate(real)) return;
       try { if (!fs.statSync(real).isDirectory()) return; } catch { return; }
       const key = process.platform === "win32" ? real.toLowerCase() : real;
       if (seen.has(key)) return;
@@ -89,7 +96,7 @@ export class PathGuard {
         const normalized = normalizeWindowsDrivePath(p);
         if (path.isAbsolute(normalized)) {
           const real = realPath(normalized);
-          if (this.shared(real)) return real;
+          if (!this.isPrivate(real) && this.shared(real)) return real;
         }
       }
       throw error;
@@ -101,7 +108,7 @@ export class PathGuard {
     const normalized = normalizeWindowsDrivePath(p);
     if (!path.isAbsolute(normalized)) throw acp.RequestError.invalidParams(undefined, "path must be absolute");
     const real = realPath(normalized);
-    if (!this.allowAllPaths() && !roots.some((root) => isInside(root, real))) {
+    if (this.isPrivate(real) || (!this.allowAllPaths() && !roots.some((root) => isInside(root, real)))) {
       throw acp.RequestError.invalidParams(undefined, "Path is outside the allowed workspaces");
     }
     return real;
@@ -131,6 +138,7 @@ export function createDirectory(guard: PathGuard, parentPath: unknown, name: unk
     throw acp.RequestError.invalidParams(undefined, "資料夾名稱不可含路徑、特殊字元或 Windows 保留名稱");
   }
   const target = path.join(parent, name);
+  if (guard.isPrivate(target)) throw acp.RequestError.invalidParams(undefined, "Folder name is reserved");
   try { fs.mkdirSync(target, { recursive: false }); }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code === "EEXIST") throw acp.RequestError.invalidParams(undefined, "同名檔案或資料夾已存在，請換一個名稱");
@@ -150,6 +158,7 @@ export function listDir(guard: PathGuard, p: unknown): { path: string; parent?: 
   const entries: DirEntry[] = [];
   for (const d of dirents) {
     const full = path.join(dir, d.name);
+    if (guard.isPrivate(d.isSymbolicLink() ? realPath(full) : full)) continue;
     let size = 0;
     let mtime = "";
     let type: DirEntry["type"] = d.isDirectory() ? "dir" : d.isSymbolicLink() ? "link" : "file";
