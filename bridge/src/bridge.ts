@@ -6,11 +6,13 @@ import { AgentRegistry } from "./backend/registry.js";
 import { PushNotifier } from "./notify/ntfy.js";
 import { LiveActivityPush } from "./notify/live-activity.js";
 import path from "node:path";
-import { expandHome } from "./util/paths.js";
+import { expandHome, realPath } from "./util/paths.js";
 import { DeviceStore } from "./server/auth.js";
 import { PathGuard } from "./server/ext.js";
 import { createHttpHandlers } from "./server/http.js";
 import { UploadStore } from "./server/uploads.js";
+import { pairingDirectory } from "./den/connection.js";
+import { DenPublisher } from "./den/publisher.js";
 import { SessionManager, type ManagerOptions } from "./session/manager.js";
 import { SessionStore } from "./session/store.js";
 import { AutoAcceptStore, baseAutoAcceptFromConfig } from "./session/auto-accept.js";
@@ -61,6 +63,7 @@ export interface BridgeOptions {
 export interface Bridge {
   webRoot?: string;
   manager: SessionManager;
+  den: DenPublisher;
   registry: AgentRegistry;
   companion: CompanionService;
   devices: DeviceStore;
@@ -133,6 +136,7 @@ export async function startBridge(loaded: LoadedConfig, opts: BridgeOptions = {}
     try { await mcp.start(); manager.mcp = mcp; }
     catch (err) { log.warn(`agents will not get codeaw tools: ${(err as Error).message}`); mcp = undefined; }
   }
+  const den = new DenPublisher(home, () => registry.ids(), id => manager.denRun(id), opts.fetchImpl);
   manager.start();
   companion.manager = manager;
   if (CompanionService.wanted(loaded)) companion.start();
@@ -140,7 +144,8 @@ export async function startBridge(loaded: LoadedConfig, opts: BridgeOptions = {}
   uploads.prune();
   const pruneUploads = setInterval(() => uploads.prune(), 12 * 60 * 60_000);
   pruneUploads.unref();
-  const guard = new PathGuard(() => config.workspaces, () => manager.knownCwds(), () => config.filesystem.allowAllPaths, () => [uploads.dir], (file) => manager.isShared(file));
+  const guard = new PathGuard(() => config.workspaces, () => manager.knownCwds(), () => config.filesystem.allowAllPaths, () => [uploads.dir],
+    (file) => manager.isShared(file), [pairingDirectory(realPath(home))]);
   manager.pathGuard = guard;
   const terminals = new TerminalManager(guard);
   const desktop = new DesktopManager({ devices, enabled: () => config.remoteDesktop.enabled,
@@ -182,6 +187,7 @@ export async function startBridge(loaded: LoadedConfig, opts: BridgeOptions = {}
   const stop = (): Promise<void> => stopping ??= (async () => {
     if (retry) clearInterval(retry);
     clearInterval(pruneUploads);
+    den.stop();
     notifier.dispose();
     cpa.stop();
     liveActivity.dispose();
@@ -269,8 +275,10 @@ export async function startBridge(loaded: LoadedConfig, opts: BridgeOptions = {}
 
   // Tailscale may come up after us (boot, VPN reconnect): keep trying to bind its address.
   startRetry();
+  void den.refresh();
 
   return {
+    den,
     webRoot,
     manager,
     registry,

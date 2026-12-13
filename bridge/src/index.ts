@@ -2,6 +2,7 @@
 import path from "node:path";
 import { parseArgs } from "node:util";
 import { defaultConfigFile, loadConfig, writeDefaultConfig, type LoadedConfig } from "./config.js";
+import { denCommand } from "./den/cli.js";
 import { DeviceStore } from "./server/auth.js";
 import { logger, setLogLevel } from "./util/log.js";
 import { terminalQr } from "./util/qr.js";
@@ -40,6 +41,7 @@ Commands:
   autostart <action> install / uninstall / status (Windows/macOS login tray)
   init             Write a starter config if none exists
   pair             Print a QR / one-time code (valid 5 minutes)
+  den <action>     Optional Tako read-only: pair [https-url] / runs / share <run-id> / unshare <run-id> / status / doctor / disconnect
   devices          List paired devices
   revoke <id|name> Remove a paired device
   service <action> install / uninstall / start / stop / restart / status
@@ -100,6 +102,7 @@ async function main(): Promise<void> {
   };
 
   switch (command) {
+    case "den": return denCommand(file, ensureConfig(file).home, positionals.slice(1));
     case "init": {
       process.stdout.write(writeDefaultConfig(file) ? `Wrote ${file}\n` : `${file} already exists\n`);
       return;
