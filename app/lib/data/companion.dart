@@ -233,6 +233,12 @@ class CompanionApi extends ChangeNotifier {
     return info!;
   }
 
+  Future<Map<String, dynamic>> discoverModels(Map<String, dynamic> endpoint, {bool refresh = false}) =>
+      _call('models', {...endpoint, 'refresh': refresh});
+
+  Future<Map<String, dynamic>> provisionCpa(String endpoint, {String? managementKey}) =>
+      _call('provisionCpa', {'endpoint': endpoint, 'managementKey': ?managementKey, 'confirm': true});
+
   Future<String> home() async => '${(await _call('home'))['sessionId']}';
 
   Future<Map<String, dynamic>> tasks() => _call('tasks/list');

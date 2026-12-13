@@ -31,6 +31,7 @@ import { promisify } from "node:util";
 import { listenPrivateHttp, type PrivateHttpListener } from "./remote-desktop/private-http.js";
 import type { BridgeUpdater } from "./updater.js";
 import { McpServer } from "./mcp/server.js";
+import { credentialDirectory } from "./companion/providers.js";
 import { CompanionService } from "./companion/service.js";
 import { COMPANION_AGENT_ID } from "./companion/backend.js";
 
@@ -145,7 +146,7 @@ export async function startBridge(loaded: LoadedConfig, opts: BridgeOptions = {}
   const pruneUploads = setInterval(() => uploads.prune(), 12 * 60 * 60_000);
   pruneUploads.unref();
   const guard = new PathGuard(() => config.workspaces, () => manager.knownCwds(), () => config.filesystem.allowAllPaths, () => [uploads.dir],
-    (file) => manager.isShared(file), [pairingDirectory(realPath(home))]);
+    (file) => manager.isShared(file), [pairingDirectory(realPath(home)), credentialDirectory(realPath(home))]);
   manager.pathGuard = guard;
   const terminals = new TerminalManager(guard);
   const desktop = new DesktopManager({ devices, enabled: () => config.remoteDesktop.enabled,

@@ -149,8 +149,10 @@ export class FrontendConnection implements ClientHandle {
       .onRequest("_codeaw/cpa/status", passthrough, () => cpa.status())
       .onRequest("_codeaw/cpa/configure", passthrough, (ctx) => cpaResult(Promise.resolve(cpa.configure(ctx.params))))
       .onRequest("_codeaw/cpa/forget", passthrough, () => cpa.forget())
-      .onRequest("_codeaw/companion/get", passthrough, () => companionCall((c) => ({ ...c.info(), pets: c.pets() })))
-      .onRequest("_codeaw/companion/configure", passthrough, (ctx) => companionCall((c) => ({ ...c.configure(ctx.params.settings ?? {}), pets: c.pets() })))
+      .onRequest("_codeaw/companion/models", passthrough, ctx => companionCall(c => c.discoverModels(ctx.params)))
+      .onRequest("_codeaw/companion/provisionCpa", passthrough, ctx => companionCall(c => c.provisionCpa(cpa.companionProvisioner(ctx.params))))
+      .onRequest("_codeaw/companion/get", passthrough, () => companionCall((c) => ({ ...c.info(), pets: c.pets(), cpaEndpoint: cpa.status().endpoint })))
+      .onRequest("_codeaw/companion/configure", passthrough, (ctx) => companionCall((c) => ({ ...c.configure(ctx.params.settings ?? {}), pets: c.pets(), cpaEndpoint: cpa.status().endpoint })))
       .onRequest("_codeaw/companion/home", passthrough, () => companionCall(async (c) => {
         if (!c.enabled) throw new Error("Turn on the companion first");
         return { sessionId: await c.ensureHome() };

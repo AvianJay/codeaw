@@ -81,8 +81,12 @@ Future<_Client> _open(WidgetTester tester, {Map<String, dynamic> overrides = con
 Future<void> _dialog(WidgetTester tester) async {
   await tester.tap(find.text('AI 生圖'));
   await tester.pumpAndSettle();
-  expect(find.textContaining('images.example.test'), findsOneWidget);
-  final fields = find.descendant(of: find.byType(AlertDialog), matching: find.byType(TextField));
+  final dialog = find.byType(AlertDialog);
+  expect(
+    find.descendant(of: dialog, matching: find.textContaining('images.example.test')),
+    findsOneWidget,
+  );
+  final fields = find.descendant(of: dialog, matching: find.byType(TextField));
   await tester.enterText(fields.at(0), 'portrait-1');
   await tester.enterText(fields.at(1), 'mint scarf');
   await tester.pumpAndSettle();

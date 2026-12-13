@@ -200,7 +200,7 @@ function quotaAvailable(provider: string, quota: CpaQuota): boolean {
   return windows.length > 0 && windows.every((window) => window.remainingPercent !== null && Number.isFinite(window.remainingPercent) && window.remainingPercent > 0);
 }
 
-/** Read-only CPA adapter. No credential downloads, token exposure, reset redemption, or model calls. */
+/** Read-only quota adapter. Only the explicit companion provisioning action may add a model key. */
 export class CpaUsageService {
   private readonly scopes = new Map<string, ScopeCache>();
   private settings?: CpaSettings;
@@ -228,6 +228,9 @@ export class CpaUsageService {
     const managementKey = typeof params.managementKey === "string" ? params.managementKey.trim() : "";
     const connection = cpaConnection({ endpoint: endpoint || existing?.endpoint || "", managementKey: managementKey || existing?.managementKey || "" });
     if (!managementKey && !existing?.managementKey) throw new Error("CPA Management Key required");
+    if (!managementKey && existing && connection.base.href !== cpaConnection(existing).base.href) {
+      throw new Error("變更 CPA 管理端點時請重新輸入 Management Key");
+    }
     this.settings = { endpoint: endpoint || connection.base.href.replace(/\/v[08]\/management$/, ""), managementKey: managementKey || existing!.managementKey };
     this.settingsStore?.save(this.settings);
     this.scopes.clear();
@@ -236,6 +239,56 @@ export class CpaUsageService {
     this.startAutoRefresh();
     void this.poll();
     return { supported: true, configured: true, endpoint: this.settings.endpoint };
+  }
+
+  /** App-only, never part of quota polling or the MCP tool catalog.
+   * A one-time admin key is scoped to this call and never goes into settings.
+   * A saved one can ONLY be used with the exact address the user confirmed. */
+  companionProvisioner(params: Json) {
+    const endpoint = typeof params.endpoint === "string" ? params.endpoint.trim() : "";
+    const oneTime = typeof params.managementKey === "string" && !!params.managementKey.trim();
+    if (params.confirm !== true || !endpoint || (!oneTime && endpoint !== this.settings?.endpoint)) {
+      throw new Error("請再次確認 CPA 管理端點");
+    }
+    const { base, key } = this.connection(oneTime ? { endpoint, managementKey: params.managementKey } : {});
+    if (endpoint.length > 2048 || /[?#\\\x00-\x20]/.test(endpoint) ||
+        (base.protocol !== "https:" && !["127.0.0.1", "[::1]", "localhost"].includes(base.hostname))) {
+      throw new Error("CPA 金鑰管理只允許 HTTPS 或本機回環位址");
+    }
+    const root = base.href.replace(/\/v[08]\/management$/, "");
+    return {
+      baseUrl: `${root}/v1`,
+      add: async (modelKey: string): Promise<boolean> => {
+        // CLIProxyAPI v8 supports v0's patchStringList. An absent old key is
+        // appended under its lock, an existing one is replaced with itself.
+        // Never PUT a list or PATCH v8 /config/access (replacement semantics).
+        let result: Response;
+        try {
+          result = await this.fetchImpl(`${root}/v0/management/api-keys`, {
+            method: "PATCH", redirect: "error", signal: AbortSignal.timeout(12_000),
+            headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
+            body: JSON.stringify({ old: modelKey, new: modelKey }),
+          });
+        } catch { return false; } // indeterminate: keep the same pending credential
+        if (result.status >= 400 && result.status < 500) {
+          await result.body?.cancel().catch(() => {});
+          throw new Error(`CPA 拒絕新增金鑰（HTTP ${result.status}）。請確認管理權限與 v0 PATCH 支援。`);
+        }
+        try {
+          const reader = result.body?.getReader();
+          if (!reader || !result.ok) { await reader?.cancel(); return false; }
+          const chunks: Uint8Array[] = [];
+          let bytes = 0;
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if ((bytes += value.length) > 4096) { await reader.cancel(); return false; }
+            chunks.push(value);
+          }
+          return JSON.parse(Buffer.concat(chunks).toString("utf8"))?.status === "ok";
+        } catch { return false; }
+      },
+    };
   }
 
   forget(): { supported: true; configured: false } {

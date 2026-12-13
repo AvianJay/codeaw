@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { execFileSync } from "node:child_process";
+import { checkPrivate, protect } from "../util/private-file.js";
 import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
@@ -35,29 +35,6 @@ const connectionSchema = grantSchema.extend({
   new Set(c.shares.map(s => s.runId)).size === c.shares.length);
 export type Connection = z.infer<typeof connectionSchema>;
 
-function protect(value: string, decrypt: boolean): string {
-  if (process.platform !== "win32") return value;
-  // DPAPI, CurrentUser only. Never pass either credential or code on argv.
-  const ps = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-  const script = "$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.Security; " +
-    "$v=[Console]::In.ReadToEnd(); $e=[Text.Encoding]::UTF8; $s=[Security.Cryptography.DataProtectionScope]::CurrentUser; " +
-    (decrypt
-      ? "[Console]::Write($e.GetString([Security.Cryptography.ProtectedData]::Unprotect([Convert]::FromBase64String($v),$null,$s)))"
-      : "[Console]::Write([Convert]::ToBase64String([Security.Cryptography.ProtectedData]::Protect($e.GetBytes($v),$null,$s)))");
-  try {
-    return execFileSync(ps, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
-      { encoding: "utf8", input: value, timeout: 5_000, windowsHide: true, stdio: "pipe" });
-  } catch { throw new Error("Cannot access the current user's Windows DPAPI store"); }
-}
-
-function checkPrivate(file: string, directory: boolean) {
-  const stat = fs.lstatSync(file);
-  if ((directory ? !stat.isDirectory() : !stat.isFile() || stat.nlink !== 1 || stat.size > 32768) ||
-      (process.platform !== "win32" && (stat.uid !== process.getuid?.() || (stat.mode & 0o077)))) {
-    throw new Error("Den pairing storage is not private; check ownership and permissions.");
-  }
-}
-
 export const pairingDirectory = (home: string) => path.join(home, "den-readonly");
 
 /** Owner-only directory + file (DPAPI envelope on Windows). Never in config,
@@ -73,8 +50,8 @@ export class ConnectionStore {
 
   read(): Connection | undefined {
     if (!fs.existsSync(this.file)) { this.cached = undefined; return; }
-    checkPrivate(this.dir, true);
-    checkPrivate(this.file, false);
+    checkPrivate(this.dir, true, "Den pairing");
+    checkPrivate(this.file, false, "Den pairing");
     const encoded = fs.readFileSync(this.file, "utf8");
     if (this.cached?.encoded === encoded) return structuredClone(this.cached.value);
     try {
@@ -86,7 +63,7 @@ export class ConnectionStore {
 
   async edit<T>(fn: (c: Connection | undefined, save: (next?: Connection) => void) => Promise<T>): Promise<T> {
     fs.mkdirSync(this.dir, { recursive: true, mode: 0o700 });
-    checkPrivate(this.dir, true);
+    checkPrivate(this.dir, true, "Den pairing");
     const lock = path.join(this.dir, "editing");
     try { fs.writeFileSync(lock, String(process.pid), { flag: "wx", mode: 0o600 }); }
     catch { throw new Error("Another Den configuration edit is in progress; retry when it finishes."); }
