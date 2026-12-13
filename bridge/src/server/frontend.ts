@@ -11,6 +11,7 @@ import { codeawMeta } from "../session/types.js";
 import { agentAuthRequired } from "../backend/authentication.js";
 import { bridgeUpdateClientStatus, type BridgeUpdater } from "../updater.js";
 import type { CompanionService } from "../companion/service.js";
+import { PortraitJobs } from "../companion/portraits.js";
 
 const log = logger("client");
 
@@ -41,6 +42,7 @@ export class FrontendConnection implements ClientHandle {
   private chain: Promise<void> = Promise.resolve();
   private readonly unsubscribeBridgeUpdate?: () => void;
   private disposed = false;
+  private readonly portraits = new PortraitJobs();
 
   constructor(
     readonly deviceName: string,
@@ -154,6 +156,10 @@ export class FrontendConnection implements ClientHandle {
         return { sessionId: await c.ensureHome() };
       }))
       .onRequest("_codeaw/companion/tools/list", passthrough, () => companionCall(c => c.catalog()))
+      .onRequest("_codeaw/companion/portrait/generate", passthrough, ctx =>
+        companionCall(c => this.portraits.generate(c.config, c.fetchImpl, ctx.params, ctx.signal)))
+      .onRequest("_codeaw/companion/portrait/cancel", passthrough, ctx =>
+        ({ cancelled: typeof ctx.params.id === "string" && this.portraits.cancel(ctx.params.id) }))
       .onRequest("_codeaw/companion/pets", passthrough, () => companionCall((c) => ({ pets: c.pets() })))
       .onRequest("_codeaw/companion/memory/list", passthrough, () => companionCall((c) => ({
         usage: c.memoryUsage(), profile: c.memory.profile(), hasProfileHistory: c.memory.hasProfile(),
@@ -290,6 +296,7 @@ export class FrontendConnection implements ClientHandle {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.portraits.cancel();
     this.unsubscribeBridgeUpdate?.();
     this.deps.manager.removeClient(this);
     this.deps.terminals.removeClient(this);

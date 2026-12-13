@@ -306,6 +306,40 @@ class CompanionApi extends ChangeNotifier {
           .map(CompanionActivity.new)
           .toList();
 
-  /// Bridge URL of a Codex pet's spritesheet.
+  /// Model IDs inferred by the bridge are suggestions, not capability guarantees.
+  Future<List<String>> portraitModels(CompanionInfo saved) async {
+    if (saved.json['provider'] == null) return const [];
+    try {
+      final result = await _call('models', {
+        'provider': saved.json['provider'], 'baseUrl': saved.baseUrl,
+      });
+      return (result['imageModels'] as List? ?? const []).whereType<String>()
+          .where((s) => s.trim().isNotEmpty && s.length <= 200).toSet().toList();
+    } catch (_) {
+      return const []; // Keep manual entry available even if /models is unavailable.
+    }
+  }
+
+  Future<String> generatePortrait({
+    required String id,
+    required String model,
+    required String prompt,
+    required String expectedBaseUrl,
+  }) async {
+    final result = await _call('portrait/generate', {
+      'id': id, 'model': model, 'prompt': prompt, 'expectedBaseUrl': expectedBaseUrl,
+    });
+    return result['image'] as String;
+  }
+
+  Future<void> cancelPortrait(String id) async {
+    try {
+      await _call('portrait/cancel', {'id': id});
+    } catch (_) {
+      // Closing the connection aborts the request on the bridge too.
+    }
+  }
+
+  /// Bridge URL of a Codex pet's spritesheet or a saved static portrait.
   Uri petUri(String id) => client.httpUri('/api/companion/pet/${Uri.encodeComponent(id)}/sprite');
 }

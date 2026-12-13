@@ -14,6 +14,7 @@ import { logger } from "../util/log.js";
 import { readJson, writeFileAtomic } from "../util/paths.js";
 import { COMPANION_AGENT_ID, CompanionBackend } from "./backend.js";
 import { ResponsesClient } from "./llm.js";
+import { isPortrait, portraitFile, withPortrait } from "./portraits.js";
 import { McpHub } from "./mcp-client.js";
 import { MemoryStore, MEMORY_TYPES } from "./memory.js";
 import { memoryExtractionPrompt } from "./prompt.js";
@@ -51,6 +52,7 @@ export interface CompanionInfo {
   utilityModel?: string;
   mode: "full" | "ask";
   persona: CompanionConfig["persona"];
+  supportsPortraits: boolean;
   briefing: CompanionConfig["briefing"];
   checkins: CompanionConfig["checkins"];
   quietHours?: { from: string; to: string };
@@ -301,6 +303,7 @@ export class CompanionService {
     return {
       enabled: !!this.loaded.config.companion?.enabled, configured: !!c.apiKey, agentId: COMPANION_AGENT_ID, homeSessionId: this.homeSessionId(),
       paused: c.paused, protocol: c.protocol, baseUrl: c.baseUrl, model: c.model, effort: c.effort, fast: c.fast, ...(c.utilityModel ? { utilityModel: c.utilityModel } : {}), mode: c.mode,
+      supportsPortraits: true,
       persona: c.persona, briefing: c.briefing, checkins: c.checkins, ...(c.quietHours ? { quietHours: c.quietHours } : {}),
       importClaudeMcp: c.importClaudeMcp, disabledMcpServers: c.disabledMcpServers, mcpServers: this.mcpServerNames(),
     };
@@ -308,6 +311,10 @@ export class CompanionService {
 
   /** Writes the given settings into the config file (keeping its comments) and applies them. */
   configure(patch: Record<string, any>): CompanionInfo {
+    return withPortrait(this.root, this.config.persona.petId, patch, settings => this.applySettings(settings));
+  }
+
+  private applySettings(patch: Record<string, any>): CompanionInfo {
     const allowed = ["enabled", "protocol", "paused", "baseUrl", "apiKey", "model", "effort", "fast", "utilityModel", "mode", "persona", "briefing", "checkins", "quietHours", "importClaudeMcp", "disabledMcpServers"];
     const original = fs.readFileSync(this.loaded.file, "utf8");
     const doc = YAML.parseDocument(original);
@@ -350,6 +357,7 @@ export class CompanionService {
     try { names = fs.readdirSync(dir); } catch { return []; }
     const pets: CompanionPet[] = [];
     for (const name of names) {
+      if (isPortrait(name)) continue;
       const file = this.petFile(name);
       if (!file) continue;
       const manifest = readJson<any>(path.join(dir, name, "pet.json"), {});
@@ -361,6 +369,7 @@ export class CompanionService {
 
   /** The spritesheet of a Codex pet, only from inside that pet's folder. */
   petFile(id: string): string | undefined {
+    if (isPortrait(id)) return id === this.config.persona.petId ? portraitFile(this.root, id) : undefined;
     if (!/^[A-Za-z0-9._-]{1,100}$/.test(id) || id.startsWith(".")) return undefined;
     const dir = path.join(codexHome(), "pets", id);
     const manifest = readJson<any>(path.join(dir, "pet.json"), undefined);

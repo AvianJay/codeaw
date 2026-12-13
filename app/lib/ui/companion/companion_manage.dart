@@ -7,7 +7,7 @@ import '../../app_state.dart';
 import '../../data/companion.dart';
 import '../../main.dart' show sessionRoute;
 import '../common/error_text.dart';
-import 'pet_sprite.dart';
+import 'portrait_editor.dart';
 import 'tool_catalog.dart';
 import 'tasks_tab.dart';
 import '../usage/run_activity.dart';
@@ -786,6 +786,7 @@ class _CompanionSettingsFormState extends State<CompanionSettingsForm> {
   bool _fast = false;
   String _mode = 'ask';
   String? _pet;
+  PortraitDraft? _portrait;
   bool _briefing = true;
   String _briefingTime = '07:30';
   bool _checkins = true;
@@ -851,6 +852,7 @@ class _CompanionSettingsFormState extends State<CompanionSettingsForm> {
     setState(() => _saving = true);
     final ok = await _guard(context, () => widget.api.configure({
           'enabled': _enabled,
+          if (_portrait != null) 'portrait': _portrait!.toJson(),
           'persona': {'name': _name.text.trim(), 'personality': _personality.text.trim(), 'language': _language.text.trim(), 'petId': _pet},
           'protocol': ?_protocol,
           'model': _model.text.trim(),
@@ -870,6 +872,10 @@ class _CompanionSettingsFormState extends State<CompanionSettingsForm> {
     setState(() => _saving = false);
     if (ok != null) {
       _key.clear();
+      setState(() {
+        _portrait = null;
+        _pet = ok.petId;
+      });
       ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('已儲存')));
     }
   }
@@ -888,23 +894,13 @@ class _CompanionSettingsFormState extends State<CompanionSettingsForm> {
       children: [
         SwitchListTile(contentPadding: EdgeInsets.zero, title: const Text('啟用夥伴'), value: _enabled, onChanged: (v) => setState(() => _enabled = v)),
         section('角色'),
-        Row(children: [
-          PetSprite(petId: _pet, mood: PetMood.idle, size: 56),
-          const SizedBox(width: 12),
-          Expanded(
-            child: DropdownButtonFormField<String?>(
-              initialValue: info?.pets.any((p) => p.id == _pet) == true ? _pet : null,
-              decoration: const InputDecoration(labelText: 'Codex 寵物'),
-              items: [
-                const DropdownMenuItem<String?>(value: null, child: Text('不使用（貓咪頭像）')),
-                for (final p in info?.pets ?? const <CompanionPet>[]) DropdownMenuItem<String?>(value: p.id, child: Text(p.displayName)),
-              ],
-              onChanged: (v) => setState(() => _pet = v),
-            ),
+        IgnorePointer(
+          ignoring: _saving,
+          child: PortraitEditor(
+            api: widget.api, name: _name, personality: _personality, petId: _pet, draft: _portrait,
+            onChanged: (id, image) => setState(() { _pet = id; _portrait = image; }),
           ),
-        ]),
-        if ((info?.pets ?? const []).isEmpty)
-          Padding(padding: const EdgeInsets.only(top: 6), child: Text('在電腦的 ~/.codex/pets 放入 Codex 寵物後就能選。', style: TextStyle(fontSize: 12, color: scheme.outline))),
+        ),
         const SizedBox(height: 8),
         TextField(controller: _name, decoration: const InputDecoration(labelText: '名字')),
         const SizedBox(height: 8),

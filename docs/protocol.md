@@ -1259,6 +1259,8 @@ files. Restoration by opaque ID never replaces an existing fact.
 | `_codeaw/companion/configure` | `{settings}` (any of `enabled`, `paused`, `protocol`, `baseUrl`, `apiKey`, `model`, `effort`, `fast`, `utilityModel`, `mode`, `persona`, `briefing`, `checkins`, `quietHours` (null clears), `importClaudeMcp`, `disabledMcpServers`) | like `get`; written to `config.yaml` keeping comments |
 | `_codeaw/companion/home` | – | `{sessionId}` of the home chat, created on first use |
 | `_codeaw/companion/pets` | – | `{pets: [{id, displayName, description, mimeType, size}]}` from `$CODEX_HOME/pets` |
+| `_codeaw/companion/portrait/generate` | `{id, model, prompt, expectedBaseUrl}` | `{image}` (base64 preview only); explicitly requested, potentially billable |
+| `_codeaw/companion/portrait/cancel` | `{id}` | `{cancelled}`; only cancels the matching job on this connection |
 | `_codeaw/companion/memory/list` | – | `{profile, hasProfileHistory, memories, proposals, deleted: [{id, name, deletedAt}], usage?}` |
 | `_codeaw/companion/memory/history` | `{name}` (including `profile`) | `{memoryId, revisions: [{revision, at, hash, origin, body, description?, type?, when?, sessionId?, source?, runId?, proposalId?}]}` oldest first |
 | `_codeaw/companion/memory/review` | `{id, accept: boolean}` | `{}` |
@@ -1279,6 +1281,24 @@ files. Restoration by opaque ID never replaces an existing fact.
 `GET /api/companion/pet/<id>/sprite` (device auth) returns the pet's spritesheet: 8
 columns of 192×208 cells, rows in Codex's order (idle, run right, run left, wave, jump,
 failed, waiting, running, review).
+
+When `get` advertises `supportsPortraits: true`, `configure` also accepts
+`settings.portrait: {width, height, rgba}` (1–512 pixels per edge, canonical
+base64 of unpremultiplied RGBA8 rows). The bridge encodes a private PNG in
+`<dataDir>/companion/portraits/` and stores only its content-derived ID in
+`persona.petId`. The same authenticated sprite URL serves this single static
+image, not an animation grid. Saving another pet or setting `persona.petId`
+to null removes the previous portrait. No original file or metadata is uploaded.
+
+Generation is a separate paired-device operation, not a tool or chat turn.
+The bridge checks that the saved, enabled, non-Den provider with a key still
+matches `expectedBaseUrl`, then makes one non-redirecting request to
+`POST <apiBase>/images/generations` with `{model, prompt, n: 1}` over HTTPS
+or loopback HTTP. Only `data[0].b64_json` is accepted (8 MiB decoded; no URL
+downloads). One job per connection, 120-second timeout, no automatic retries.
+Cancellation or disconnect cannot guarantee that the provider stopped billing.
+Preview does not change settings: the client must explicitly submit a
+normalized frame through `configure` to use it.
 
 ### Local tasks
 
