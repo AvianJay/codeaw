@@ -1,17 +1,14 @@
 # Connected mode 分批驗收紀錄
 
-下方 v1 基線是**唯讀版本**，不是 Phase 3–4 全面開放。對照 Revised Architecture Proposal v2，第 18–22、25–27 節。以 Codeaw `4c69b10`、Tako/Den `b46a608` 為前置基線。
-
-## 3E-A 增量驗收：需另行授權的檔案中繼
-
-已完成[逐檔分享與取回](connected-artifacts.md)的線上切片，包含操作、權限、限制與測試命令。
-下表「3E 資料」描述舊唯讀基線；新入口不改變其預設權限。指定 viewer 額外授權、
-選擇已完成 Run、確認單檔版本才可分享。Den 持久 blob 快取與其餘 3E 能力不在此切片。
+以 Codeaw `0fbbcae`、Tako/Den `8f18677` 為基線。舊配對仍然唯讀。
+新增兩條預設關閉、須分別授權的路徑：[受限文字派工與介入](connected-commands.md)、
+[指定裝置逐檔分享](connected-artifacts.md)。兩者共用裝置身分與 Run 別名，不互通憑證。
+派工驗證見[測試紀錄](connected-commands-verification.md)。
 
 ## 已有前置與實際使用的邊界
 
 - Phase 0 的記憶／排程審核（`b6edba2`）及 Phase 1 的 SQLite Run、版本事件、預算、approval、operation 記錄（`0fd899e`、`0fe2f25`）已在基線。這並不證明所有背景執行、MCP 或檔案政策對**遠端** principal 都安全。
-- Phase 2A–D 的工具目錄與受限操作、記憶範圍、工作與執行介面（`649b6fc`、`2442db2`、`548a6d7`、`95c687b`）可供本機使用。此次只讀取 agent registry 的註冊類別，以及 RunLedger 的特定 Run 快照。不把本機 provider、工作路徑或一般工具登錄成遠端能力。
+- Phase 2A–D 的工具目錄與受限操作、記憶範圍、工作與執行介面（`649b6fc`、`2442db2`、`548a6d7`、`95c687b`）可供本機使用。唯讀配對只讀取 agent registry 的註冊類別，以及 RunLedger 的特定 Run 快照。不把本機 provider、工作路徑或一般工具登錄成遠端能力。
 - 舊的 ACP 配對和 Den 一般帳號 token 不互通。不加入共用 session，不連接偵測到的其他裝置，不要求常駐雲端運算。
 
 ## Phase 3
@@ -20,9 +17,9 @@
 | --- | --- | --- |
 | 3A 身分 | 預設關閉、單一 viewer、一次性碼、兩種明確範圍、限時、撤銷、版本、心跳、連線重新查權 | 短期 token 自動輪替、敏感操作的新鮮登入證明；Windows DPAPI 仍需實機驗收 |
 | 3B 檢視 | 逐筆選取、別名、狀態及按需時間明細、前景通知去重、手動開啟連結、離線保留終態 | 不是文字成果摘要、逐工具時間軸或背景推播；不接管系統連結 |
-| 3C 委派 | Den 隔離的 SQLite 投遞狀態機，合成授權測試重送、衝突、撤回、過期與撤銷。預設無授權，不存 payload，無正式呼叫者 | **沒有送出、接收或執行指令的通道**。必須另有發起者／目標裝置證明、受限 scope、可驗證的本機 admission 與 budget、把 idempotency key 和 Run 建立綁成同一筆交易，以及未知結果的對帳流程。Den 的 acknowledgement 不能證明電腦已執行 |
-| 3D 介入 | 只分享需要注意的類別，本機 approval 比對 session、request、run、operation、kind、digest、期限、pending 及版本，只有第一個有效決策生效 | **不能從 Tako 批准或停止**。需 3C 安全通道、具時效的使用者證明、操作內容與決策綁定及 provider 可續接證明。未確認停止不顯示已取消 |
-| 3E 資料 | 欄位白名單、防止一般 sync 收到資料、保留 local_private 記憶，唯讀憑證無 gateway、blob 或連接器權限 | 不傳 PDF、記憶或模型請求。工作檔案卡不是具備明確 recipient、digest、期限、撤銷及配額的 artifact。記憶只有 `local_private`／`session`，缺跨端共享身分、revision 衝突及 tombstone/undo 規則。gateway 與 MCP 仍須逐服務授權 |
+| 3C 委派 | 獨立授權與金鑰、目標電腦與文字助理選擇、離線排隊與撤回、交付與執行狀態分離、交易式 Run 去重、受限預算、結果回傳、完成後接續一筆 | ACP 無法強制工作區／工具限制，不允許任意 session、終端或檔案；模型工具主動跨機派工無獨立授權及遞迴控制，仍停用 |
+| 3D 介入 | Tako 待辦與明確單次決策（時間／時區讀取、提問）、要求停止與未知結果分流；Codeaw 本機 Inbox、執行詳情及緊急停止 | 僅此連線建立的文字 Run；既有本機 Run 無遠端權限。無 provider checkpoint，未開放暫停／恢復。僅前景提醒 |
+| 3E 資料 | 指定裝置逐檔分享：選擇已完成且已分享的 Run、確認檔案版本、按需取回、核對 SHA-256、到期／撤銷。一般同步不收檔；獨立服務憑證。 | Den 持久 blob 快取、共享記憶／身分、跨端 gateway／MCP 和 Tako 裝置能力尚未開放。 |
 
 **開放寫入不能只改 feature flag。** 需要實作及獨立驗收上列真正的安全條件，不得將本機 auto-accept 視為遠端同意。測試與使用步驟見[唯讀操作指南](connected-mode.md)。
 
@@ -43,4 +40,4 @@
 | 物件儲存 | 尚無 Den blob 尺寸成為實際瓶頸的證據 |
 | 進階自動審核 | 尚未做有限風險分類及安全評估，不能代替人批准 |
 
-沒有部署、背景追蹤服務或跨裝置副作用。
+無部署。只有在服務與電腦都另行授權後才輪詢工作。

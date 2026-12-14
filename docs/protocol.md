@@ -1776,3 +1776,20 @@ Message text contains only the agent name and the kind of event unless
 An agent's `notify` call is published at once (see
 [Tools for agents](#tools-for-agents)) when no device confirmed showing it,
 connected or not, with the same rule for its text; `urgent` raises the priority.
+
+### Optional Connected service controls
+
+The authenticated local Codeaw app may read `_codeaw/connected/status`
+(no arguments): local grant ID, expiry, last successful contact, PC identity,
+personal availability and task metadata. No prompt, answer, token or key.
+`_codeaw/connected/stop {grantId}` is a foreground-only, **narrowing**
+operation: remove the exact local command grant, abort its jobs and request Den
+revocation. An error can mean remote deletion is unconfirmed. Use the paired
+Tako viewer to verify. New authority can only be issued by the PC's local
+CLI after a separate viewer challenge.
+
+Connected runs use the normal `_codeaw/runs` control family with the exact
+local session / Run ID. An opaque `connected:` session is not an ACP session or
+a filesystem handle. Run details, receipts, related work, events, budget and
+cancellation are local; no Bridge endpoint becomes accessible through Den.
+See [Connected commands](connected-commands.md) for the separate HTTP wire format.

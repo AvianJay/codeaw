@@ -6,7 +6,7 @@
 
 ## 先確認兩端
 
-1. Den 必須支援 `codeaw-readonly-v1`，由管理員顯式啟用 `TAKO_CODEAW_READ_ONLY=true` 或 `codeaw_read_only: true`。升級會把 Den 的 SQLite schema 從 v3 升到 v4，**先備份**。僅使用自己信任的 HTTPS 伺服器；HTTP 只支援同機數字 loopback 測試。
+1. Den 必須支援 `codeaw-readonly-v1`，由管理員顯式啟用 `TAKO_CODEAW_READ_ONLY=true` 或 `codeaw_read_only: true`。升級會把 Den 的 SQLite schema 升到 v6（v4 配對、v5 獨立服務、v6 工作通道），**先備份**。僅使用自己信任的 HTTPS 伺服器；HTTP 只支援同機數字 loopback 測試。
 2. 在支援此功能的 Tako App，用**預計查看工作的那台裝置**登入 Den。注意：Tako 一般登入仍會依它原有的規則同步聊天及記憶，不是 Codeaw 配對的一部分。進入 Den → Codeaw 電腦，選擇配對，輸入方便辨認的名稱。
 3. 預設只分享在線狀態和已註冊的 Personal Agent、Claude 或 Codex 類別。需要看進度時，額外勾選分享指定工作的狀態。即使勾選，也要在電腦逐筆選工作。**另一台登入同帳號的手機不能查看。**
 4. 在執行 Bridge 的同一個 OS 帳號、同一份設定下執行 `codeaw-bridge den pair`。按提示輸入 Den 網址及手機上的一次性代碼（5 分鐘內有效）。不要把代碼貼進命令列、聊天、截圖或工單。Bridge 不需要也不接受 Tako 密碼或一般帳號 token。若使用原始碼建置，可在 `bridge/` 將 `codeaw-bridge` 換成 `node dist/index.js`。
@@ -36,7 +36,7 @@ Bridge 正常每 30 秒發送一次；故障後退避重試，拒絕重新導向
 
 本機 Run 記錄只知道工作是否完成，不能說明 Den 是否收到。`doctor` 的 `transport` 另列最近 16 次狀態、時間及筆數；只存在 Bridge 記憶體，重啟清空，不送遙測。`unreachable` 檢查 Den／連線，`revoked` 或 `expired` 重新配對，`invalid-local` 先檢查本機儲存與 Run 記錄，`conflict` 表示版本衝突，別還原舊授權檔來覆寫。`published` 表示 Den 確認，**不表示工作成功或手機已讀**。
 
-此版無遠端建立工作、批准、回覆、停止、分享檔案或記憶的入口。需要介入時請回原 Codeaw 介面。不能把唯讀配對、session 的 auto-accept 或一般 Den 登入當作執行授權。
+本頁的唯讀配對不允許建立工作、批准、回覆、停止、分享檔案或記憶。需要從手機發起文字工作時，必須[另外授權](connected-commands.md)。不能把唯讀配對、session 的 auto-accept 或一般 Den 登入當作執行授權。
 
 ## 本機重現（只用合成測試資料）
 
