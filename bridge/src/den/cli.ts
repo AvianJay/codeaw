@@ -94,14 +94,18 @@ export async function denCommand(file: string, home: string, args: string[]) {
     });
   } else if (action === "authorize" || action === "deauthorize") {
     const parsed = serviceScope.safeParse(value);
-    if (!parsed.success) throw new Error("Choose exactly commands:execute or artifacts:share");
+    if (!parsed.success) throw new Error("Choose one service: " + serviceScope.options.join(", "));
     const scope = parsed.data;
     const before = store.read();
     if (!before || before.disconnecting || before.expiresAt <= Date.now()) throw new Error("Pair this Bridge first");
     if (action === "authorize") {
-      print(scope === "commands:execute"
-        ? "Allow this Tako device to request bounded text tasks, linked controls and results for up to 24 hours. Uses the PC's configured model and may cost money. No filesystem or shell."
-        : "Allow sharing individually selected artifacts with this Tako device for up to 24 hours. No automatic publishing.");
+      print({
+        "commands:execute": "Allow bounded text tasks, linked controls and results for up to 24 hours. Uses the PC's configured model and may cost money. No filesystem or shell.",
+        "artifacts:share": "Allow sharing individually selected artifacts with this Tako device for up to 24 hours. No automatic publishing.",
+        "memory:sync": "Share only individually chosen summaries, nicknames and preferences for up to 24 hours. Den operators can read them. Review incoming items before accepting.",
+        "connectors:invoke": "Allow discovery of connector tools and requests for single-use calls for up to 24 hours. The operator and chosen connector can read arguments and results. Each call needs phone review.",
+        "mobile:request": "Allow requests to this phone for up to 24 hours. The phone must review every action. Enter the private device key on the authorizing phone only.",
+      }[scope]);
     }
     const code = action === "authorize" ? (await readPair(before.server)).code : undefined;
     await store.edit(async (c, save) => {
@@ -119,6 +123,7 @@ export async function denCommand(file: string, home: string, args: string[]) {
       }
       const grant = await authorizeService(c, scope, code);
       if (scope === "commands:execute") grant.commandKey = randomBytes(32).toString("base64url");
+      if (scope === "mobile:request") grant.mobileKey = randomBytes(32).toString("base64url");
       c.services.push(grant);
       try { save(c); }
       catch {
@@ -126,6 +131,7 @@ export async function denCommand(file: string, home: string, args: string[]) {
         throw new Error("Could not save service. Revoke on the phone before retrying.");
       }
       print("Authorized " + scope + " until " + new Date(grant.expiresAt).toISOString());
+      if (grant.mobileKey) print("Private device key: enter on the authorizing phone only. Never send through Den or chat.\n" + grant.mobileKey);
       if (grant.commandKey) print("Private task key: enter on the authorizing phone only; never send it through Den or chat.\n" + grant.commandKey);
     });
   } else if (action === "disconnect") {

@@ -42,7 +42,7 @@ Commands:
   init             Write a starter config if none exists
   pair             Print a QR / one-time code (valid 5 minutes)
   den <action>     Optional Tako: pair [https-url] / runs / share <run-id> / unshare <run-id> / status / doctor / disconnect
-                   authorize | deauthorize <commands:execute | artifacts:share>
+                   authorize | deauthorize <commands:execute | artifacts:share | memory:sync | connectors:invoke | mobile:request>
   devices          List paired devices
   revoke <id|name> Remove a paired device
   service <action> install / uninstall / start / stop / restart / status
