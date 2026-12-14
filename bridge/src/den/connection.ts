@@ -25,12 +25,34 @@ export const grantSchema = z.strictObject({
     z.tuple([z.literal("presence:publish"), z.literal("runs:publish")]),
   ]),
 });
+export const serviceScope = z.enum(["commands:execute", "artifacts:share"]);
+export type ServiceScope = z.infer<typeof serviceScope>;
+export const serviceSchema = z.strictObject({
+  v: z.literal(1),
+  deviceId: z.string().regex(/^[a-z0-9]{21}$/),
+  grantId: z.string().regex(/^[a-z0-9]{21}$/),
+  scope: serviceScope,
+  token: z.string().regex(/^codsvc_[a-zA-Z0-9_-]{43}$/),
+  expiresAt: z.int().positive().max(8_640_000_000_000_000),
+});
+const localService = serviceSchema.extend({
+  commandKey: z.string().regex(/^[a-zA-Z0-9_-]{43}$/).optional(),
+});
+export type ServiceGrant = z.infer<typeof localService>;
+export function serviceGrant(c: Connection | undefined, scope: ServiceScope): ServiceGrant | undefined {
+  if (!c || c.disconnecting || c.expiresAt <= Date.now()) return;
+  return c.services?.find(g => g.scope === scope && g.deviceId === c.deviceId && g.expiresAt > Date.now());
+}
 const connectionSchema = grantSchema.extend({
+  services: z.array(localService).max(2).optional(),
   server: z.string().max(2048).refine(value => denServer(value) === value),
   selection: z.int().nonnegative(),
   shares: z.array(z.strictObject({ runId: z.uuidv4(), alias: z.uuidv4() })).max(32),
   disconnecting: z.boolean(),
-}).refine(c => (!c.shares.length || c.scopes.length === 2) &&
+}).refine(c => (!c.services || (new Set(c.services.map(g => g.scope)).size === c.services.length &&
+  c.services.every(g => g.deviceId === c.deviceId && g.expiresAt <= c.expiresAt &&
+    (g.scope === "commands:execute" ? !!g.commandKey : !g.commandKey && c.scopes.length === 2)))) &&
+  (!c.shares.length || c.scopes.length === 2) &&
   new Set(c.shares.map(s => s.alias)).size === c.shares.length &&
   new Set(c.shares.map(s => s.runId)).size === c.shares.length);
 export type Connection = z.infer<typeof connectionSchema>;

@@ -1,11 +1,12 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { createInterface } from "node:readline/promises";
 import { z } from "zod";
 import { requestControl } from "../desktop/control.js";
-import { ConnectionStore, denServer } from "./connection.js";
+import { ConnectionStore, denServer, serviceScope } from "./connection.js";
+import { authorizeService, revokeService } from "./services.js";
 import { claim, revoke, withdraw } from "./publisher.js";
 
-export const usage = "codeaw-bridge den pair [https://den.example] | runs | share <run-id> | unshare <run-id> | status | doctor | disconnect";
+export const usage = "codeaw-bridge den pair [https://den.example] | runs | share <run-id> | unshare <run-id> | authorize <scope> | deauthorize <scope> | status | doctor | disconnect";
 const print = (value: string) => process.stdout.write(value + "\n");
 
 async function readPair(server?: string) {
@@ -29,7 +30,7 @@ export async function denCommand(file: string, home: string, args: string[]) {
     try { return await requestControl<{ result: string }>(file, { command: "denRefresh" }); }
     catch { return { result: "pending (start the bridge to publish)" }; }
   };
-  if (args.length > 2 || (value !== undefined && !["pair", "share", "unshare"].includes(action))) throw new Error(usage);
+  if (args.length > 2 || (value !== undefined && !["pair", "share", "unshare", "authorize", "deauthorize"].includes(action))) throw new Error(usage);
 
   if (action === "status" || action === "doctor") {
     const c = store.read();
@@ -38,6 +39,7 @@ export async function denCommand(file: string, home: string, args: string[]) {
       device: c.deviceId, expiresAt: new Date(c.expiresAt).toISOString(), scopes: c.scopes,
       disconnecting: c.disconnecting, selection: c.selection,
       shares: c.shares.map(({ runId, alias }) => ({ runId, link: "tako://codeaw/" + c.deviceId + "/runs/" + alias })),
+      services: c.services?.map(g => ({ scope: g.scope, expiresAt: g.expiresAt, grantId: g.grantId })),
       transport: action === "doctor" ? await requestControl(file, { command: "denStatus" }).catch(() => "bridge offline") : undefined,
     }, null, 2));
     return;
@@ -86,6 +88,42 @@ export async function denCommand(file: string, home: string, args: string[]) {
         }
         print("Withdrawn from Den.");
       }
+    });
+  } else if (action === "authorize" || action === "deauthorize") {
+    const parsed = serviceScope.safeParse(value);
+    if (!parsed.success) throw new Error("Choose exactly commands:execute or artifacts:share");
+    const scope = parsed.data;
+    const before = store.read();
+    if (!before || before.disconnecting || before.expiresAt <= Date.now()) throw new Error("Pair this Bridge first");
+    if (action === "authorize") {
+      print(scope === "commands:execute"
+        ? "Allow this Tako device to request bounded text tasks, linked controls and results for up to 24 hours. Uses the PC's configured model and may cost money. No filesystem or shell."
+        : "Allow sharing individually selected artifacts with this Tako device for up to 24 hours. No automatic publishing.");
+    }
+    const code = action === "authorize" ? (await readPair(before.server)).code : undefined;
+    await store.edit(async (c, save) => {
+      if (!c || c.deviceId !== before.deviceId || c.server !== before.server || c.disconnecting || c.expiresAt <= Date.now()) {
+        throw new Error("Pairing changed");
+      }
+      const old = c.services?.find(g => g.scope === scope);
+      c.services = c.services?.filter(g => g.scope !== scope) ?? [];
+      if (!code) {
+        if (action !== "deauthorize" || !old) throw new Error("Missing service or one-time code");
+        save(c);
+        await revokeService(c, old).catch(() => { throw new Error("Stopped locally. Revoke separately on the phone to confirm."); });
+        print("Service revoked.");
+        return;
+      }
+      const grant = await authorizeService(c, scope, code);
+      if (scope === "commands:execute") grant.commandKey = randomBytes(32).toString("base64url");
+      c.services.push(grant);
+      try { save(c); }
+      catch {
+        await revokeService(c, grant).catch(() => {});
+        throw new Error("Could not save service. Revoke on the phone before retrying.");
+      }
+      print("Authorized " + scope + " until " + new Date(grant.expiresAt).toISOString());
+      if (grant.commandKey) print("Private task key: enter on the authorizing phone only; never send it through Den or chat.\\n" + grant.commandKey);
     });
   } else if (action === "disconnect") {
     await store.edit(async (c, save) => {
