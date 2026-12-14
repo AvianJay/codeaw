@@ -6,6 +6,7 @@ import { QuotaRecovery, quotaError, cpaProvider } from "./quota.js";
 import { Permissions, type PendingRequest } from "./permissions.js";
 import { highEffort, providerFailure, RuntimeDenied, type Policy } from "../runtime/budget.js";
 import { RunContext } from "../runtime/context.js";
+import { AgentDelegations } from "../den/delegations.js";
 import { RemoteTasks } from "../den/commands.js";
 import type { CompanionService } from "../companion/service.js";
 import { RunLedger } from "../runtime/runs.js";
@@ -76,6 +77,7 @@ export interface ClientHandle {
 
 export interface Turn {
   freshPairedTurn?: boolean;
+  delegationOrigin?: ClientHandle;
   control?: TurnControl;
   task?: { valid(): boolean; silent: boolean };
   dispatched?: boolean;
@@ -281,7 +283,25 @@ export class SessionManager implements AgentHandlers, McpHost {
   private readonly autoAccept: AutoAcceptStore;
   private readonly runs: RunLedger;
   remote?: RemoteTasks;
+  delegations?: AgentDelegations;
   initRemote(home: string, companion: CompanionService, fetchImpl?: typeof fetch) {
+    this.delegations = new AgentDelegations(home,this.runs,companion,
+      (session,id) => this.canDelegate(session,id), link => {
+        this.inboxChanged();
+        if (!link?.localParent) return;
+        const parent=this.runs.get(link.localParent), child=this.runs.get(link.run);
+        if (!parent || !child) return;
+        for (const c of this.clients) if (c.inbox) void c.notify("_codeaw/runs/child", {
+          sessionId:parent.sessionId, childSessionId:child.sessionId, runId:child.runId,
+          parentRunId:parent.runId, state:child.state, owner:"Tako", receipt:link.envelope.key,
+        });
+        const chat=this.sessions.get(parent.sessionId);
+        if (chat && ["completed","unknown","declined","expired","cancelled"].includes(link.state)) {
+          this.appendNotice(chat, link.state==="completed" ? "info" : "warning",
+            "Tako 委派 · "+link.envelope.key.slice(0,8)+" · "+link.state,
+            "請在這個對話查詢收據，或到設定 → Tako 代理委派核對。結果不明時請勿重派。");
+        }
+      },fetchImpl);
     return this.remote = new RemoteTasks(home, this.runs, companion, () => this.inboxChanged(), fetchImpl);
   }
   private readonly permissions: Permissions;
@@ -313,6 +333,12 @@ export class SessionManager implements AgentHandlers, McpHost {
     const s = this.sessions.get(sessionId);
     return s?.meta.agentId === "companion" && s.turn?.runId === runId &&
       s.turn.freshPairedTurn === true && !s.turn.cancelled;
+  }
+
+  canDelegate(sessionId:string, runId:string):boolean {
+    const s=this.sessions.get(sessionId), origin=s?.turn?.delegationOrigin;
+    return !!origin?.foreground && !!s?.subscribers.has(origin) && [...this.clients].includes(origin) &&
+      this.isPairedCompanionTurn(sessionId,runId);
   }
 
   canUseImages(sessionId: string, runId: string): boolean {
@@ -369,7 +395,7 @@ export class SessionManager implements AgentHandlers, McpHost {
   runDetails(params: Record<string, unknown>) {
     if (typeof params.sessionId === "string" && params.sessionId.startsWith("connected:") && typeof params.runId === "string") {
       const run = this.runs.get(params.runId);
-      if (run?.sessionId === params.sessionId && this.runs.remoteWork(params.runId)) {
+      if (run?.sessionId === params.sessionId && (this.runs.remoteWork(params.runId) || run.backendId==="connected-tako")) {
         return { run, ...this.recorded(this.runs.related(run)), budget:this.runs.budget(run.runId), artifacts:[],
           receipts:this.recorded(this.runs.controls.receipts(run.sessionId,run.runId)) };
       }
@@ -409,7 +435,7 @@ export class SessionManager implements AgentHandlers, McpHost {
         (after !== undefined && (typeof after !== "number" || !Number.isSafeInteger(after) || after < 0))) {
       throw acp.RequestError.invalidParams(undefined, "Invalid runId or after cursor");
     }
-    if (typeof sessionId === "string" && sessionId.startsWith("connected:") && this.runs.remoteWork(runId)
+    if (typeof sessionId === "string" && sessionId.startsWith("connected:") && (this.runs.remoteWork(runId) || this.runs.get(runId)?.backendId==="connected-tako")
         && this.runs.get(runId)?.sessionId === sessionId) return this.recorded(this.runs.events(sessionId,runId,after));
     return this.recorded(this.runs.events(this.requireLoaded(sessionId).id, runId, after));
   }
@@ -2565,10 +2591,10 @@ export class SessionManager implements AgentHandlers, McpHost {
     // Only a live, device-authored prompt can authorize an immediate image
     // command. A queue, retry or fork must not inherit this authority.
     return this.runTurn(s, runId, promptId, blocks, undefined,
-      agent.config.transport === "companion" ? { pairedPrompt: true } : undefined);
+      agent.config.transport === "companion" ? { pairedPrompt: true } : undefined, undefined, undefined, c);
   }
 
-  private runTurn(s: BridgeSession, runId: string, promptId: string, blocks: acp.ContentBlock[], delegation?: Turn["delegation"], promptMeta?: Record<string, unknown>, retryOf?: string, task?: Turn["task"]): Promise<acp.PromptResponse> {
+  private runTurn(s: BridgeSession, runId: string, promptId: string, blocks: acp.ContentBlock[], delegation?: Turn["delegation"], promptMeta?: Record<string, unknown>, retryOf?: string, task?: Turn["task"], origin?: ClientHandle): Promise<acp.PromptResponse> {
     let resolveDone!: (r: acp.PromptResponse) => void;
     let rejectDone!: (e: unknown) => void;
     const done = new Promise<acp.PromptResponse>((res, rej) => {
@@ -2604,6 +2630,7 @@ export class SessionManager implements AgentHandlers, McpHost {
           const native = agent.config.transport === "companion";
           if (native && !delegation && !task && !retryOf && promptMeta?.pairedPrompt === true && this.runs.get(runId)?.kind === "interactive") {
             turn.freshPairedTurn = blocks.every(b => b.type !== "image" || !!b.data);
+            if (origin?.foreground) turn.delegationOrigin = origin;
           }
           if (!native) this.runs.consume(runId, "models");
           turn.dispatched = true;
@@ -2885,10 +2912,17 @@ export class SessionManager implements AgentHandlers, McpHost {
     const { sessionId, runId } = params;
     const run = typeof runId === "string" && this.runs.get(runId);
     if (!run || run.sessionId !== sessionId || run.kind === "observed") throw acp.RequestError.invalidRequest(undefined, "Not a managed run in this session");
+    if (this.delegations && (run.backendId === "connected-tako" || this.delegations.owns(run.runId))) {
+      return this.delegations.cancelLocal(run.runId);
+    }
     if (this.remote && run.backendId === "connected-text" && this.runs.remoteWork(run.runId)) return this.remote.cancelLocal(run);
     // Mark the root before the first await. A racing delegation cannot reserve a slot afterwards.
     const tree = this.recorded(this.runs.cancelTree(run.runId));
     await Promise.all(tree.map(async item => {
+      if (item.backendId === "connected-tako") {
+        this.delegations?.cancelLocal(item.runId);
+        return;
+      }
       const s = this.sessions.get(item.sessionId) ?? this.fromDisk(item.sessionId);
       if (!s) return;
       if (s.turn?.runId === item.runId) return this.stopTurn(s, s.turn);

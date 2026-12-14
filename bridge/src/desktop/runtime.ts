@@ -101,6 +101,7 @@ export class BridgeRuntime {
         const den = this.bridge.den;
         await den.refresh();
         void this.bridge.manager.remote?.refresh();
+        void this.bridge.manager.delegations?.refresh();
         return den.status();
       }
       case "denRuns": {

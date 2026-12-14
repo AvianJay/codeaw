@@ -1,3 +1,4 @@
+import { activeLink, linkRow, storeLink, type AgentRequest, type AgentStatus } from "./agent-links.js";
 import { RuntimeDenied, reserve, budgetView, startAttempt, charge, report, type Policy, type providerFailure } from "./budget.js";
 import { Controls, reconcileLost } from "./controls.js";
 import { logger } from "../util/log.js";
@@ -107,7 +108,9 @@ export class RunLedger {
       const active = db.prepare("SELECT snapshot FROM runs WHERE state IN ('queued','running','waiting','cancelling')").all();
       for (const row of active) {
         const run: Run = JSON.parse(String(row.snapshot));
-        this.change(db, run, "interrupted", reason);
+        // A foreign-owned leaf is observation-only. Resume reconciliation,
+        // never execution; sweepAgentLinks bounds the local wait.
+        if (run.backendId !== "connected-tako") this.change(db, run, "interrupted", reason);
       }
     }));
   }
@@ -170,7 +173,7 @@ export class RunLedger {
    * No network call, local file, model dispatch or tool inside this transaction.
    * A deleted/interrupted Run never makes an old receipt dispatchable again. */
   admitRemote(identity: Pick<RemoteWork, "device" | "grantId" | "request" | "fingerprint" | "expiresAt">,
-    deadline: number, origin?: { alias: string; revision: number }) {
+    deadline: number, origin?: { alias: string; revision: number }, agent?: AgentRequest) {
     return this.access(db => transaction(db, () => {
       const { device, grantId, request, fingerprint, expiresAt } = identity;
       const old = db.prepare("SELECT * FROM remote_work WHERE device=? AND grantId=? AND request=?")
@@ -190,7 +193,10 @@ export class RunLedger {
       if (origin && (!linked || linked.state !== "completed" || linked.revision !== origin.revision)) {
         throw new RuntimeDenied("Continuation target is stale");
       }
-      const alias = crypto.randomUUID(), runId = crypto.randomUUID();
+      if (agent && (origin || agent.key !== request || agent.expiresAt !== deadline || expiresAt < deadline ||
+          db.prepare("SELECT 1 FROM remote_work WHERE alias=?").get(agent.child))) throw new RuntimeDenied("Invalid agent link");
+      const alias = agent?.child ?? crypto.randomUUID(), runId = crypto.randomUUID();
+      if (agent) storeLink(db,grantId,device,agent,runId);
       const run: Run = {
         schemaVersion: 1, ownerRuntimeId: this.owner, runId, rootRunId: runId, originRunId: linked?.runId,
         sessionId: linked?.sessionId ?? "connected:" + crypto.randomUUID(), agentId: "companion",
@@ -198,12 +204,114 @@ export class RunLedger {
         revision: 0, state: "queued", createdAt: now, updatedAt: now,
       };
       this.write(db, run, "run.created", request);
-      reserve(db, run, undefined, { ...this.policy, modelCalls: Math.min(3, this.policy.modelCalls ?? 3),
-        toolCalls: Math.min(2, this.policy.toolCalls ?? 2), minutes: Math.min(5, this.policy.minutes ?? 5),
+      reserve(db, run, undefined, { ...this.policy, modelCalls: Math.min(agent ? 1 : 3, this.policy.modelCalls ?? 3),
+        toolCalls: Math.min(agent ? 0 : 2, this.policy.toolCalls ?? 2), minutes: Math.min(agent ? 2 : 5, this.policy.minutes ?? 5),
         allowBackgroundDelegation: false });
+      if (agent) db.prepare("UPDATE budgets SET deadline=? WHERE id=?")
+        .run(Math.min(deadline, now + (this.policy.minutes ?? 2)*60_000),runId);
       db.prepare("INSERT INTO remote_work(device,grantId,request,fingerprint,alias,run,expiresAt) VALUES (?,?,?,?,?,?,?)")
         .run(device,grantId,request,fingerprint,alias,runId,expiresAt);
       return { created: true, work: { ...identity, alias, run: runId, revision: 0, box: "" } };
+    }));
+  }
+
+  /** Sender side: the leaf here is a charged projection, not another executor.
+   * One slot is debited up front even for a question, a denial or a lost ACK.
+   * The opaque aliases never disclose the real parent/session to the relay. */
+  issueAgentLink(parentId: string, session: string, device: string, grantId: string, expiresAt: number,
+    seal: (identity: Omit<AgentRequest,"box">) => string) {
+    return this.access(db => transaction(db, () => {
+      const parent = this.read(db,parentId);
+      const now = Date.now();
+      if (!parent || parent.kind !== "interactive" || parent.agentId !== "companion" || parent.sessionId !== session ||
+          parent.parentRunId || parent.rootRunId !== parentId || !["running","waiting"].includes(parent.state)) {
+        throw new RuntimeDenied("Only a live root Companion turn can delegate");
+      }
+      const end = Math.min(now + 110_000, expiresAt, Number(budgetView(db,parentId)?.deadline ?? 0));
+      if (end <= now) throw new RuntimeDenied("Parent budget expired");
+      const root = crypto.randomUUID();
+      const identity: Omit<AgentRequest,"box"> = {
+        key: crypto.randomUUID(), parent: root, root, child: crypto.randomUUID(),
+        direction: "toTako", depth: 1, expiresAt: end, budget: 1,
+      };
+      const envelope: AgentRequest = { ...identity, box: seal(identity) };
+      const run: Run = {
+        schemaVersion: 1, ownerRuntimeId: this.owner, runId: crypto.randomUUID(), rootRunId: parentId,
+        parentRunId: parentId, sessionId: "connected:" + crypto.randomUUID(), agentId: "tako",
+        backendId: "connected-tako", promptId: identity.key, kind: "delegated", attempt: 0, revision: 0,
+        state: "queued", createdAt: now, updatedAt: now,
+      };
+      storeLink(db,grantId,device,envelope,run.runId,parentId);
+      this.write(db,run,"run.created",identity.key);
+      reserve(db,run,parent,this.policy,true);
+      startAttempt(db,run,this.policy);
+      this.change(db,run,"running");
+      charge(db,run.runId,"models",this.policy);
+      this.change(db,run,"waiting","approval");
+      return envelope;
+    }));
+  }
+
+  agentLinks(grantId: string) {
+    return this.access(db => db.prepare("SELECT * FROM agent_links WHERE grantId=? ORDER BY rowid LIMIT 8")
+      .all(grantId).map(linkRow));
+  }
+
+  declineAgentLink(device: string, grantId: string, e: AgentRequest) {
+    return this.access(db => transaction(db, () => {
+      storeLink(db,grantId,device,e,"");
+      return true;
+    }));
+  }
+
+  /** Only authenticated envelopes reach this method. Stale relay snapshots
+   * cannot erase a newer state, replace a decision, or resurrect a terminal. */
+  observeAgentLink(grantId: string, e: AgentRequest, status: AgentStatus) {
+    return this.access(db => transaction(db, () => {
+      const row = db.prepare("SELECT * FROM agent_links WHERE grantId=? AND key=?").get(grantId,e.key);
+      if (!row || row.envelope !== JSON.stringify(e)) throw new RuntimeDenied("Changed agent link");
+      const link = linkRow(row);
+      if (status.revision < link.revision ||
+          (status.revision === link.revision && (link.state !== status.state || link.result !== status.result)) ||
+          (!activeLink(link.state) && status.revision !== link.revision)) throw new RuntimeDenied("Stale agent state");
+      if (status.revision === link.revision) return false;
+      db.prepare("UPDATE agent_links SET state=?,revision=?,result=NULLIF(?,'') WHERE key=?")
+        .run(status.state,status.revision,status.result ?? "",e.key);
+      const run = this.read(db,link.run);
+      if (link.localParent && run) {
+        switch (status.state) {
+          case "pending": break;
+          case "running": if (run.state === "waiting") this.change(db,run,"running"); break;
+          case "completed": this.change(db,run,"completed"); break;
+          case "cancelling": this.change(db,run,"cancelling"); break;
+          case "cancelled": this.change(db,run,"cancelled"); break;
+          case "declined": this.change(db,run,"failed","blocked"); break;
+          case "expired": this.change(db,run,"failed","timeout"); break;
+          case "unknown": this.change(db,run,"interrupted","disconnected"); break;
+        }
+      }
+      return true;
+    }));
+  }
+
+  /** End the local wait, never claim a delivery/remote cancellation from timeout.
+   * An authenticated late result may still reconcile in agent_links. */
+  sweepAgentLinks(grantId?: string) {
+    this.access(db => transaction(db, () => {
+      const rows = db.prepare(`SELECT r.snapshot FROM runs r JOIN agent_links a ON a.run=r.id
+        WHERE a.localParent IS NOT NULL AND (a.expiresAt<=? OR a.grantId!=?)
+        AND r.state IN ('queued','running','waiting','cancelling')`).all(Date.now(),grantId ?? "");
+      for (const row of rows) this.change(db,JSON.parse(String(row.snapshot)),"interrupted","disconnected");
+    }));
+  }
+
+  cancelAgentLink(runId: string) {
+    return this.access(db => transaction(db, () => {
+      const run = this.read(db,runId);
+      if (!run || run.backendId !== "connected-tako") return false;
+      db.prepare("UPDATE agent_links SET cancel=1 WHERE run=? AND localParent IS NOT NULL").run(runId);
+      this.change(db,run,"cancelling");
+      return true;
     }));
   }
 

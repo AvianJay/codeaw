@@ -379,6 +379,10 @@ export class CompanionBackend implements AgentBackend {
       (tool.name !== "image_create" || (chat.turn?.images && imageEndpoint(cfg))) &&
       (tool.name !== "persona_update" || chat.turn?.persona));
     if (!wakeup && !chat.transient) native.push(...this.service.connectedTools());
+    if (!wakeup && !chat.transient && chat.turn &&
+        this.service.manager?.canDelegate(extId(this.id, chat.id),chat.turn.runtime.runId)) {
+      native.push(...(this.service.manager.delegations?.tools() ?? []));
+    }
     const { entries, list, collisions } = toolRegistry(native, connections, chat.model, wakeup, cfg.protocol === "responses");
     if (collisions.size) errors.push(`Excluded ${collisions.size} ambiguous MCP tool names`);
     if (!wakeup) chat.observed = [...entries.values()].filter(e => e.source === "mcp").map(e => e.descriptor);

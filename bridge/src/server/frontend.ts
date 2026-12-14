@@ -148,6 +148,13 @@ export class FrontendConnection implements ClientHandle {
         if (!this.foreground) this.sharedQuestion.cancel();
       })
       .onNotification("_codeaw/session/detach", passthrough, (ctx) => manager.detach(this, ctx.params.sessionId))
+      .onRequest("_codeaw/connected/delegation", passthrough, async ctx => {
+        try {
+          if (manager.delegations) return await manager.delegations.rpc(ctx.params,
+            () => !this.disposed && this.foreground && !ctx.signal.aborted, this.id);
+        } catch { /* Do not expose validation details, private data or relay errors. */ }
+        throw acp.RequestError.invalidRequest(undefined, "Agent state unavailable or unconfirmed; reconcile before continuing");
+      })
       .onRequest("_codeaw/connected/status", passthrough, () => manager.remote?.status() ?? { active: false })
       .onRequest("_codeaw/connected/stop", passthrough, ctx => {
         if (!manager.remote || !this.foreground || typeof ctx.params.grantId !== "string") {

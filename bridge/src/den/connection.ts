@@ -25,7 +25,7 @@ export const grantSchema = z.strictObject({
     z.tuple([z.literal("presence:publish"), z.literal("runs:publish")]),
   ]),
 });
-export const serviceScope = z.enum(["commands:execute", "artifacts:share", "memory:sync", "gateway:models", "connectors:invoke", "mobile:request"]);
+export const serviceScope = z.enum(["agents:delegate", "commands:execute", "artifacts:share", "memory:sync", "gateway:models", "connectors:invoke", "mobile:request"]);
 export type ServiceScope = z.infer<typeof serviceScope>;
 export const serviceSchema = z.strictObject({
   v: z.literal(1),
@@ -37,6 +37,7 @@ export const serviceSchema = z.strictObject({
 });
 const localService = serviceSchema.extend({
   mobileKey: z.string().regex(/^[a-zA-Z0-9_-]{43}$/).optional(),
+  delegation: z.strictObject({ incoming: z.boolean(), outgoing: z.boolean(), revision: z.int().positive() }).optional(),
   commandKey: z.string().regex(/^[a-zA-Z0-9_-]{43}$/).optional(),
 });
 export type ServiceGrant = z.infer<typeof localService>;
@@ -52,7 +53,8 @@ const connectionSchema = grantSchema.extend({
   disconnecting: z.boolean(),
 }).refine(c => (!c.services || (new Set(c.services.map(g => g.scope)).size === c.services.length &&
   c.services.every(g => g.deviceId === c.deviceId && g.expiresAt <= c.expiresAt &&
-    (g.scope === "commands:execute") === !!g.commandKey &&
+    (g.scope === "commands:execute" || g.scope === "agents:delegate") === !!g.commandKey &&
+    (!g.delegation || g.scope === "agents:delegate") &&
     (g.scope === "mobile:request") === !!g.mobileKey &&
     (g.scope !== "artifacts:share" || c.scopes.length === 2)))) &&
   (!c.shares.length || c.scopes.length === 2) &&

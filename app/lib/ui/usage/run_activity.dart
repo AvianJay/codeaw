@@ -156,6 +156,7 @@ class _RunActivityPageState extends State<RunActivityPage> {
   String name(_Json r) {
     final id = r['sessionId'] as String;
     final state = AppScope.read(context);
+    if (r['backendId'] == 'connected-tako') return '委派 · Tako 執行';
     if (id.startsWith('connected:')) return 'Tako · 電腦執行';
     return state.sessions?.byId(id)?.displayTitle ??
         client?.agent(r['agentId'])?.name ??
@@ -246,16 +247,23 @@ class _RunActivityPageState extends State<RunActivityPage> {
     final receipts = _rows(data['receipts']);
     final children = _rows(data['children']);
     final reason = r['reason'];
+    final foreign = r['backendId'] == 'connected-tako';
+    final connected = foreign || r['backendId'] == 'connected-text';
     return [
       ListTile(
         leading: Icon(_icon(r)),
         title: Text(name(r)),
         subtitle: Text('${_status(r)} · ${_when(r['createdAt'])}'),
-        trailing: r['backendId'] == 'connected-text' ? null : const Icon(Icons.forum_outlined),
-        onTap: r['backendId'] == 'connected-text' ? null : () => context.push(
+        trailing: connected ? null : const Icon(Icons.forum_outlined),
+        onTap: connected ? null : () => context.push(
           AppScope.read(context).routeForSession(r['sessionId']),
         ),
       ),
+      if (foreign)
+        const ListTile(
+          title: Text('Tako 擁有這筆執行'),
+          subtitle: Text('此處僅記錄本機的預算與追蹤狀態。請在設定 → Tako 代理委派核對最新收據。'),
+        ),
       if (reason != null)
         ListTile(
           title: Text(
@@ -301,7 +309,7 @@ class _RunActivityPageState extends State<RunActivityPage> {
             ),
           ),
       ],
-      if (r['state'] == 'completed' &&
+      if (!foreign && r['state'] == 'completed' &&
           (files.isNotEmpty || r['promptId'] != null))
         RunArtifacts(
           key: ValueKey((client, r['runId'])),

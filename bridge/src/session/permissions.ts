@@ -146,7 +146,10 @@ export class Permissions {
     const selected = answer?.outcome?.outcome === "selected";
     const option = selected ? (pr.params.options as acp.PermissionOption[] | undefined)?.find(o => o.optionId === answer.outcome.optionId) : undefined;
     const decision = pr.kind === "permission" ? option?.kind ?? "cancel" : answer?.action;
-    const invalid = (pr.turn !== s.turn && codeawMeta(pr.params).async !== true) || pr.signal.aborted || !!pr.turn?.cancelled || digest(pr.params) !== pr.approval.digest ||
+    const delegation = s.meta.agentId === "companion" &&
+      String(codeawMeta(pr.params).capability ?? "").startsWith("connected.agents.");
+    const invalid = (delegation && selected && (!by?.foreground || pr.turn?.delegationOrigin !== by)) ||
+      (pr.turn !== s.turn && codeawMeta(pr.params).async !== true) || pr.signal.aborted || !!pr.turn?.cancelled || digest(pr.params) !== pr.approval.digest ||
       (pr.kind === "permission" ? selected && !option : !["accept", "decline", "cancel"].includes(decision));
     let committed = this.store.decide(pr.approval, invalid ? "cancel" : decision, invalid);
     const operation = pr.approval.operationId;

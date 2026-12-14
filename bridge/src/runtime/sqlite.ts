@@ -61,7 +61,8 @@ export function migrate(db: Database): void {
   db.exec("PRAGMA locking_mode=EXCLUSIVE; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=100");
   transaction(db, () => {
     const version = db.prepare("PRAGMA user_version").get()?.user_version;
-    if (version === 3) return;
+    if (version === 4) return;
+    if (version === 3) return upgradeAgentLinks(db);
     if (version === 0) initialize(db);
     else if (version !== 1 && version !== 2) throw new Error(`Unsupported runtime schema ${version}`);
     if (version !== 2) upgradeControls(db);
@@ -78,6 +79,7 @@ export function migrate(db: Database): void {
       );
       PRAGMA user_version=3;
     `);
+    upgradeAgentLinks(db);
   });
 }
 
@@ -136,5 +138,23 @@ function upgradeControls(db: Database) {
     CREATE INDEX child_runs ON allocations(parent);
     CREATE TABLE background_usage (day TEXT PRIMARY KEY, calls INTEGER NOT NULL);
     PRAGMA user_version=2;
+  `);
+}
+
+// No FKs to runs: deleting a local session must not resurrect a command.
+// Both payloads are ciphertext; the independent key stays outside SQLite.
+function upgradeAgentLinks(db: Database) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS agent_links (
+      device TEXT NOT NULL, grantId TEXT NOT NULL, key TEXT PRIMARY KEY,
+      parent TEXT NOT NULL, child TEXT NOT NULL, localParent TEXT, run TEXT NOT NULL,
+      envelope TEXT NOT NULL, expiresAt INTEGER NOT NULL,
+      state TEXT NOT NULL, revision INTEGER NOT NULL, result TEXT,
+      cancel INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS links_grant ON agent_links(grantId);
+    CREATE UNIQUE INDEX IF NOT EXISTS links_parent ON agent_links(localParent) WHERE localParent IS NOT NULL;
+    CREATE UNIQUE INDEX IF NOT EXISTS links_run ON agent_links(run) WHERE run!='';
+    PRAGMA user_version=4;
   `);
 }

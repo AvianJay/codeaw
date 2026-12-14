@@ -100,6 +100,7 @@ export async function denCommand(file: string, home: string, args: string[]) {
     if (!before || before.disconnecting || before.expiresAt <= Date.now()) throw new Error("Pair this Bridge first");
     if (action === "authorize") {
       print({
+        "agents:delegate": "Allow one-hop text delegation for up to 24 hours. Requires separate direction settings and one-time review in Codeaw. Includes possible model charges. No worker, tools, or files.",
         "commands:execute": "Allow bounded text tasks, linked controls and results for up to 24 hours. Uses the PC's configured model and may cost money. No filesystem or shell.",
         "artifacts:share": "Allow sharing individually selected artifacts with this Tako device for up to 24 hours. No automatic publishing.",
         "memory:sync": "Grant up to 24h access to selected memory copies. Den stores readable copies beyond expiry. Renewal restores this pairing’s collection. Review before accepting.",
@@ -123,7 +124,7 @@ export async function denCommand(file: string, home: string, args: string[]) {
         return;
       }
       const grant = await authorizeService(c, scope, code);
-      if (scope === "commands:execute") grant.commandKey = randomBytes(32).toString("base64url");
+      if (scope === "commands:execute" || scope === "agents:delegate") grant.commandKey = randomBytes(32).toString("base64url");
       if (scope === "mobile:request") grant.mobileKey = randomBytes(32).toString("base64url");
       c.services.push(grant);
       try { save(c); }

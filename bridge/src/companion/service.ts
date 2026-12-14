@@ -152,7 +152,7 @@ export class CompanionService {
   catalog() {
     const home = this.backend?.homeTools();
     const config = this.config;
-    const tools = toolCatalog([...builtinTools(this.fetchImpl), ...this.connectedTools()], home?.model ?? config.model,
+    const tools = toolCatalog([...builtinTools(this.fetchImpl), ...this.connectedTools(), ...(this.manager?.delegations?.tools() ?? [])], home?.model ?? config.model,
       this.enabled && !!config.apiKey, home?.observed, config.protocol === "responses");
     const images = tools.find(tool => tool.id === "native:image_create");
     if (images && !imageEndpoint(config)) Object.assign(images, { available: false, reason: "setup" });

@@ -197,6 +197,7 @@ export async function startBridge(loaded: LoadedConfig, opts: BridgeOptions = {}
     sharedMemory.stop();
     artifacts.stop();
     den.stop();
+    await manager.delegations?.stop();
     await remote.stop();
     notifier.dispose();
     cpa.stop();
@@ -287,6 +288,7 @@ export async function startBridge(loaded: LoadedConfig, opts: BridgeOptions = {}
   startRetry();
   void den.refresh();
   void remote.refresh();
+  void manager.delegations?.refresh();
 
   return {
     den,
