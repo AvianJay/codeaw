@@ -5,6 +5,7 @@ import type { PushNotifier } from "../notify/ntfy.js";
 import type { ClientHandle, SessionManager } from "../session/manager.js";
 import { logger } from "../util/log.js";
 import { createDirectory, gitDiff, gitStatus, listDir, readFile, searchFiles, type PathGuard } from "./ext.js";
+import type { DenSharedMemory } from "../den/shared-memory.js";
 import type { DenArtifacts } from "../den/artifacts.js";
 import type { TerminalManager } from "../terminal/manager.js";
 import { CpaUsageService } from "./cpa.js";
@@ -25,6 +26,7 @@ export interface FrontendDeps {
   cpa?: CpaUsageService;
   bridgeUpdater?: BridgeUpdater;
   companion?: CompanionService;
+  sharedMemory?: DenSharedMemory;
   artifacts?: DenArtifacts;
 }
 
@@ -53,6 +55,14 @@ export class FrontendConnection implements ClientHandle {
   ) {
     const { manager } = deps;
     const cpa = deps.cpa ?? new CpaUsageService();
+    const shared = async (action: "status" | "list" | "change" | "history", params: unknown) => {
+      if (!deps.sharedMemory || this.disposed || !this.foreground) throw acp.RequestError.invalidRequest(undefined, "Unavailable");
+      try {
+        const result = await deps.sharedMemory.rpc(action, params);
+        if (!this.disposed && this.foreground) return result;
+      } catch { /* don't disclose values, responses or credential details */ }
+      throw acp.RequestError.invalidRequest(undefined, "Shared collection unavailable or update not confirmed");
+    };
     const artifact = async (action: "prepare" | "publish" | "list" | "revoke", params: unknown) => {
       if (!deps.artifacts || this.disposed || !this.foreground) throw acp.RequestError.invalidRequest(undefined, "Unavailable");
       try { return await deps.artifacts.rpc(action, params, this.id); }
@@ -137,6 +147,10 @@ export class FrontendConnection implements ClientHandle {
       .onRequest("_codeaw/runs/get", passthrough, ctx => manager.runDetails(ctx.params))
       .onRequest("_codeaw/runs/cancel", passthrough, ctx => manager.cancelRun(ctx.params))
       .onRequest("_codeaw/runs/list", passthrough, (ctx) => manager.listRuns(ctx.params))
+      .onRequest("_codeaw/sharedMemory/status", passthrough, ctx => shared("status", ctx.params))
+      .onRequest("_codeaw/sharedMemory/list", passthrough, ctx => shared("list", ctx.params))
+      .onRequest("_codeaw/sharedMemory/change", passthrough, ctx => shared("change", ctx.params))
+      .onRequest("_codeaw/sharedMemory/history", passthrough, ctx => shared("history", ctx.params))
       .onRequest("_codeaw/artifacts/list", passthrough, ctx => artifact("list", ctx.params))
       .onRequest("_codeaw/artifacts/prepare", passthrough, ctx => artifact("prepare", ctx.params))
       .onRequest("_codeaw/artifacts/publish", passthrough, ctx => artifact("publish", ctx.params))

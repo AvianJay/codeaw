@@ -15,6 +15,7 @@ import 'portrait_editor.dart';
 import 'persona_files.dart';
 import 'tool_catalog.dart';
 import 'tasks_tab.dart';
+import 'shared_memory_tile.dart';
 import '../usage/run_activity.dart';
 
 /// Memory, schedules, activity and settings of the companion.
@@ -249,6 +250,7 @@ class _MemoryTabState extends State<_MemoryTab> {
               physics: const AlwaysScrollableScrollPhysics(),
               padding: const EdgeInsets.fromLTRB(12, 12, 12, 88),
               children: [
+                SharedMemoryTile(key: ValueKey(widget.api), api: widget.api),
                 if (data.usage case final usage?)
                   Padding(
                     padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
