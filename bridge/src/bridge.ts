@@ -138,6 +138,7 @@ export async function startBridge(loaded: LoadedConfig, opts: BridgeOptions = {}
     catch (err) { log.warn(`agents will not get codeaw tools: ${(err as Error).message}`); mcp = undefined; }
   }
   const den = new DenPublisher(home, () => registry.ids(), id => manager.denRun(id), opts.fetchImpl);
+  const remote = manager.initRemote(home, companion, opts.fetchImpl);
   manager.start();
   companion.manager = manager;
   if (CompanionService.wanted(loaded)) companion.start();
@@ -189,6 +190,7 @@ export async function startBridge(loaded: LoadedConfig, opts: BridgeOptions = {}
     if (retry) clearInterval(retry);
     clearInterval(pruneUploads);
     den.stop();
+    await remote.stop();
     notifier.dispose();
     cpa.stop();
     liveActivity.dispose();
@@ -277,6 +279,7 @@ export async function startBridge(loaded: LoadedConfig, opts: BridgeOptions = {}
   // Tailscale may come up after us (boot, VPN reconnect): keep trying to bind its address.
   startRetry();
   void den.refresh();
+  void remote.refresh();
 
   return {
     den,

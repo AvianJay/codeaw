@@ -117,6 +117,13 @@ export class FrontendConnection implements ClientHandle {
       .onNotification("session/cancel", (ctx) => manager.cancel(this, bind(ctx).params))
       .onNotification("_codeaw/client/state", passthrough, (ctx) => manager.setClientState(this, ctx.params))
       .onNotification("_codeaw/session/detach", passthrough, (ctx) => manager.detach(this, ctx.params.sessionId))
+      .onRequest("_codeaw/connected/status", passthrough, () => manager.remote?.status() ?? { active: false })
+      .onRequest("_codeaw/connected/stop", passthrough, ctx => {
+        if (!manager.remote || !this.foreground || typeof ctx.params.grantId !== "string") {
+          throw acp.RequestError.invalidRequest(undefined,"Select an active Connected grant");
+        }
+        return manager.remote.emergencyStop(ctx.params.grantId);
+      })
       .onRequest("_codeaw/inbox/list", passthrough, () => manager.inbox())
       .onRequest("_codeaw/inbox/respond", passthrough, ctx => manager.respond(this, ctx.params))
       .onRequest("_codeaw/inbox/reconcile", passthrough, ctx => manager.reconcile(ctx.params))

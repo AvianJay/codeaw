@@ -15,6 +15,7 @@ import '../common/adaptive.dart';
 import '../common/app_theme.dart';
 import '../common/auto_accept_sheet.dart';
 import '../common/widgets.dart';
+import 'connected_tasks.dart';
 import 'live_activity_settings.dart';
 
 class SettingsPage extends StatefulWidget {
@@ -261,6 +262,7 @@ class _SettingsPageState extends State<SettingsPage> {
                         subtitle: Text('裝置 ID ${host.deviceId}'),
                       ),
                     ]),
+                    ConnectedTasks(request: (method, params) => client.request(method, params)),
                     if (client.agents.isNotEmpty) ...[
                       const _Section('Agents'),
                       _Group([

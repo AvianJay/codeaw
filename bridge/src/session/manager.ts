@@ -6,6 +6,8 @@ import { QuotaRecovery, quotaError, cpaProvider } from "./quota.js";
 import { Permissions, type PendingRequest } from "./permissions.js";
 import { highEffort, providerFailure, RuntimeDenied, type Policy } from "../runtime/budget.js";
 import { RunContext } from "../runtime/context.js";
+import { RemoteTasks } from "../den/commands.js";
+import type { CompanionService } from "../companion/service.js";
 import { RunLedger } from "../runtime/runs.js";
 import { extId, parseExtId } from "./identity.js";
 export { extId, parseExtId } from "./identity.js";
@@ -278,6 +280,10 @@ export class SessionManager implements AgentHandlers, McpHost {
   notifyAckMs = 5000;
   private readonly autoAccept: AutoAcceptStore;
   private readonly runs: RunLedger;
+  remote?: RemoteTasks;
+  initRemote(home: string, companion: CompanionService, fetchImpl?: typeof fetch) {
+    return this.remote = new RemoteTasks(home, this.runs, companion, () => this.inboxChanged(), fetchImpl);
+  }
   private readonly permissions: Permissions;
 
   constructor(
@@ -355,10 +361,19 @@ export class SessionManager implements AgentHandlers, McpHost {
     const { kind, state, revision, attempt, createdAt, updatedAt } = run;
     const attention: "input" | "approval" | "quota" | undefined = (state === "waiting" && (run.reason === "approval" || run.reason === "input")) ||
       (state === "paused" && run.reason === "quota") ? run.reason : undefined;
-    return { runId, kind, state, revision, attempt, createdAt, updatedAt, attention };
+    const work = run.backendId === "connected-text" && this.runs.remoteWork(runId);
+    return { runId, kind, state, revision, attempt, createdAt, updatedAt, attention,
+      ...(work ? { alias: work.alias, deviceId: work.device } : {}) };
   }
 
   runDetails(params: Record<string, unknown>) {
+    if (typeof params.sessionId === "string" && params.sessionId.startsWith("connected:") && typeof params.runId === "string") {
+      const run = this.runs.get(params.runId);
+      if (run?.sessionId === params.sessionId && this.runs.remoteWork(params.runId)) {
+        return { run, ...this.recorded(this.runs.related(run)), budget:this.runs.budget(run.runId), artifacts:[],
+          receipts:this.recorded(this.runs.controls.receipts(run.sessionId,run.runId)) };
+      }
+    }
     const s = this.requireLoaded(params.sessionId);
     const run = typeof params.runId === "string" ? this.runs.get(params.runId)
       : params.runId === undefined && typeof params.promptId === "string" ? this.runs.find(s.id, params.promptId) : undefined;
@@ -394,6 +409,8 @@ export class SessionManager implements AgentHandlers, McpHost {
         (after !== undefined && (typeof after !== "number" || !Number.isSafeInteger(after) || after < 0))) {
       throw acp.RequestError.invalidParams(undefined, "Invalid runId or after cursor");
     }
+    if (typeof sessionId === "string" && sessionId.startsWith("connected:") && this.runs.remoteWork(runId)
+        && this.runs.get(runId)?.sessionId === sessionId) return this.recorded(this.runs.events(sessionId,runId,after));
     return this.recorded(this.runs.events(this.requireLoaded(sessionId).id, runId, after));
   }
 
@@ -2868,6 +2885,7 @@ export class SessionManager implements AgentHandlers, McpHost {
     const { sessionId, runId } = params;
     const run = typeof runId === "string" && this.runs.get(runId);
     if (!run || run.sessionId !== sessionId || run.kind === "observed") throw acp.RequestError.invalidRequest(undefined, "Not a managed run in this session");
+    if (this.remote && run.backendId === "connected-text" && this.runs.remoteWork(run.runId)) return this.remote.cancelLocal(run);
     // Mark the root before the first await. A racing delegation cannot reserve a slot afterwards.
     const tree = this.recorded(this.runs.cancelTree(run.runId));
     await Promise.all(tree.map(async item => {

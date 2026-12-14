@@ -98,7 +98,9 @@ class RuntimeInbox extends StatelessWidget {
               child: const Text('查核'),
             )
           : const Icon(Icons.chevron_right),
-      onTap: () => onOpen(entry.sessionId),
+      onTap: () => entry.sessionId.startsWith('connected:')
+          ? context.push(runRoute(session: entry.sessionId, run: entry.runId))
+          : onOpen(entry.sessionId),
     );
   }
 }

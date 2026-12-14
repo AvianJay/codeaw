@@ -155,6 +155,7 @@ class _RunActivityPageState extends State<RunActivityPage> {
   String name(_Json r) {
     final id = r['sessionId'] as String;
     final state = AppScope.read(context);
+    if (id.startsWith('connected:')) return 'Tako · 電腦執行';
     return state.sessions?.byId(id)?.displayTitle ??
         client?.agent(r['agentId'])?.name ??
         r['agentId'] ??
@@ -249,8 +250,8 @@ class _RunActivityPageState extends State<RunActivityPage> {
         leading: Icon(_icon(r)),
         title: Text(name(r)),
         subtitle: Text('${_status(r)} · ${_when(r['createdAt'])}'),
-        trailing: const Icon(Icons.forum_outlined),
-        onTap: () => context.push(
+        trailing: r['backendId'] == 'connected-text' ? null : const Icon(Icons.forum_outlined),
+        onTap: r['backendId'] == 'connected-text' ? null : () => context.push(
           AppScope.read(context).routeForSession(r['sessionId']),
         ),
       ),

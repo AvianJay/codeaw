@@ -73,7 +73,10 @@ export async function denCommand(file: string, home: string, args: string[]) {
         if (c.shares.length >= 32) throw new Error("Unshare a run before selecting more");
         const exists = await requestControl(file, { command: "denRuns", runId: value });
         if (exists?.runId !== value) throw new Error("Unknown local run");
-        c.shares.push({ runId: value, alias: randomUUID() });
+        // A linked task and explicitly shared artifacts use one opaque alias.
+        const alias = exists.deviceId === c.deviceId && z.uuidv4().safeParse(exists.alias).success
+          ? String(exists.alias) : randomUUID();
+        c.shares.push({ runId: value, alias });
         ++c.selection;
         save(c);
         print("Selected only this run's lifecycle metadata, not its transcript, tool output or files.");
@@ -123,7 +126,7 @@ export async function denCommand(file: string, home: string, args: string[]) {
         throw new Error("Could not save service. Revoke on the phone before retrying.");
       }
       print("Authorized " + scope + " until " + new Date(grant.expiresAt).toISOString());
-      if (grant.commandKey) print("Private task key: enter on the authorizing phone only; never send it through Den or chat.\\n" + grant.commandKey);
+      if (grant.commandKey) print("Private task key: enter on the authorizing phone only; never send it through Den or chat.\n" + grant.commandKey);
     });
   } else if (action === "disconnect") {
     await store.edit(async (c, save) => {

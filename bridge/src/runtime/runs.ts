@@ -17,6 +17,10 @@ interface Links {
   occurrenceId?: string;
   nativeTurnId?: string;
 }
+export interface RemoteWork {
+  device: string; grantId: string; request: string; fingerprint: string;
+  alias: string; run: string; expiresAt: number; revision: number; box: string;
+}
 export interface Run extends Links {
   schemaVersion: 1;
   ownerRuntimeId: string;
@@ -159,6 +163,79 @@ export class RunLedger {
       this.write(db, run, "run.created", promptId);
       reserve(db, run, parent, this.policy, high, source);
       return runId;
+    }));
+  }
+
+  /** Deduplication, local budget reservation and run.created share a commit.
+   * No network call, local file, model dispatch or tool inside this transaction.
+   * A deleted/interrupted Run never makes an old receipt dispatchable again. */
+  admitRemote(identity: Pick<RemoteWork, "device" | "grantId" | "request" | "fingerprint" | "expiresAt">,
+    deadline: number, origin?: { alias: string; revision: number }) {
+    return this.access(db => transaction(db, () => {
+      const { device, grantId, request, fingerprint, expiresAt } = identity;
+      const old = db.prepare("SELECT * FROM remote_work WHERE device=? AND grantId=? AND request=?")
+        .get(device, grantId, request) as unknown as RemoteWork | undefined;
+      if (old) {
+        if (old.fingerprint !== fingerprint) throw new RuntimeDenied("Idempotency conflict");
+        return { work: old, created: false };
+      }
+      const now = Date.now();
+      if (Math.min(expiresAt, deadline) <= now) throw new RuntimeDenied("Expired command");
+      if (db.prepare("SELECT 1 FROM remote_work w JOIN runs r ON w.run=r.id WHERE r.state IN ('queued','running','waiting','cancelling')").get()) {
+        throw new RuntimeDenied("Only one active connected task at a time");
+      }
+      const prev = origin && db.prepare("SELECT run FROM remote_work WHERE device=? AND grantId=? AND alias=?")
+        .get(device, grantId, origin.alias);
+      const linked = prev && this.read(db, String(prev.run));
+      if (origin && (!linked || linked.state !== "completed" || linked.revision !== origin.revision)) {
+        throw new RuntimeDenied("Continuation target is stale");
+      }
+      const alias = crypto.randomUUID(), runId = crypto.randomUUID();
+      const run: Run = {
+        schemaVersion: 1, ownerRuntimeId: this.owner, runId, rootRunId: runId, originRunId: linked?.runId,
+        sessionId: linked?.sessionId ?? "connected:" + crypto.randomUUID(), agentId: "companion",
+        backendId: "connected-text", kind: "background", promptId: request, attempt: 0,
+        revision: 0, state: "queued", createdAt: now, updatedAt: now,
+      };
+      this.write(db, run, "run.created", request);
+      reserve(db, run, undefined, { ...this.policy, modelCalls: Math.min(3, this.policy.modelCalls ?? 3),
+        toolCalls: Math.min(2, this.policy.toolCalls ?? 2), minutes: Math.min(5, this.policy.minutes ?? 5),
+        allowBackgroundDelegation: false });
+      db.prepare("INSERT INTO remote_work(device,grantId,request,fingerprint,alias,run,expiresAt) VALUES (?,?,?,?,?,?,?)")
+        .run(device,grantId,request,fingerprint,alias,runId,expiresAt);
+      return { created: true, work: { ...identity, alias, run: runId, revision: 0, box: "" } };
+    }));
+  }
+
+  remoteWorks(grant: string) {
+    return this.access(db => db.prepare("SELECT * FROM remote_work WHERE grantId=? LIMIT 64").all(grant) as unknown as RemoteWork[]);
+  }
+
+  remoteWork(runId: string) {
+    return this.access(db => db.prepare("SELECT * FROM remote_work WHERE run=?").get(runId) as unknown as RemoteWork | undefined);
+  }
+
+  remoteDecision(grantId: string, key: string, fingerprint: string, accepted?: string) {
+    return this.access(db => transaction(db, () => {
+      if (accepted) db.prepare("INSERT OR IGNORE INTO remote_decisions VALUES (?,?,?,?)").run(grantId, key, fingerprint, accepted);
+      const row = db.prepare("SELECT * FROM remote_decisions WHERE grantId=? AND request=?").get(grantId, key);
+      if (row && row.fingerprint !== fingerprint) throw new RuntimeDenied("Idempotency conflict");
+      return row?.alias as string | undefined;
+    }));
+  }
+
+  /** Persist a single authenticated view for each owner revision. Retrying
+   * publication must not generate a second ciphertext under the same version. */
+  remoteView(id: string, seal: (run: Run) => string, terminal?: "completed" | "interrupted" | "cancelled" | "failed") {
+    return this.access(db => transaction(db, () => {
+      const run = this.read(db, id);
+      const row = db.prepare("SELECT * FROM remote_work WHERE run=?").get(id);
+      if (!run || !row) return;
+      if (terminal) this.change(db, run, terminal);
+      if (row.revision === run.revision && row.box) return { run, box: String(row.box) };
+      const box = seal(run);
+      db.prepare("UPDATE remote_work SET revision=?,box=? WHERE run=?").run(run.revision, box, id);
+      return { run, box };
     }));
   }
 

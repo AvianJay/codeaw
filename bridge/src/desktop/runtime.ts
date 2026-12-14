@@ -100,6 +100,7 @@ export class BridgeRuntime {
         if (!this.bridge) throw new Error("Bridge is not running");
         const den = this.bridge.den;
         await den.refresh();
+        void this.bridge.manager.remote?.refresh();
         return den.status();
       }
       case "denRuns": {

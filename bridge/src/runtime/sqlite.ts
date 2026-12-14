@@ -61,10 +61,23 @@ export function migrate(db: Database): void {
   db.exec("PRAGMA locking_mode=EXCLUSIVE; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=100");
   transaction(db, () => {
     const version = db.prepare("PRAGMA user_version").get()?.user_version;
-    if (version === 2) return;
+    if (version === 3) return;
     if (version === 0) initialize(db);
-    else if (version !== 1) throw new Error(`Unsupported runtime schema ${version}`);
-    upgradeControls(db);
+    else if (version !== 1 && version !== 2) throw new Error(`Unsupported runtime schema ${version}`);
+    if (version !== 2) upgradeControls(db);
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS remote_work (
+        device TEXT NOT NULL, grantId TEXT NOT NULL, request TEXT NOT NULL, fingerprint TEXT NOT NULL,
+        alias TEXT NOT NULL UNIQUE, run TEXT NOT NULL UNIQUE, expiresAt INTEGER NOT NULL,
+        revision INTEGER NOT NULL DEFAULT 0, box TEXT NOT NULL DEFAULT '',
+        PRIMARY KEY(device, grantId, request)
+      );
+      CREATE TABLE IF NOT EXISTS remote_decisions (
+        grantId TEXT NOT NULL, request TEXT NOT NULL, fingerprint TEXT NOT NULL, alias TEXT NOT NULL,
+        PRIMARY KEY(grantId, request)
+      );
+      PRAGMA user_version=3;
+    `);
   });
 }
 
