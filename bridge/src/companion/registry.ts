@@ -26,6 +26,13 @@ export type ToolEntry = { descriptor: ToolDescriptor; fn: FunctionTool } & (
 
 // Every native binding must declare its effects, risk, and approval floor.
 const native = new Map<string, [string, string, ToolDescriptor["risk"], ToolDescriptor["approval"]]>([
+  ["den_connectors", ["connected.connectors.list", "network read", "high", "always"]],
+  ["den_connector_tools", ["connected.connectors.discover", "network read", "high", "always"]],
+  ["den_connector_request", ["connected.connectors.request", "network send", "high", "always"]],
+  ["den_connector_status", ["connected.connectors.status", "network read", "high", "always"]],
+  ["tako_capabilities", ["connected.mobile.discover", "network read", "high", "always"]],
+  ["tako_request", ["connected.mobile.request", "network send", "high", "always"]],
+  ["tako_request_status", ["connected.mobile.status", "network read", "high", "always"]],
   ["shell", ["execution.command", "execute", "high", "ask"]],
   ["shell_status", ["execution.observe", "read", "low", "none"]],
   ["shell_kill", ["execution.stop", "execute", "high", "ask"]],
@@ -74,7 +81,7 @@ function builtin(tool: BuiltinTool): ToolEntry {
   const [capability, effects, risk, approval] = metadata;
   // Preserve omitted fields in a persona patch on schema-normalizing endpoints.
   return { source: "builtin", tool, fn: { type: "function", name, description, parameters,
-    ...(name === "persona_update" && { strict: false }) }, descriptor: {
+    ...((name === "persona_update" || name === "den_connector_request") && { strict: false }) }, descriptor: {
     id: `native:${name}`, version: 1, name, source: "native", capability, effects: effects.split(" "), risk,
     approval, scheduled: scheduled.has(name), available: true,
   } };

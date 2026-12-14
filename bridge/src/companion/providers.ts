@@ -1,13 +1,15 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { ConnectionStore, serviceGrant } from "../den/connection.js";
 import type { CompanionConfig } from "../config.js";
 import { checkPrivate, protect } from "../util/private-file.js";
 import { apiBase, LlmError, ResponsesClient } from "./llm.js";
 
 type Provider = CompanionConfig["provider"];
 type Endpoint = { provider: Provider; baseUrl: string };
-type Credential = Endpoint & { apiKey: string; state: "pending" | "registered" | "ready" };
+const connectedKey = "connected:gateway";
+type Credential = Endpoint & { grantId?: string; apiKey: string; state: "pending" | "registered" | "ready" };
 type Draft = { provider?: unknown; baseUrl?: unknown; apiKey?: unknown };
 type Provisioner = { baseUrl: string; add(key: string): Promise<boolean> };
 
@@ -33,7 +35,8 @@ function suppliedKey(input: unknown, provider: Provider): string | undefined {
   if (provider === "cpa") throw new Error("CPA 金鑰必須在電腦上產生");
   if (typeof input !== "string" || !input.trim() || input.length > 4096 || /[\x00-\x1f\x7f]/.test(input)) throw new Error("無效的 API key");
   const key = input.trim();
-  if (key.startsWith("codeaw_") || (provider === "den" && !key.startsWith("tako_"))) {
+  if (key === connectedKey && provider === "den") return key;
+  if (key === connectedKey || key.startsWith("codeaw_") || key.startsWith("codsvc_") || (provider === "den" && !key.startsWith("tako_"))) {
     throw new Error("請使用 Den 網頁建立的 API key，不能使用裝置配對憑證");
   }
   return key;
@@ -57,7 +60,7 @@ async function list(target: Endpoint, apiKey: string, fetchImpl: typeof fetch): 
 export class ProviderCredentials {
   private readonly dir: string;
   private cached?: { encoded: string; value: Credential };
-  constructor(home: string, private readonly fetchImpl: typeof fetch) {
+  constructor(private readonly home: string, private readonly fetchImpl: typeof fetch) {
     this.dir = credentialDirectory(home);
   }
 
@@ -91,11 +94,24 @@ export class ProviderCredentials {
     }
   }
 
+  // A scoped authorization is not copied to the credential file, nor
+  // silently replaced if the user later pairs a different Den account.
+  private gateway(target: Endpoint, grantId?: string) {
+    const c = new ConnectionStore(this.home).read();
+    const g = serviceGrant(c, "gateway:models");
+    if (!c || !g || target.provider !== "den" || c.server + "/v1" !== target.baseUrl ||
+        (grantId && grantId !== g.grantId)) throw new Error("請在同一台 Den 重新授權模型閘道，並選擇這個連線。");
+    return g;
+  }
+
   resolve(cfg: CompanionConfig): CompanionConfig {
     if (!cfg.credentialRef) return cfg;
     try {
       const saved = this.read(cfg.credentialRef, endpoint(cfg.provider, cfg.baseUrl));
-      if (saved?.state === "ready") return { ...cfg, apiKey: saved.apiKey };
+      if (saved?.state === "ready") {
+        if (saved.apiKey !== connectedKey) return { ...cfg, apiKey: saved.apiKey };
+        if (saved.grantId) return { ...cfg, apiKey: this.gateway(saved, saved.grantId).token };
+      }
     } catch { /* missing/insecure storage must not break startup or fall back to a different key */ }
     return { ...cfg, apiKey: undefined };
   }
@@ -110,6 +126,10 @@ export class ProviderCredentials {
       if (saved?.state !== "ready") throw new Error("請先確認 CPA 並建立夥伴專用金鑰");
       return { target, apiKey: saved.apiKey, ref };
     }
+    if (supplied === connectedKey) {
+      const gateway = this.gateway(target);
+      return { target, apiKey: gateway.token, grantId: gateway.grantId };
+    }
     if (supplied) return { target, apiKey: supplied };
     if (!sameEndpoint(target, endpoint(current.provider, current.baseUrl))) {
       throw new Error("變更服務或 API 位址時，請重新輸入 API key");
@@ -119,11 +139,11 @@ export class ProviderCredentials {
 
   /** Called only after validating the whole settings form. No client-chosen reference. */
   prepare(current: CompanionConfig, draft: Draft) {
-    const { target, apiKey, ref } = this.selection(current, draft);
+    const { target, apiKey, ref, grantId } = this.selection(current, draft);
     if (ref) return { ...target, credentialRef: ref };
     if (apiKey && draft.apiKey) {
       const credentialRef = randomBytes(32).toString("hex");
-      this.save(credentialRef, { ...target, apiKey, state: "ready" }, true);
+      this.save(credentialRef, { ...target, apiKey: grantId ? connectedKey : apiKey, grantId, state: "ready" }, true);
       return { ...target, credentialRef };
     }
     return target; // unchanged legacy key in YAML

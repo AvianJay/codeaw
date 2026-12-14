@@ -103,6 +103,7 @@ export async function denCommand(file: string, home: string, args: string[]) {
         "commands:execute": "Allow bounded text tasks, linked controls and results for up to 24 hours. Uses the PC's configured model and may cost money. No filesystem or shell.",
         "artifacts:share": "Allow sharing individually selected artifacts with this Tako device for up to 24 hours. No automatic publishing.",
         "memory:sync": "Share only individually chosen summaries, nicknames and preferences for up to 24 hours. Den operators can read them. Review incoming items before accepting.",
+        "gateway:models": "Allow model listing and chat via this Den for up to 24 hours. May be billed. Den and the chosen provider see prompts. Select Connected gateway in Companion to use the grant.",
         "connectors:invoke": "Allow discovery of connector tools and requests for single-use calls for up to 24 hours. The operator and chosen connector can read arguments and results. Each call needs phone review.",
         "mobile:request": "Allow requests to this phone for up to 24 hours. The phone must review every action. Enter the private device key on the authorizing phone only.",
       }[scope]);

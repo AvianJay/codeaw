@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import YAML from "yaml";
 import { loadConfig } from "../src/config.js";
 import { CompanionService } from "../src/companion/service.js";
+import { ConnectionStore } from "../src/den/connection.js";
 import { credentialDirectory } from "../src/companion/providers.js";
 import { CpaUsageService } from "../src/server/cpa.js";
 import { startTestBridge, TestClient, type TestBridge } from "./helpers.js";
@@ -60,6 +61,42 @@ describe("companion provider setup from a paired app", () => {
     expect(new CompanionService(loadConfig(tb.loaded.file)).config.apiKey).toBe(denKey);
   });
 
+  it("selects the paired gateway explicitly and never inherits another grant or exports the bearer", async () => {
+    const calls: string[] = [];
+    const secret = "codsvc_" + "s".repeat(43);
+    await setup(async (url, init) => {
+      expect(new Headers(init?.headers).get("authorization")).toBe("Bearer " + secret);
+      calls.push(String(url));
+      return Response.json({ data: [{ id: model }] });
+    });
+    const server = "https://den.example.org/group";
+    const draft = { provider: "den", baseUrl: server, apiKey: "connected:gateway" };
+    const paired = new ConnectionStore(tb.home);
+    const deviceId = "d".repeat(21);
+    const expiresAt = Date.now() + 60000;
+    const authorize = async (id: string) => paired.edit(async (_, save) => save({
+      server, v:1, deviceId, token: "codeaw_" + "a".repeat(43), expiresAt,
+      scopes:["presence:publish"], selection:0, shares:[], disconnecting:false,
+      services:[{ v:1, deviceId, expiresAt, scope:"gateway:models", grantId:id.repeat(21), token:secret }],
+    }));
+    await expect(client.request(models, draft)).rejects.toThrow();
+    await authorize("b");
+    for (const other of [{baseUrl:server + "/else"}, {provider:"custom"}, {apiKey:secret}]) {
+      await expect(client.request(models, {...draft,...other})).rejects.toThrow();
+    }
+    expect((await client.request(models,draft)).models).toEqual([model]);
+    expect(calls).toEqual([server+"/v1/models"]);
+    await client.request(configure, { settings: {...draft,...quiet,model} });
+    expect(tb.bridge.companion.config.apiKey).toBe(secret);
+    expect(fs.readFileSync(tb.loaded.file,"utf8")).not.toContain(secret);
+    for (const name of fs.readdirSync(credentialDirectory(tb.home))) {
+      expect(fs.readFileSync(path.join(credentialDirectory(tb.home), name),"utf8")).not.toContain(secret);
+    }
+    await authorize("c");
+    expect(tb.bridge.companion.config.apiKey).toBeUndefined();
+    expect(tb.bridge.companion.info().configured).toBe(false);
+  });
+
   it("does not reuse a model key across endpoints, leak upstream errors, or confuse Den pairing and API tokens", async () => {
     const urls: string[] = [];
     let offline = false;
@@ -73,6 +110,7 @@ describe("companion provider setup from a paired app", () => {
       { ...custom, baseUrl: "https://original.example/new" },
       { ...custom, provider: "den" },
       { provider: "den", baseUrl: "https://den.example.org", apiKey: `codeaw_${"a".repeat(43)}` },
+      { ...custom, apiKey: "codsvc_" + "b".repeat(43) },
       { ...custom, baseUrl: "https://example.org?a=1", apiKey: "val" },
       { provider: "den", baseUrl: "http://den.example.org", apiKey: denKey },
       { provider: "cpa", baseUrl: cpaBase, apiKey: admin },

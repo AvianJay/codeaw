@@ -373,7 +373,7 @@ class _ProviderFieldsState extends State<CompanionProviderFields>
             ),
             if (den)
               Text(
-                '使用 Den 網頁「裝置與 API 金鑰」建立的獨立金鑰。這不會連動唯讀裝置配對。使用 Chat Completions。',
+                '推薦使用另行授權的模型閘道。唯讀配對不能呼叫模型。舊版 Den 網頁金鑰可能有較多帳號權限。',
                 style: note,
               ),
             const SizedBox(height: 12),
@@ -436,6 +436,20 @@ class _ProviderFieldsState extends State<CompanionProviderFields>
                       ? 'tako_…'
                       : '只儲存在電腦上',
                 ),
+              ),
+            if (den && d.supported)
+              TextButton.icon(
+                icon: const Icon(Icons.link),
+                label: const Text('使用已授權的 Connected 模型閘道'),
+                onPressed: d.discovering || d.url.text.trim().isEmpty
+                    ? null
+                    : () {
+                        setState(() {
+                          d.apiKey.text = 'connected:gateway';
+                          _invalidate();
+                        });
+                        unawaited(_discover());
+                      },
               ),
             if (d.supported)
               Row(

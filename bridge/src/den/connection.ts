@@ -25,7 +25,7 @@ export const grantSchema = z.strictObject({
     z.tuple([z.literal("presence:publish"), z.literal("runs:publish")]),
   ]),
 });
-export const serviceScope = z.enum(["commands:execute", "artifacts:share", "memory:sync", "connectors:invoke", "mobile:request"]);
+export const serviceScope = z.enum(["commands:execute", "artifacts:share", "memory:sync", "gateway:models", "connectors:invoke", "mobile:request"]);
 export type ServiceScope = z.infer<typeof serviceScope>;
 export const serviceSchema = z.strictObject({
   v: z.literal(1),

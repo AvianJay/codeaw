@@ -167,6 +167,21 @@ void main() {
   );
 
   testWidgets(
+    'explicit Connected model selection uses a reference, not a pasted device key',
+    (tester) async {
+      final client = await _mount(tester);
+      await chooseProvider(tester, 'Den');
+      await tester.enterText(field('Den 伺服器位址'), den);
+      await tester.pumpAndSettle();
+      await press(tester, '使用已授權的 Connected 模型閘道');
+      expect(client.lookups.single['apiKey'], 'connected:gateway');
+      await press(tester, '開始使用');
+      expect(client.writes.single['apiKey'], 'connected:gateway');
+      expect(client.writes.single['protocol'], 'chat');
+    },
+  );
+
+  testWidgets(
     'CPA reuse is opt-in and saves without admin or model keys in app state',
     (tester) async {
       final client = await _mount(tester);

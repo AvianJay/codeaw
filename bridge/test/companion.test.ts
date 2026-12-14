@@ -13,6 +13,7 @@ import { estimateTokens, fitContext } from "../src/companion/context.js";
 import { MemoryStore, memorySlug } from "../src/companion/memory.js";
 import { inWindow, nextRun, parseCron, Scheduler, type Schedule } from "../src/companion/scheduler.js";
 import { McpConnection, qualifiedToolName, normalizeResult } from "../src/companion/mcp-client.js";
+import { ConnectionStore } from "../src/den/connection.js";
 import { SessionStore } from "../src/session/store.js";
 import { rawLog, startTestBridge, TestClient, type TestBridge } from "./helpers.js";
 
@@ -641,6 +642,41 @@ describe("companion agent", () => {
     expect(JSON.stringify(catalog)).not.toMatch(/sk-test-secret|authorization|gateway\.test|127\.0\.0\.1/i);
     const names = gateway.turns()[0].tools.map((t: any) => t.name).sort();
     expect(catalog.tools.filter((t: any) => t.available).map((t: any) => t.name).sort()).toEqual(names);
+  });
+
+  it("a real Companion prompt needs a separate one-shot approval even with auto-accept and full permissions", async () => {
+    const gateway = new FakeGateway();
+    const realFetch = gateway.fetch;
+    const requests: string[] = [];
+    const grantId = "b".repeat(21);
+    const secret = "codsvc_" + "s".repeat(43);
+    gateway.fetch = async (input, init) => {
+      if (!String(input).startsWith("https://relay.invalid/")) return realFetch(input, init);
+      requests.push(String(input));
+      expect(new Headers(init?.headers).get("authorization")).toBe("Bearer " + secret);
+      return Response.json({ v:1, grantId, connectors:[{id:"work", name:"notes", origin:"https://notes.invalid"}] });
+    };
+    const { c, sessionId } = await setup(gateway, { mode:"full" }, "all");
+    const deviceId = "a".repeat(21);
+    const expiresAt = Date.now() + 60000;
+    await new ConnectionStore(tb!.home).edit(async (_, save)=>save({
+      server:"https://relay.invalid", deviceId, v:1, expiresAt, token:"codeaw_"+"a".repeat(43), scopes:["presence:publish"],
+      selection:0, shares:[], disconnecting:false,
+      services:[{v:1,deviceId,grantId,scope:"connectors:invoke",token:secret,expiresAt}],
+    }));
+    const asks:any[] = [];
+    c.permissionAnswer = params => {
+      asks.push(params);
+      return { outcome: {outcome:"selected",optionId:asks.length===1 ? "reject_once" : "allow_once"} };
+    };
+    gateway.steps.push(call("den_connectors",{}),say("rejected"),call("den_connectors",{}),say("done"));
+    await prompt(c, sessionId, "List connectors");
+    expect(requests).toEqual([]);
+    await prompt(c, sessionId, "List connectors again");
+    expect(requests).toEqual(["https://relay.invalid/v1/codeaw/self/connectors"]);
+    expect(asks.map(r=>r.options.map((o:any)=>o.optionId))).toEqual(Array(2).fill(["allow_once","reject_once"]));
+    expect(JSON.stringify(gateway.turns())).toContain("notes.invalid");
+    expect(JSON.stringify(gateway.turns())).not.toContain(secret);
   });
 
   it("organizes and publishes results natively, with single-use approvals even in full mode", async () => {
