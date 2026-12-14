@@ -33,7 +33,7 @@ let viewer;
 let url;
 
 async function startDen(port) {
-  const child = spawn("dart", ["--packages=.dart_tool/package_config.json","test/codeaw_capabilities_fixture.dart"], {
+  const child = spawn("dart", ["run", "test/codeaw_capabilities_fixture.dart"], {
     cwd: den, stdio: ["pipe","pipe","pipe"], env, timeout:120000,
   });
   child.stdin.end(JSON.stringify({port,password:userPassword})+"\n");
