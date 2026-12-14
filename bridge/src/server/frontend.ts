@@ -5,6 +5,7 @@ import type { PushNotifier } from "../notify/ntfy.js";
 import type { ClientHandle, SessionManager } from "../session/manager.js";
 import { logger } from "../util/log.js";
 import { createDirectory, gitDiff, gitStatus, listDir, readFile, searchFiles, type PathGuard } from "./ext.js";
+import { SharedQuestion } from "../den/shared-question.js";
 import type { DenSharedMemory } from "../den/shared-memory.js";
 import type { DenArtifacts } from "../den/artifacts.js";
 import type { TerminalManager } from "../terminal/manager.js";
@@ -47,6 +48,7 @@ export class FrontendConnection implements ClientHandle {
   private readonly unsubscribeBridgeUpdate?: () => void;
   private disposed = false;
   private readonly portraits = new PortraitJobs();
+  private readonly sharedQuestion = new SharedQuestion();
 
   constructor(
     readonly deviceName: string,
@@ -62,6 +64,15 @@ export class FrontendConnection implements ClientHandle {
         if (!this.disposed && this.foreground) return result;
       } catch { /* don't disclose values, responses or credential details */ }
       throw acp.RequestError.invalidRequest(undefined, "Shared collection unavailable or update not confirmed");
+    };
+    const askShared = async (action: "prepareQuestion" | "ask", params: unknown, signal: AbortSignal) => {
+      if (!deps.sharedMemory || !deps.companion) throw acp.RequestError.invalidRequest(undefined, "Unavailable");
+      try {
+        return await this.sharedQuestion.rpc(action, params, deps.sharedMemory, deps.companion,
+          () => this.foreground && !this.disposed, signal);
+      } catch {
+        throw acp.RequestError.invalidRequest(undefined, "Cannot confirm shared revision or model response");
+      }
     };
     const artifact = async (action: "prepare" | "publish" | "list" | "revoke", params: unknown) => {
       if (!deps.artifacts || this.disposed || !this.foreground) throw acp.RequestError.invalidRequest(undefined, "Unavailable");
@@ -132,7 +143,10 @@ export class FrontendConnection implements ClientHandle {
       .onRequest("session/close", (ctx) => this.flushed(manager.closeSession(this, bind(ctx).params)))
       .onRequest("session/delete", (ctx) => this.flushed(manager.deleteSession(this, bind(ctx).params)))
       .onNotification("session/cancel", (ctx) => manager.cancel(this, bind(ctx).params))
-      .onNotification("_codeaw/client/state", passthrough, (ctx) => manager.setClientState(this, ctx.params))
+      .onNotification("_codeaw/client/state", passthrough, (ctx) => {
+        manager.setClientState(this, ctx.params);
+        if (!this.foreground) this.sharedQuestion.cancel();
+      })
       .onNotification("_codeaw/session/detach", passthrough, (ctx) => manager.detach(this, ctx.params.sessionId))
       .onRequest("_codeaw/connected/status", passthrough, () => manager.remote?.status() ?? { active: false })
       .onRequest("_codeaw/connected/stop", passthrough, ctx => {
@@ -147,6 +161,8 @@ export class FrontendConnection implements ClientHandle {
       .onRequest("_codeaw/runs/get", passthrough, ctx => manager.runDetails(ctx.params))
       .onRequest("_codeaw/runs/cancel", passthrough, ctx => manager.cancelRun(ctx.params))
       .onRequest("_codeaw/runs/list", passthrough, (ctx) => manager.listRuns(ctx.params))
+      .onRequest("_codeaw/sharedMemory/prepareQuestion", passthrough, ctx => askShared("prepareQuestion", ctx.params, ctx.signal))
+      .onRequest("_codeaw/sharedMemory/ask", passthrough, ctx => askShared("ask", ctx.params, ctx.signal))
       .onRequest("_codeaw/sharedMemory/status", passthrough, ctx => shared("status", ctx.params))
       .onRequest("_codeaw/sharedMemory/list", passthrough, ctx => shared("list", ctx.params))
       .onRequest("_codeaw/sharedMemory/change", passthrough, ctx => shared("change", ctx.params))
@@ -334,6 +350,7 @@ export class FrontendConnection implements ClientHandle {
     if (this.disposed) return;
     this.disposed = true;
     this.portraits.cancel();
+    this.sharedQuestion.cancel();
     this.unsubscribeBridgeUpdate?.();
     this.deps.manager.removeClient(this);
     this.deps.terminals.removeClient(this);

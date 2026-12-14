@@ -69,8 +69,24 @@ async function api(route: string, body?: unknown) {
   assert.equal(response.status, 200, "Fixture API " + route.split("/")[0]);
   return await response.json() as Record<string, any>;
 }
+const providerCalls: any[] = [];
 async function startAgent() {
-  agent = await startTestBridge({ home, mcpHttp: true });
+  agent = await startTestBridge({ home, mcpHttp: true,
+    companion: { enabled:true, model:"fixture", apiKey:"test-only", baseUrl:"https://model.test/v1" },
+    fetchImpl: async (input, init) => {
+      if (String(input).startsWith(url + "/")) return fetch(input,init);
+      if (String(input) !== "https://model.test/v1/responses") return new Response(null,{status:404});
+      providerCalls.push(JSON.parse(String(init?.body)));
+      const item = { type:"message", role:"assistant", content:[{type:"output_text",text:"Example reply"}] };
+      const events = [
+        { type:"response.output_text.delta", delta:"Example reply" },
+        { type:"response.output_item.done", output_index:0, item },
+        { type:"response.completed", response:{status:"completed",output:[item]} },
+      ];
+      return new Response(events.map(e => 'data: ' + JSON.stringify(e) + '\n\n').join(''),
+        {headers:{"content-type":"text/event-stream"}});
+    },
+  });
   client = await TestClient.connect(agent.url, agent.tokenFor("memory-phone"));
   return { agent, client };
 }
@@ -132,13 +148,45 @@ try {
   assert.equal(item.revision,2);
   assert.equal(item.linked,false);
   assert.equal((await second.client.request(prefix+"change",create)).conflict,true);
+  const picked = {grantId,deviceId:c.deviceId,id,expected:2,kind:"memory",value:item.value};
+  const ask = async (ticket: string) => second.client.request(prefix+"ask",{ticket,question:"Question"});
+  const preview = async () => second.client.request(prefix+"prepareQuestion",picked);
+  await assert.rejects(ask((await preview()).ticket)); // not accepted
+  assert.equal(providerCalls.length,0);
+  await second.client.request(prefix+"change",{v:1,grantId,id,action:"accept",expected:2});
+  const consent = await preview();
+  assert.equal(consent.destination,"https://model.test · fixture");
+  assert.equal(providerCalls.length,0);
+  assert.equal((await ask(consent.ticket)).answer,"Example reply");
+  await assert.rejects(ask(consent.ticket));
+  assert.equal(providerCalls.length,1);
+  assert.equal(providerCalls[0].tools,undefined);
+  assert.equal(providerCalls[0].store,false);
+  assert.deepEqual(JSON.parse(providerCalls[0].input[0].content),
+    {question:"Question",sharedContext:{kind:"memory",value:"Edited"}});
+  assert(!JSON.stringify(providerCalls).includes("Private summary"));
+  assert(!JSON.stringify(providerCalls).includes("Sky"));
+  const stale = await preview();
   await second.client.request(prefix+"change",{v:1,grantId,id:identity.id,action:"accept",expected:1});
   await second.client.request(prefix+"change",{v:1,grantId,id,action:"delete",operation:randomUUID(),expected:2});
+  await assert.rejects(ask(stale.ticket));
+  assert.equal(providerCalls.length,1);
+  console.log("PASS: one-shot ACP consent, unlinked, replay and stale versions refused (mock provider)");
   const audit = await second.client.request(prefix+"history",{grantId,id});
   assert.deepEqual(audit.history.map((r:any)=>r.author),["codeaw","tako","codeaw"]);
   console.log("PASS: Bridge + Den restart, Tako review/edit, stale write rejected, linked identity and provenance");
   await phone("remove");
   await assert.rejects(second.client.request(prefix+"list",{grantId}));
+  const renewal = await api("codeaw/devices/" + c.deviceId + "/services",{v:1,scope:"memory:sync"});
+  const fresh = await authorizeService(c,"memory:sync",renewal.code);
+  c.services = [fresh];
+  await store.edit(async (_, save) => save(c));
+  await assert.rejects(second.client.request(prefix+"list",{grantId}));
+  const renewed = await second.client.request(prefix+"list",{grantId:fresh.grantId});
+  assert.equal(renewed.records.find((r:any)=>r.id===id).value,null);
+  assert.equal(renewed.records.find((r:any)=>r.id===identity.id).linked,true);
+  assert.equal((await second.client.request(prefix+"history",{grantId:fresh.grantId,id})).history.length,3);
+  console.log("PASS: credential replacement retained encrypted history, tombstone and linked nickname");
   assert.equal(fs.readFileSync(marker,"utf8"),"Local fixture only");
   assert.deepEqual(memory.history("private"),localHistory);
   assert.deepEqual(memory.history("session-only"),sessionHistory);

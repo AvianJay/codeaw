@@ -63,11 +63,15 @@ void main() {
     return {...base, 'revision': next, 'id': params['id']};
   }
 
-  Future<void> open(WidgetTester tester) async {
+  Future<void> open(
+    WidgetTester tester, {
+    PrepareSharedQuestion? prepare,
+  }) async {
     await tester.pumpWidget(
       MaterialApp(
         home: SharedMemoryPage(
           call: request,
+          prepareQuestion: prepare,
           grantId: _grant,
           deviceId: _device,
           server: 'https://fixture.test',
@@ -189,4 +193,77 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
     },
   );
+
+  testWidgets(
+    'shared context requires review and one fresh provider confirmation',
+    (tester) async {
+      current = {...peer(), 'kind': 'preference'};
+      final sent = <String>[];
+      await open(
+        tester,
+        prepare: (selection) async {
+          expect(selection['id'], _id);
+          expect(selection['expected'], 1);
+          expect(selection['value'], 'Sky');
+          return (
+            destination: 'https://model.test · fixture',
+            send: (String question, bool Function() live) async {
+              expect(live(), isTrue);
+              sent.add(question);
+              return 'Use Sky';
+            },
+          );
+        },
+      );
+      expect(find.text('用這版問助理'), findsNothing);
+      await tap(tester, '檢視');
+      await tap(tester, '確認這一版');
+      await tap(tester, '用這版問助理');
+      expect(find.textContaining('https://model.test'), findsOneWidget);
+      expect(find.text('Sky'), findsWidgets);
+      await tap(tester, '取消');
+      expect(sent, isEmpty);
+      await tap(tester, '用這版問助理');
+      await tester.enterText(find.byType(TextField), 'Question');
+      await tester.pump();
+      await tap(tester, '僅這一次送出');
+      expect(sent, ['Question']);
+      expect(find.text('Use Sky'), findsOneWidget);
+      expect(writes.length, 1);
+      current = {
+        ...peer(),
+        'kind': 'preference',
+        'revision': 2,
+        'value': 'Changed',
+      };
+      await tester.pump(const Duration(seconds: 21));
+      await tester.pumpAndSettle();
+      expect(find.text('Use Sky'), findsNothing);
+      expect(find.text('用這版問助理'), findsNothing);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets('an open consent dialog closes when the grant is lost', (
+    tester,
+  ) async {
+    current = {...peer(), 'kind': 'memory', 'linked': true};
+    await open(
+      tester,
+      prepare: (_) async => (
+        destination: 'safe model',
+        send: (String _, bool Function() live) async =>
+            throw StateError('Never send'),
+      ),
+    );
+    await tap(tester, '用這版問助理');
+    expect(find.text('safe model'), findsOneWidget);
+    expires = 1;
+    await tester.pump(const Duration(seconds: 21));
+    await tester.pumpAndSettle();
+    expect(find.text('safe model'), findsNothing);
+    expect(find.text('Sky'), findsNothing);
+    expect(find.textContaining('無法確認最新狀態'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
 }

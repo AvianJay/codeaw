@@ -11,6 +11,15 @@ typedef SharedCall =
     );
 typedef LocalSummaries = Future<List<String>> Function();
 
+/// Deliberately isolated from the chat history, tool registry and settings.
+/// Preparing a question never sends the item to the model.
+typedef SharedQuestion = ({
+  String destination,
+  Future<String> Function(String question, bool Function() live) send,
+});
+typedef PrepareSharedQuestion =
+    Future<SharedQuestion> Function(Map<String, Object?> selection);
+
 const _kinds = {'memory': '記憶摘要', 'preference': '偏好', 'identity': '共用稱呼'};
 const _side = {'codeaw': 'Codeaw', 'tako': 'Tako'};
 final _invalid = RegExp(
@@ -82,7 +91,7 @@ final class _Item {
               (linked || !previous.linked)));
 }
 
-/// One explicit, grant-specific collection; no local memory writes, automatic
+/// One explicit, credential-gated collection; no local memory writes, automatic
 /// prompt inclusion or use as an instruction. Identical contract in both apps.
 class SharedMemoryPage extends StatefulWidget {
   const SharedMemoryPage({
@@ -93,10 +102,12 @@ class SharedMemoryPage extends StatefulWidget {
     required this.deviceId,
     required this.grantId,
     required this.summaries,
+    this.prepareQuestion,
   });
   final SharedCall call;
   final String server, deviceId, grantId, side;
   final LocalSummaries summaries;
+  final PrepareSharedQuestion? prepareQuestion;
   @override
   State<SharedMemoryPage> createState() => _SharedMemoryPageState();
 }
@@ -109,7 +120,9 @@ class _SharedMemoryPageState extends State<SharedMemoryPage> {
   String? _notice;
   int _epoch = 0;
   int? _until;
-  bool _active = true, _writing = false;
+  bool _active = true, _writing = false, _asking = false, _sending = false;
+  bool get _busy => _writing || _asking;
+  int _questionEpoch = 0;
   BuildContext? _dialog;
   bool get _live =>
       mounted &&
@@ -146,6 +159,7 @@ class _SharedMemoryPageState extends State<SharedMemoryPage> {
 
   void _clear([String? message]) {
     ++_epoch;
+    ++_questionEpoch;
     _expiry?.cancel();
     final dialog = _dialog;
     if (dialog != null &&
@@ -155,6 +169,8 @@ class _SharedMemoryPageState extends State<SharedMemoryPage> {
     }
     setState(() {
       _records = null;
+      _asking = false;
+      _sending = false;
       _until = null;
       _notice = message;
       _writing = false;
@@ -365,6 +381,74 @@ class _SharedMemoryPageState extends State<SharedMemoryPage> {
     if (action == 'accept' && _live) await _commit('accept', item: item);
   }
 
+  Future<void> _ask(_Item item) async {
+    final prepare = widget.prepareQuestion;
+    if (!_live ||
+        _busy ||
+        !item.linked ||
+        item.text == null ||
+        item.kind == 'identity' ||
+        prepare == null) {
+      return;
+    }
+    final epoch = ++_questionEpoch;
+    bool live() =>
+        _live &&
+        _questionEpoch == epoch &&
+        ModalRoute.of(context)?.isCurrent == true &&
+        _records?[item.id]?.revision == item.revision &&
+        _records?[item.id]?.linked == true &&
+        _records?[item.id]?.text == item.text;
+    setState(() => _asking = true);
+    String? notice;
+    try {
+      final target = await prepare({
+        ..._grant,
+        'deviceId': widget.deviceId,
+        'id': item.id,
+        'expected': item.revision,
+        'kind': item.kind,
+        'value': item.text,
+      });
+      if (!live()) return;
+      // The dialog shows precisely this revision and destination, never a
+      // standing preference. Closing or hiding the page cancels consent.
+      final question = await _show<String>(
+        (_) => _QuestionDialog(destination: target.destination, item: item),
+      );
+      if (question == null || !live()) return;
+      setState(() => _sending = true);
+      final answer = await target.send(question, live);
+      if (!live()) return;
+      setState(() => _sending = false);
+      await _load();
+      if (!live()) return;
+      await _show<void>(
+        (ctx) => AlertDialog(
+          title: const Text('助理回覆 · 僅這一次'),
+          scrollable: true,
+          content: SelectableText(answer),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('關閉'),
+            ),
+          ],
+        ),
+      );
+    } on Object {
+      notice = '未取得回覆。請檢查本機文字模型、授權及版本。不會自動重試。';
+    } finally {
+      if (mounted && _active && epoch == _questionEpoch) {
+        setState(() {
+          _sending = false;
+          _asking = false;
+        });
+        if (notice != null) await _load(notice: notice);
+      }
+    }
+  }
+
   Future<void> _delete(_Item item) async {
     final ok = await _show<bool>(
       (ctx) => AlertDialog(
@@ -455,21 +539,30 @@ class _SharedMemoryPageState extends State<SharedMemoryPage> {
             children: [
               if (needsReview)
                 TextButton(
-                  onPressed: _writing ? null : () => _review(item),
+                  onPressed: _busy ? null : () => _review(item),
                   child: const Text('檢視'),
+                ),
+              if (!removed &&
+                  item.linked &&
+                  item.kind != 'identity' &&
+                  widget.prepareQuestion != null)
+                TextButton.icon(
+                  onPressed: _busy ? null : () => _ask(item),
+                  icon: const Icon(Icons.chat_bubble_outline),
+                  label: const Text('用這版問助理'),
                 ),
               if (!removed && !needsReview && item.revision < 32)
                 TextButton(
-                  onPressed: _writing ? null : () => _compose(item: item),
+                  onPressed: _busy ? null : () => _compose(item: item),
                   child: const Text('編輯'),
                 ),
               if (!removed)
                 TextButton(
-                  onPressed: _writing ? null : () => _delete(item),
+                  onPressed: _busy ? null : () => _delete(item),
                   child: const Text('移除'),
                 ),
               TextButton(
-                onPressed: _writing ? null : () => _history(item),
+                onPressed: _busy ? null : () => _history(item),
                 child: const Text('來源與版本'),
               ),
             ],
@@ -492,7 +585,7 @@ class _SharedMemoryPageState extends State<SharedMemoryPage> {
         actions: [
           IconButton(
             tooltip: '重新整理',
-            onPressed: _writing ? null : _load,
+            onPressed: _busy ? null : _load,
             icon: const Icon(Icons.refresh),
           ),
         ],
@@ -507,8 +600,8 @@ class _SharedMemoryPageState extends State<SharedMemoryPage> {
                 Text('嗨，$alias', style: Theme.of(context).textTheme.titleLarge),
               const Text('只有你明確分享的副本。稱呼是你希望兩邊怎麼稱呼你，不會改動各自的角色、頭像、動畫與語音。'),
               if (_until != null)
-                Text('本次同步至 ${_time(_until!)} · 授權到期或撤銷後停止存取。'),
-              if (_writing || _records == null && _notice == null)
+                Text('本次授權到 ${_time(_until!)}，到期或撤銷只會停止存取。請在原配對重新授權以讀取保留的副本。'),
+              if (_writing || _sending || _records == null && _notice == null)
                 const LinearProgressIndicator(),
               if (_notice != null)
                 Text(
@@ -520,12 +613,12 @@ class _SharedMemoryPageState extends State<SharedMemoryPage> {
                   spacing: 8,
                   children: [
                     FilledButton.icon(
-                      onPressed: _writing ? null : _compose,
+                      onPressed: _busy ? null : _compose,
                       icon: const Icon(Icons.add),
                       label: const Text('新增共享項目'),
                     ),
                     TextButton(
-                      onPressed: _writing ? null : _select,
+                      onPressed: _busy ? null : _select,
                       child: const Text('從本機選一筆'),
                     ),
                   ],
@@ -548,6 +641,56 @@ class _SharedMemoryPageState extends State<SharedMemoryPage> {
       ),
     );
   }
+}
+
+class _QuestionDialog extends StatefulWidget {
+  const _QuestionDialog({required this.destination, required this.item});
+  final String destination;
+  final _Item item;
+  @override
+  State<_QuestionDialog> createState() => _QuestionDialogState();
+}
+
+class _QuestionDialogState extends State<_QuestionDialog> {
+  String question = '';
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+    scrollable: true,
+    title: const Text('這次回答使用此版本？'),
+    content: Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(widget.destination),
+        const SizedBox(height: 12),
+        Text('${_kinds[widget.item.kind]} · v${widget.item.revision}'),
+        Text(widget.item.text!),
+        const SizedBox(height: 12),
+        const Text(
+          '模型會收到這一筆和你的問題，可能計費。供應商可讀取並可能保留資料。這次不使用工具、本機記憶或歷史對話，也不會存入聊天。',
+        ),
+        TextField(
+          maxLength: 1000,
+          maxLines: 3,
+          autocorrect: false,
+          enableSuggestions: false,
+          decoration: const InputDecoration(labelText: '這次想問什麼？'),
+          onChanged: (text) => setState(() => question = text.trim()),
+        ),
+      ],
+    ),
+    actions: [
+      TextButton(
+        onPressed: () => Navigator.pop(context),
+        child: const Text('取消'),
+      ),
+      FilledButton(
+        onPressed: question.isEmpty || question.length > 1000
+            ? null
+            : () => Navigator.pop(context, question),
+        child: const Text('僅這一次送出'),
+      ),
+    ],
+  );
 }
 
 class _Conflict implements Exception {

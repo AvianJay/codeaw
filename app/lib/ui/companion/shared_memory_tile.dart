@@ -43,6 +43,20 @@ class _SharedMemoryTileState extends State<SharedMemoryTile> {
           MaterialPageRoute(
             builder: (_) => SharedMemoryPage(
               call: _rpc,
+              prepareQuestion: (selection) async {
+                final target = await _rpc('prepareQuestion', selection);
+                return (
+                  destination: target['destination'] as String,
+                  send: (String question, bool Function() live) async {
+                    if (!live()) throw const FormatException();
+                    final response = await _rpc('ask', {
+                      'ticket': target['ticket'],
+                      'question': question,
+                    });
+                    return response['answer'] as String;
+                  },
+                );
+              },
               side: 'codeaw',
               server: status['server'] as String,
               deviceId: status['deviceId'] as String,
