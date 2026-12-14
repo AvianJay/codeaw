@@ -6,6 +6,7 @@ import '../../app_state.dart';
 import '../../data/bridge_client.dart';
 import '../common/adaptive.dart';
 import '../common/widgets.dart';
+import 'run_artifacts.dart';
 
 typedef _Json = Map<String, dynamic>;
 List<_Json> _rows(dynamic data) =>
@@ -300,6 +301,15 @@ class _RunActivityPageState extends State<RunActivityPage> {
             ),
           ),
       ],
+      if (r['state'] == 'completed' &&
+          (files.isNotEmpty || r['promptId'] != null))
+        RunArtifacts(
+          key: ValueKey((client, r['runId'])),
+          request: client!.request,
+          files: files,
+          runId: r['runId'] as String,
+          sessionId: r['sessionId'] as String,
+        ),
       if (receipts.isNotEmpty) ...[
         section('操作紀錄'),
         for (final op in receipts)

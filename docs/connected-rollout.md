@@ -1,6 +1,12 @@
 # Connected mode 分批驗收紀錄
 
-本分支是**唯讀版本**，不是 Phase 3–4 全面開放。對照 Revised Architecture Proposal v2，第 18–22、25–27 節。以 Codeaw `4c69b10`、Tako/Den `b46a608` 為前置基線。
+下方 v1 基線是**唯讀版本**，不是 Phase 3–4 全面開放。對照 Revised Architecture Proposal v2，第 18–22、25–27 節。以 Codeaw `4c69b10`、Tako/Den `b46a608` 為前置基線。
+
+## 3E-A 增量驗收：需另行授權的檔案中繼
+
+已完成[逐檔分享與取回](connected-artifacts.md)的線上切片，包含操作、權限、限制與測試命令。
+下表「3E 資料」描述舊唯讀基線；新入口不改變其預設權限。指定 viewer 額外授權、
+選擇已完成 Run、確認單檔版本才可分享。Den 持久 blob 快取與其餘 3E 能力不在此切片。
 
 ## 已有前置與實際使用的邊界
 

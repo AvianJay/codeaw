@@ -5,6 +5,7 @@ import type { PushNotifier } from "../notify/ntfy.js";
 import type { ClientHandle, SessionManager } from "../session/manager.js";
 import { logger } from "../util/log.js";
 import { createDirectory, gitDiff, gitStatus, listDir, readFile, searchFiles, type PathGuard } from "./ext.js";
+import type { DenArtifacts } from "../den/artifacts.js";
 import type { TerminalManager } from "../terminal/manager.js";
 import { CpaUsageService } from "./cpa.js";
 import { codeawMeta } from "../session/types.js";
@@ -24,6 +25,7 @@ export interface FrontendDeps {
   cpa?: CpaUsageService;
   bridgeUpdater?: BridgeUpdater;
   companion?: CompanionService;
+  artifacts?: DenArtifacts;
 }
 
 const passthrough = (params: unknown) => (params ?? {}) as Record<string, any>;
@@ -51,6 +53,11 @@ export class FrontendConnection implements ClientHandle {
   ) {
     const { manager } = deps;
     const cpa = deps.cpa ?? new CpaUsageService();
+    const artifact = async (action: "prepare" | "publish" | "list" | "revoke", params: unknown) => {
+      if (!deps.artifacts || this.disposed || !this.foreground) throw acp.RequestError.invalidRequest(undefined, "Unavailable");
+      try { return await deps.artifacts.rpc(action, params, this.id); }
+      catch { throw acp.RequestError.invalidRequest(undefined, "Artifact unavailable or transfer not confirmed"); }
+    };
     const cpaResult = async (query: Promise<unknown>) => {
       try { return await query; }
       catch (error) { throw acp.RequestError.invalidParams(undefined, error instanceof Error ? error.message : "CPA 查詢失敗"); }
@@ -130,6 +137,10 @@ export class FrontendConnection implements ClientHandle {
       .onRequest("_codeaw/runs/get", passthrough, ctx => manager.runDetails(ctx.params))
       .onRequest("_codeaw/runs/cancel", passthrough, ctx => manager.cancelRun(ctx.params))
       .onRequest("_codeaw/runs/list", passthrough, (ctx) => manager.listRuns(ctx.params))
+      .onRequest("_codeaw/artifacts/list", passthrough, ctx => artifact("list", ctx.params))
+      .onRequest("_codeaw/artifacts/prepare", passthrough, ctx => artifact("prepare", ctx.params))
+      .onRequest("_codeaw/artifacts/publish", passthrough, ctx => artifact("publish", ctx.params))
+      .onRequest("_codeaw/artifacts/revoke", passthrough, ctx => artifact("revoke", ctx.params))
       .onRequest("_codeaw/runs/events", passthrough, (ctx) => manager.runEvents(ctx.params))
       .onRequest("_codeaw/agents/list", passthrough, () => ({ agents: deps.registry.describe() }))
       .onRequest("_codeaw/agents/authenticate", passthrough, async (ctx) => {

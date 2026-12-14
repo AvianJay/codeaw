@@ -12,6 +12,7 @@ import { PathGuard } from "./server/ext.js";
 import { createHttpHandlers } from "./server/http.js";
 import { UploadStore } from "./server/uploads.js";
 import { pairingDirectory } from "./den/connection.js";
+import { DenArtifacts } from "./den/artifacts.js";
 import { DenPublisher } from "./den/publisher.js";
 import { SessionManager, type ManagerOptions } from "./session/manager.js";
 import { SessionStore } from "./session/store.js";
@@ -152,7 +153,9 @@ export async function startBridge(loaded: LoadedConfig, opts: BridgeOptions = {}
   const terminals = new TerminalManager(guard);
   const desktop = new DesktopManager({ devices, enabled: () => config.remoteDesktop.enabled,
     backendFactory: opts.desktopBackendFactory, ...(opts.desktopBackendFactory ? { available: () => true } : {}) });
-  const handlers = createHttpHandlers({ manager, registry, guard, notifier, terminals, cpa, devices, store, uploads, hostName: os.hostname(), webRoot, desktop, bridgeUpdater: opts.updater, companion });
+  const artifacts = new DenArtifacts(home, dataDir, manager, guard, opts.fetchImpl);
+  artifacts.start();
+  const handlers = createHttpHandlers({ artifacts, manager, registry, guard, notifier, terminals, cpa, devices, store, uploads, hostName: os.hostname(), webRoot, desktop, bridgeUpdater: opts.updater, companion });
 
   const servers = new Map<string, PrivateHttpListener>();
   const draining = new Set<PrivateHttpListener>();
@@ -189,6 +192,7 @@ export async function startBridge(loaded: LoadedConfig, opts: BridgeOptions = {}
   const stop = (): Promise<void> => stopping ??= (async () => {
     if (retry) clearInterval(retry);
     clearInterval(pruneUploads);
+    artifacts.stop();
     den.stop();
     await remote.stop();
     notifier.dispose();
