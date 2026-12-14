@@ -23,7 +23,11 @@
    其他格式僅手動儲存。另點「儲存到裝置」才開啟系統匯出介面。
 6. 在 Codeaw 撤銷單一檔案，或在 Tako 撤銷整項授權。
    電腦也可 `codeaw-bridge den deauthorize artifacts:share`。
-   若傳送或撤回未確認，Bridge 不再送內容；恢復連線後重試撤銷。
+   若發布回執遺失，Bridge 會在重新連線或重啟後以原 ID、原期限及原中繼資料核對，
+   不會自動傳檔。核對前不傳內容；撤銷則先在本機停送，再自動重試 DELETE。
+   Den 對同一授權的撤銷 ID 永久保留墓碑，重放 PUT 不會復活分享。
+   續傳前必須仍有相同接收者、授權、Run 和檔案版本。新版另檢查本機檔案身分
+   和時間戳；舊記錄仍以原檔案卡、名稱、大小和 SHA-256 為準。
    不保證收回已送出的內容，離線撤回可能暫留中繼資料。取消分享 Run、
    到期及解除配對亦會阻止後續存取，不會取消 Run 或刪除來源檔。
 
@@ -57,6 +61,7 @@ npm run typecheck
 npm test -- test/den-artifacts.test.ts test/den.test.ts test/runs.test.ts --maxWorkers=1
 npm run build
 node --import tsx scripts/den-artifacts-smoke.ts ../../tako/den
+node --import tsx scripts/den-artifacts-smoke.ts ../../tako/den --lose-ack
 cd ../app
 flutter test --no-pub test/run_artifacts_test.dart
 ```

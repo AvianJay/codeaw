@@ -68,8 +68,22 @@ async function api(route: string, body?: unknown) {
   assert.equal(response.status, 200, "Fixture API " + route.split("/")[0]);
   return await response.json() as Record<string, any>;
 }
-async function startAgent() {
-  agent = await startTestBridge({ home, mcpHttp: true });
+const loseAck = process.argv.includes("--lose-ack");
+const metadata: string[] = [];
+async function startAgent(drop?: "PUT" | "DELETE") {
+  agent = await startTestBridge({ home, mcpHttp: true, fetchImpl: async (input, init) => {
+    const response = await fetch(input, init);
+    if (response.ok && /\/self\/artifacts\/[a-f0-9-]{36}$/.test(String(input))) {
+      if (init?.method === "PUT") metadata.push(String(init.body));
+      if (loseAck && drop && init?.method === drop) {
+        // Only the acknowledgement is lost. Den has already durably committed.
+        drop = undefined;
+        await response.body?.cancel();
+        throw new Error("Fixture connection dropped");
+      }
+    }
+    return response;
+  } });
   client = await TestClient.connect(agent.url, agent.tokenFor("artifact-phone"));
   return { agent, client };
 }
@@ -80,7 +94,7 @@ try {
   const c = await claim(url, pair.code);
   const store = new ConnectionStore(home);
   await store.edit(async (_, save) => save(c));
-  const first = await startAgent();
+  const first = await startAgent("PUT");
   fs.writeFileSync(path.join(work, "report.md"), "Connected fixture report");
   const { sessionId } = await newFakeSession(first.client, work);
   await first.client.request("session/prompt", promptText(sessionId, 'mcp show_files {"files":["report.md"]}'));
@@ -97,8 +111,10 @@ try {
   await store.edit(async (_, save) => save(c));
   const offer = await first.client.request("_codeaw/artifacts/prepare", offerArgs);
   assert.equal((await api(prefix + "/artifacts")).artifacts.length, 0);
-  const { artifactId } = await first.client.request("_codeaw/artifacts/publish", { offerId: offer.offerId });
-  assert.equal(artifactId, offer.artifactId);
+  const { artifactId } = offer;
+  const publishing = first.client.request("_codeaw/artifacts/publish", { offerId: offer.offerId });
+  if (loseAck) await assert.rejects(publishing);
+  else assert.equal((await publishing).artifactId, artifactId);
   const manifest = await api(prefix + "/artifacts");
   for (const marker of [home, runId, sessionId, "Connected fixture report"]) assert(!JSON.stringify(manifest).includes(marker));
   assert.equal(manifest.artifacts[0].runId, c.shares[0].alias);
@@ -107,7 +123,7 @@ try {
   await first.agent.stop();
   await stopDen();
   await startDen();
-  const second = await startAgent();
+  const second = await startAgent("DELETE");
   const reader = spawn("dart", ["--packages=.dart_tool/package_config.json", "tool/codeaw_artifact_smoke.dart"], {
     cwd: path.dirname(den), env, stdio: ["pipe","pipe","pipe"], timeout: 60000,
   });
@@ -119,7 +135,24 @@ try {
   assert.equal((await done)[0], 0, "Tako reader failed");
   assert.equal(output.trim(), "PASS");
   console.log("PASS: restarted Den and Bridge -> Tako DenClient requested and verified exact report bytes");
-  await second.client.request("_codeaw/artifacts/revoke", { artifactId });
+  assert.equal(metadata.length, loseAck ? 2 : 1);
+  assert.equal(metadata[0], metadata.at(-1));
+  const revoking = second.client.request("_codeaw/artifacts/revoke", { artifactId });
+  if (loseAck) {
+    await assert.rejects(revoking);
+    second.client.close();
+    await second.agent.stop();
+    const third = await startAgent();
+    const until = Date.now() + 15000;
+    for (;;) {
+      const local = await third.client.request("_codeaw/artifacts/list", { sessionId, runId });
+      if (local.shares.length === 0) break;
+      assert.equal(local.shares[0].state, "withdrawing");
+      assert(Date.now() < until, "Unreconciled withdrawal");
+      await new Promise(resolve => setTimeout(resolve, 250));
+    }
+    console.log("PASS: dropped metadata PUT and DELETE ACKs, restarted, no duplicate or revived share");
+  } else await revoking;
   assert.deepEqual((await api(prefix + "/artifacts")).artifacts, []);
   assert.equal((await api("sync/pull")).changes.length, 0);
   console.log("PASS: revoke removed access, account sync unchanged");

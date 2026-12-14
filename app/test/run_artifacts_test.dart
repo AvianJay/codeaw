@@ -100,6 +100,42 @@ void main() {
       expect(invocations.where((item) => item == 'publish').length, 1);
     },
   );
+  testWidgets('pending shares refresh when Bridge reconciles an ACK', (
+    tester,
+  ) async {
+    var state = 'pending';
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: RunArtifacts(
+            runId: 'run',
+            sessionId: 'session',
+            files: const [],
+            request: (method, params) async => <String, dynamic>{
+              'selected': true,
+              'shares': [
+                <String, dynamic>{
+                  'state': state,
+                  'name': 'approved.txt',
+                  'expiresAt': 1800000000000,
+                },
+              ],
+            },
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('分享產出到 Tako'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('自動核對'), findsOneWidget);
+    state = 'shared';
+    await tester.pump(const Duration(seconds: 6));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('分享至'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+  });
+
   testWidgets(
     'absent service on old Bridge: local activity remains functional',
     (tester) async {

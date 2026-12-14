@@ -29,6 +29,14 @@ class _RunArtifactsState extends State<RunArtifacts> {
   bool _busy = false;
   bool _selected = false;
   bool _error = false;
+  Timer? _recheck;
+  int _revision = 0;
+  @override
+  void dispose() {
+    _recheck?.cancel();
+    super.dispose();
+  }
+
   _Json get _ref => {'sessionId': widget.sessionId, 'runId': widget.runId};
   Future<_Json> _call(String name, _Json params) async =>
       await widget.request('_codeaw/artifacts/$name', params) as _Json;
@@ -40,17 +48,24 @@ class _RunArtifactsState extends State<RunArtifacts> {
   }
 
   Future<void> _load() async {
+    final revision = ++_revision;
+    _recheck?.cancel();
+    final recovering = _shares?.any((s) => s['state'] != 'shared') == true;
     try {
       final data = await _call('list', _ref);
       final shares = (data['shares'] as List).cast<_Json>();
-      if (mounted) {
+      if (mounted && revision == _revision) {
         setState(() {
+          if (recovering) _error = false;
           _selected = data['selected'] == true;
           _shares = shares;
         });
+        if (shares.any((s) => s['state'] != 'shared')) {
+          _recheck = Timer(const Duration(seconds: 5), _load);
+        }
       }
     } on Object {
-      if (mounted && _shares != null) {
+      if (mounted && revision == _revision && _shares != null) {
         setState(() {
           _shares = [];
           _error = true;
@@ -61,6 +76,8 @@ class _RunArtifactsState extends State<RunArtifacts> {
 
   Future<void> _perform(Future<void> Function() operation) async {
     if (_busy) return;
+    ++_revision;
+    _recheck?.cancel();
     setState(() {
       _busy = true;
       _error = false;
@@ -152,8 +169,8 @@ class _RunArtifactsState extends State<RunArtifacts> {
             title: Text(entry['name'] as String),
             subtitle: Text(switch (entry['state']) {
               'shared' => '分享至 ${_expiry(entry)}',
-              'withdrawing' => '本機已停送，Den 撤回待確認',
-              _ => '尚未確認送達，請先撤回',
+              'withdrawing' => '本機已停送，電腦會自動重試撤回',
+              _ => '等待電腦自動核對此版本；不想繼續可撤銷',
             }),
             trailing: TextButton(
               onPressed: _busy

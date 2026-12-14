@@ -27,6 +27,8 @@ describe("Codeaw-owned artifact consent", () => {
   let calls: Array<{ url: string; options: RequestInit }>;
   let request: string | undefined;
   let offline: boolean;
+  let restart: () => void;
+  let metadataReply: (() => Promise<Response>) | undefined;
   const save = () => store.edit(async (_, write) => { write(connection); });
   const prepare = () => transfer.rpc("prepare", args, client) as Promise<{
     offerId: string; artifactId: string; runId: string; sha256: string;
@@ -62,15 +64,23 @@ describe("Codeaw-owned artifact consent", () => {
     calls = [];
     offline = false;
     request = undefined;
-    transfer = new DenArtifacts(home, path.join(home, "data"), manager,
+    metadataReply = undefined;
+    const create = () => new DenArtifacts(home, path.join(home, "data"), manager,
       new PathGuard(() => [], () => [work], () => true), async (url, options) => {
         calls.push({ url: String(url), options: options! });
         if (offline) throw new Error("simulated interruption");
         if (options?.method === "GET") {
           return Response.json({ v: 1, requests: request ? [{ artifactId: request, requestId: "n".repeat(24) }] : [] });
         }
+        if (metadataReply && options?.method === "PUT" && typeof options.body === "string") return metadataReply();
         return Response.json({ v: 1, ok: true });
       });
+    transfer = create();
+    restart = () => {
+      transfer.stop();
+      transfer = create();
+      transfer.start();
+    };
   });
   afterEach(() => {
     transfer.stop();
@@ -167,16 +177,73 @@ describe("Codeaw-owned artifact consent", () => {
     expect(calls).toHaveLength(2);
   });
 
-  it("a lost publish acknowledgement does not permit sending content", async () => {
+  it("recovers an interrupted publish on restart, replaying only the same metadata before any demand", async () => {
     const offer = await prepare();
     offline = true;
     await expect(publish(offer.offerId)).rejects.toThrow();
+    restart();
     offline = false;
     expect(await list()).toMatchObject({ shares: [{ state: "pending" }] });
     request = offer.artifactId;
     await transfer.poll();
-    expect(calls).toHaveLength(1);
+    expect(calls.map(c => c.options.method)).toEqual(["PUT", "PUT"]);
+    expect(calls[1].url).toBe(calls[0].url);
+    expect(calls[1].options.body).toBe(calls[0].options.body);
+    expect(await list()).toMatchObject({ shares: [{ state: "shared", artifactId: offer.artifactId }] });
+    await transfer.poll();
+    expect(calls.at(-1)!.options.body).toEqual(content);
     await revoke(offer.artifactId);
+    expect(await list()).toMatchObject({ shares: [] });
+  });
+
+  it.each(["bytes", "replacement", "run", "grant", "recipient", "expiry"])(
+    "checks %s before retry and cannot reactivate an invalid pending share", async change => {
+      const offer = await prepare();
+      offline = true;
+      await expect(publish(offer.offerId)).rejects.toThrow();
+      restart();
+      offline = false;
+      if (change === "bytes") fs.writeFileSync(file, Buffer.alloc(content.length));
+      if (change === "replacement") {
+        fs.renameSync(file, file + ".old");
+        fs.writeFileSync(file, content);
+      }
+      if (change === "run") connection.shares = [];
+      if (change === "grant") connection.services![0].grantId = "a".repeat(21);
+      if (change === "recipient") connection.server = "https://other.invalid";
+      if (change === "expiry") connection.services![0].expiresAt = Date.now() - 10;
+      await save();
+      await transfer.poll();
+      await transfer.poll();
+      expect(calls.map(c => c.options.method)).toEqual(
+        ["bytes", "replacement", "run"].includes(change) ? ["PUT", "DELETE"] : ["PUT"]);
+    });
+
+  it("a late PUT reply cannot undo local withdrawal", async () => {
+    const offer = await prepare();
+    let finish!: (r: Response) => void;
+    metadataReply = () => new Promise(resolve => { finish = resolve; });
+    const committing = publish(offer.offerId);
+    await revoke(offer.artifactId);
+    finish(Response.json({ v: 1, ok: true }));
+    await expect(committing).rejects.toThrow();
+    request = offer.artifactId;
+    restart();
+    await transfer.poll();
+    expect(await list()).toMatchObject({ shares: [] });
+    expect(calls.map(c => c.options.method)).toEqual(["PUT", "DELETE"]);
+  });
+
+  it("a Den tombstone never leads to another publish or content upload", async () => {
+    const offer = await prepare();
+    metadataReply = async () => new Response(null, { status: 409 });
+    await expect(publish(offer.offerId)).rejects.toThrow();
+    expect(await list()).toMatchObject({ shares: [{ state: "withdrawing" }] });
+    restart();
+    request = offer.artifactId;
+    await transfer.poll();
+    await transfer.poll();
+    expect(calls.map(c => c.options.method)).toEqual(["PUT", "DELETE"]);
     expect(await list()).toMatchObject({ shares: [] });
   });
 
@@ -186,10 +253,11 @@ describe("Codeaw-owned artifact consent", () => {
     offline = true;
     await expect(revoke(offer.artifactId)).rejects.toThrow();
     expect(await list()).toMatchObject({ shares: [{ state: "withdrawing" }] });
+    restart();
     offline = false;
     request = offer.artifactId;
     await transfer.poll();
-    await revoke(offer.artifactId);
+    await transfer.poll();
     expect(calls.map(c => c.options.method)).toEqual(["PUT", "DELETE", "DELETE"]);
     expect(await list()).toMatchObject({ shares: [] });
   });

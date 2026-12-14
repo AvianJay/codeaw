@@ -24,6 +24,9 @@ const cardRef = localRef.extend({ index: z.int().nonnegative() });
 const localShare = cardRef.extend({
   grantId: z.string().regex(/^[a-z0-9]{21}$/), info: metaSchema,
   state: z.enum(["pending", "shared", "withdrawing"]),
+  // Older consent records pin content by card, size and SHA-256 only.
+  version: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  recipient: z.string().regex(/^[a-f0-9]{64}$/).optional(),
 });
 type Share = z.infer<typeof localShare>;
 type Offer = { share: Share; client: string; until: number };
@@ -46,7 +49,7 @@ export class DenArtifacts {
   private readonly offers = new Map<string, Offer>();
   private readonly stopSignal = new AbortController();
   private timer?: NodeJS.Timeout;
-  private busy = false;
+  private readonly sending = new Set<string>();
   private polling = false;
   private cache?: { encoded: string; data: Share[] };
 
@@ -67,6 +70,17 @@ export class DenArtifacts {
       denied();
     }
     return { c, grant };
+  }
+
+  private recipient() {
+    const { c, grant } = this.active();
+    return hash(Buffer.from(JSON.stringify([c.server, c.deviceId, grant.grantId])));
+  }
+
+  private current(share: Share) {
+    const { grant } = this.active();
+    return share.grantId === grant.grantId && share.info.expiresAt <= grant.expiresAt &&
+      share.info.expiresAt > Date.now() && (!share.recipient || share.recipient === this.recipient());
   }
 
   private read(): Share[] {
@@ -121,6 +135,12 @@ export class DenArtifacts {
       const stat = fs.fstatSync(fd);
       if (!stat.isFile() || stat.nlink !== 1 || stat.dev !== before.dev || stat.ino !== before.ino ||
           stat.size !== before.size || !samePath(fs.realpathSync.native(file), file)) denied();
+      const version = () => {
+        const v = fs.fstatSync(fd, { bigint: true });
+        return hash(Buffer.from(JSON.stringify([file, ...[v.dev, v.ino, v.birthtimeNs, v.ctimeNs,
+          v.mtimeNs, v.size].map(String)])));
+      };
+      const initial = version();
       const bytes = Buffer.alloc(stat.size);
       let offset = 0;
       while (offset < bytes.length) {
@@ -128,23 +148,25 @@ export class DenArtifacts {
         if (!count) denied();
         offset += count;
       }
-      if (fs.fstatSync(fd).size !== stat.size) denied();
-      return { name, size: bytes.length, sha256: hash(bytes), bytes };
+      const after = fs.lstatSync(file);
+      if (after.dev !== stat.dev || after.ino !== stat.ino || after.nlink !== 1 || after.size !== stat.size ||
+          initial !== version() || !samePath(fs.realpathSync.native(file), file)) denied();
+      return { name, size: bytes.length, sha256: hash(bytes), bytes, version: initial };
     } finally { fs.closeSync(fd); }
   }
 
   private verified(share: Share) {
-    if (share.grantId !== this.active().grant.grantId || share.info.expiresAt <= Date.now() ||
-        this.alias(share.runId) !== share.info.runId) denied();
+    if (!this.current(share) || this.alias(share.runId) !== share.info.runId) denied();
     const file = this.fileCard(share);
-    if (file.sha256 !== share.info.sha256 || file.name !== share.info.name || file.size !== share.info.size) denied();
+    if (file.sha256 !== share.info.sha256 || file.name !== share.info.name || file.size !== share.info.size ||
+        (share.version && share.version !== file.version)) denied();
     return file.bytes;
   }
 
   /** This is bound only to the paired-app RPC surface, never an LLM tool. */
   async rpc(action: "prepare" | "publish" | "list" | "revoke", params: unknown, client: string) {
     const { c, grant } = this.active();
-    const items = this.read().filter(s => s.grantId === grant.grantId && s.info.expiresAt > Date.now());
+    const items = this.read().filter(s => this.current(s));
     if (action === "list") {
       const ref = localRef.parse(params);
       const selected = c.shares.some(s => s.runId === ref.runId);
@@ -154,46 +176,90 @@ export class DenArtifacts {
     if (action === "prepare") {
       const ref = cardRef.parse(params);
       const alias = this.alias(ref.runId);
-      const { name, size, sha256 } = this.fileCard(ref);
+      const { name, size, sha256, version } = this.fileCard(ref);
       for (const [key, offer] of this.offers) if (offer.until <= Date.now()) this.offers.delete(key);
       if (this.offers.size >= 16 || items.length >= 16) denied();
       const info = metaSchema.parse({ v: 1, artifactId: randomUUID(), runId: alias, name, size, sha256,
         expiresAt: Math.min(grant.expiresAt, Date.now() + 3600000) });
       const offerId = randomUUID();
-      this.offers.set(offerId, { client, share: { ...ref, grantId: grant.grantId, info, state: "pending" }, until: Date.now() + 60000 });
+      this.offers.set(offerId, { client, share: { ...ref, grantId: grant.grantId, info,
+        version, recipient: this.recipient(), state: "pending" }, until: Date.now() + 60000 });
       return { ...info, offerId, server: c.server, deviceId: c.deviceId, grantId: grant.grantId };
     }
-    if (this.busy) denied();
-    this.busy = true;
-    try {
-      if (action === "publish") {
-        const { offerId } = z.strictObject({ offerId: z.uuidv4() }).parse(params);
-        const offer = this.offers.get(offerId);
-        if (!offer || offer.client !== client || offer.until <= Date.now()) denied();
-        this.offers.delete(offerId);
-        const share = offer.share;
-        this.verified(share);
-        if (items.length >= 16 || items.some(s => s.runId === share.runId && s.index === share.index)) denied();
-        items.push(share);
-        this.save(items);
-        ok.parse(await serviceRequest(c.server, "artifacts/" + share.info.artifactId, grant.token, "PUT",
-          share.info, this.fetchImpl, this.stopSignal.signal));
-        share.state = "shared";
-        this.save(items);
-        this.start();
-        return { ok: true, artifactId: share.info.artifactId };
-      }
-      if (action !== "revoke") denied();
-      const { artifactId } = z.strictObject({ artifactId: z.uuidv4() }).parse(params);
-      const share = items.find(s => s.info.artifactId === artifactId);
-      if (!share) denied();
-      share.state = "withdrawing";
+    if (action === "publish") {
+      const { offerId } = z.strictObject({ offerId: z.uuidv4() }).parse(params);
+      const offer = this.offers.get(offerId);
+      if (!offer || offer.client !== client || offer.until <= Date.now()) denied();
+      this.offers.delete(offerId);
+      const share = offer.share;
+      this.verified(share);
+      if (items.length >= 16 || items.some(s => s.runId === share.runId && s.index === share.index)) denied();
+      this.save([...items, share]);
+      this.start(); // Including when the first PUT fails or its ACK gets lost.
+      await this.reconcile(share);
+      return { ok: true, artifactId: share.info.artifactId };
+    }
+    if (action !== "revoke") denied();
+    const { artifactId } = z.strictObject({ artifactId: z.uuidv4() }).parse(params);
+    const share = items.find(s => s.info.artifactId === artifactId);
+    if (!share) denied();
+    // Persist the local stop even while a PUT or another operation is in flight.
+    share.state = "withdrawing";
+    this.save(items);
+    this.start();
+    await this.reconcile(share);
+    return { ok: true };
+  }
+
+  /** Always compare against the latest durable intent. A delayed PUT cannot
+   * complete after a concurrent DELETE, revert another entry, change the
+   * destination or extend consent. Den permanently tombstones DELETEs. */
+  private transition(share: Share, next: Share["state"] | "removed") {
+    const items = this.read();
+    const entry = items.find(s => s.info.artifactId === share.info.artifactId);
+    if (!entry || entry.state !== share.state || entry.grantId !== share.grantId ||
+        entry.recipient !== share.recipient || !this.current(entry)) denied();
+    if (next === "removed") this.save(items.filter(s => s !== entry));
+    else {
+      entry.state = next;
       this.save(items);
-      ok.parse(await serviceRequest(c.server, "artifacts/" + artifactId, grant.token, "DELETE",
-        undefined, this.fetchImpl, this.stopSignal.signal));
-      this.save(items.filter(x => x !== share));
-      return { ok: true };
-    } finally { this.busy = false; }
+    }
+  }
+
+  private async reconcile(share: Share) {
+    if (share.state === "shared" || !this.current(share)) denied();
+    const id = share.info.artifactId;
+    const publish = share.state === "pending";
+    const flight = share.state + ":" + id;
+    if (this.sending.has(flight)) denied();
+    this.sending.add(flight);
+    try {
+      const { c, grant } = this.active();
+      if (publish) {
+        try { this.verified(share); }
+        catch {
+          // Metadata may already exist on Den. Revoke; never replace the
+          // approved bytes, allocate a new id or wait for a changed file to revert.
+          this.transition(share, "withdrawing");
+          await this.reconcile({ ...share, state: "withdrawing" });
+          denied();
+        }
+      }
+      try {
+        ok.parse(await serviceRequest(c.server, "artifacts/" + id, grant.token, publish ? "PUT" : "DELETE",
+          publish ? share.info : undefined, this.fetchImpl, this.stopSignal.signal));
+      } catch (e) {
+        // A tombstone or incompatible metadata must never be republished.
+        if (e instanceof DenError && e.reason === "revoked") this.transition(share, "removed");
+        if (publish && e instanceof DenError && e.reason === "conflict") this.transition(share, "withdrawing");
+        throw e;
+      }
+      if (publish) {
+        try { this.verified(share); }
+        catch { this.transition(share, "withdrawing"); denied(); }
+      }
+      this.transition(share, publish ? "shared" : "removed");
+    } finally { this.sending.delete(flight); }
   }
 
   start() {
@@ -217,9 +283,17 @@ export class DenArtifacts {
     this.polling = true;
     try {
       const { c, grant } = this.active();
-      const eligible = (s: Share) => s.state === "shared" && s.grantId === grant.grantId &&
-        s.info.expiresAt > Date.now() && c.shares.some(r => r.runId === s.runId && r.alias === s.info.runId);
-      if (!this.read().some(eligible)) {
+      const items = this.read().filter(s => this.current(s));
+      const outstanding = items.filter(s => s.state !== "shared");
+      // New demand is polled separately: retrying metadata never replays bytes.
+      if (outstanding.length) {
+        await Promise.allSettled(outstanding.map(s => this.reconcile(s)));
+        if (this.stopSignal.signal.aborted || !this.current(outstanding[0])) return;
+      }
+      const eligible = (s: Share) => s.state === "shared" && this.current(s) &&
+        c.shares.some(r => r.runId === s.runId && r.alias === s.info.runId);
+      if (!items.some(eligible)) {
+        if (outstanding.length) return;
         this.pause();
         return;
       }
@@ -239,8 +313,8 @@ export class DenArtifacts {
       }
     } catch (e) {
       if (e instanceof DenError && e.reason === "revoked") this.pause();
-      // Never log server bodies, credentials, paths or card data. No implicit
-      // retry of a write: on refresh only still-pending demand can be served.
+      // Never log server bodies, credentials, paths or card data. Bytes are
+      // only sent for an explicit, still-pending demand after verification.
     } finally { this.polling = false; }
   }
 }
