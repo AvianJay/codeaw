@@ -1581,6 +1581,9 @@ export class SessionManager implements AgentHandlers, McpHost {
   private countProviderTool(s: BridgeSession, id: string): boolean {
     const turn = s.turn;
     if (!turn?.runId || turn.autonomous) return true;
+    // A person's own prompt is theirs to stop: only delegated, scheduled and
+    // background work is held to a tool budget.
+    if (this.runs.get(turn.runId)?.kind === "interactive") return true;
     const seen = turn.tools ??= new Set();
     if (seen.has(id)) return !turn.cancelled;
     seen.add(id);
@@ -2569,10 +2572,14 @@ export class SessionManager implements AgentHandlers, McpHost {
       try {
         this.recorded(this.runs.start(runId, promptId, retryOf));
         const { deadline } = this.recorded(this.runs.budget(runId));
-        control.arm(Number(deadline), () => {
-          if (s.turn !== turn) return;
-          void this.cancelRun({ sessionId: s.id, runId }).catch(() => log.warn("Provider did not confirm timeout cancellation"));
-        });
+        // A person's own prompt to a provider agent runs until it ends or they stop it.
+        const companion = this.registry.has(s.meta.agentId) && this.registry.get(s.meta.agentId).config.transport === "companion";
+        if (companion || this.runs.get(runId)?.kind !== "interactive") {
+          control.arm(Number(deadline), () => {
+            if (s.turn !== turn) return;
+            void this.cancelRun({ sessionId: s.id, runId }).catch(() => log.warn("Provider did not confirm timeout cancellation"));
+          });
+        }
         const agent = await this.activeForSend(s);
         this.requireRuntime();
         if (turn.cancelled || (task && !task.valid())) result = { stopReason: "cancelled" };

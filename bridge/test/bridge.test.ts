@@ -226,6 +226,14 @@ describe("sessions", () => {
     expect(edit.state.content.map((c: any) => c.type)).toEqual(["diff", "content"]);
   });
 
+  it("lets a person's own turn use more tools than a background budget allows", async () => {
+    tb = await startTestBridge();
+    const c = await client();
+    const s = await newFakeSession(c, tb.home);
+    expect((await c.request("session/prompt", promptText(s.sessionId, "tools 60"))).stopReason).toBe("end_turn");
+    expect(c.text(s.sessionId)).toContain("done");
+  });
+
   it("queues prompts while a turn runs and cancels everything on session/cancel", async () => {
     tb = await startTestBridge();
     const c = await client();

@@ -302,6 +302,17 @@ const app = acp
           await say("done");
           break;
         }
+        case "tools": {
+          for (let i = 1; i <= Number(arg); i++) {
+            // Let a session/cancel sent in reply to the last call arrive first.
+            await new Promise((resolve) => setTimeout(resolve, 5));
+            if (l.cancelled) return { stopReason: "cancelled" };
+            await send({ sessionUpdate: "tool_call", toolCallId: `r${i}`, title: `Read ${i}`, kind: "read", status: "pending" });
+            await send({ sessionUpdate: "tool_call_update", toolCallId: `r${i}`, status: "completed" });
+          }
+          await say("done");
+          break;
+        }
         case "edit": {
           await send({ sessionUpdate: "tool_call", toolCallId: "e1", title: "Edit a.ts", kind: "edit", status: "in_progress", content: [{ type: "diff", path: "/p/a.ts", oldText: "foo()", newText: "bar()" }], locations: [{ path: "/p/a.ts", line: 3 }] });
           await send({ sessionUpdate: "tool_call_update", toolCallId: "e1", status: "completed", content: [{ type: "content", content: { type: "text", text: "Edited 1 line" } }] });
