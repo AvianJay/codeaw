@@ -18,7 +18,9 @@ const menu = await powershell("Join-Path ([Environment]::GetFolderPath('StartMen
 const desktop = await powershell("Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) 'codeaw bridge.lnk'");
 if (fs.existsSync(menu) || fs.existsSync(desktop)) throw new Error("Existing bridge shortcuts detected; installer smoke will not overwrite them");
 
-const home = fs.mkdtempSync(path.join(os.tmpdir(), "codeaw-installer-smoke-"));
+// On hosted Windows TEMP may use an 8.3 alias while Shell Link expands it.
+const temp = fs.realpathSync.native(os.tmpdir());
+const home = fs.mkdtempSync(path.join(temp, "codeaw-installer-smoke-"));
 const destination = path.join(home, "install with spaces");
 const state = path.join(home, "state");
 fs.mkdirSync(state);
@@ -56,8 +58,13 @@ try {
   if (fs.existsSync(path.join(destination, "launch.ps1"))) throw new Error("Legacy launcher installed");
   for (const [shortcut, page] of [["codeaw bridge", "tray"], ["Pair phone", "pair"], ["Settings", "settings"]]) {
     const link = path.join(menu, shortcut + ".lnk").replaceAll("'", "''");
-    const target = await powershell(`$s = (New-Object -ComObject WScript.Shell).CreateShortcut('${link}'); $s.TargetPath + ' ' + $s.Arguments`);
-    if (target !== `${path.join(destination, "codeaw-launcher.exe")} --open ${page}`) throw new Error(`Wrong shortcut for ${shortcut}`);
+    const raw = await powershell(`$s = (New-Object -ComObject WScript.Shell).CreateShortcut('${link}'); [PSCustomObject]@{target=$s.TargetPath;arguments=$s.Arguments} | ConvertTo-Json -Compress`);
+    const { target, arguments: args } = JSON.parse(raw);
+    const canonical = file => fs.realpathSync.native(file).toLowerCase();
+    if (!target || canonical(target) !== canonical(path.join(destination, "codeaw-launcher.exe"))) {
+      throw new Error(`Wrong shortcut executable for ${shortcut}: ${path.basename(target || "(empty)")}`);
+    }
+    if (args !== `--open ${page}`) throw new Error(`Wrong shortcut arguments for ${shortcut}`);
   }
   if (!await registryPresent()) throw new Error("Installer did not register the app");
   if (!(await cli("status")).includes("stopped")) throw new Error("Silent install unexpectedly launched the bridge");
@@ -90,6 +97,6 @@ try {
 } finally {
   if (installed) await uninstall();
   const absoluteHome = path.resolve(home);
-  if (!absoluteHome.startsWith(path.resolve(os.tmpdir()) + path.sep) || !path.basename(absoluteHome).startsWith("codeaw-installer-smoke-")) throw new Error("Unsafe smoke cleanup path");
+  if (path.dirname(absoluteHome) !== temp || !path.basename(absoluteHome).startsWith("codeaw-installer-smoke-")) throw new Error("Unsafe smoke cleanup path");
   fs.rmSync(absoluteHome, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
 }

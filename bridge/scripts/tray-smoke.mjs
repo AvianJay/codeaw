@@ -9,7 +9,8 @@ import { createHash } from "node:crypto";
 if (process.platform !== "win32") throw new Error("Tray smoke requires Windows");
 const executable = path.resolve(process.argv[2] ?? "dist/bin/codeaw-bridge.exe");
 const launcher = path.join(path.dirname(executable), "codeaw-launcher.exe");
-const home = fs.mkdtempSync(path.join(os.tmpdir(), "codeaw-tray-smoke-"));
+const temp = fs.realpathSync.native(os.tmpdir());
+const home = fs.mkdtempSync(path.join(temp, "codeaw-tray-smoke-"));
 const state = path.join(home, "state with space's");
 fs.mkdirSync(state);
 const file = path.join(state, "config.yaml");
@@ -93,6 +94,6 @@ try {
   }
   if ((await trays()).length) throw new Error("Tray did not close after its bridge stopped");
   const absoluteHome = path.resolve(home);
-  if (!absoluteHome.startsWith(path.resolve(os.tmpdir()) + path.sep) || !path.basename(absoluteHome).startsWith("codeaw-tray-smoke-")) throw new Error("Unsafe tray smoke cleanup path");
+  if (path.dirname(absoluteHome) !== temp || !path.basename(absoluteHome).startsWith("codeaw-tray-smoke-")) throw new Error("Unsafe tray smoke cleanup path");
   fs.rmSync(absoluteHome, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
 }
