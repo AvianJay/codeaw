@@ -288,14 +288,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Compile native plugins on the oldest supported glibc. Using 24.04
+          # here silently raises libsecret/WebRTC's runtime requirement to 2.38.
           - platform: linux-x64
             target: bun-linux-x64
-            runner: ubuntu-24.04
+            runner: ubuntu-22.04
             arch: x64
             desktop: true
           - platform: linux-arm64
             target: bun-linux-arm64
-            runner: ubuntu-24.04-arm
+            runner: ubuntu-22.04-arm
             arch: arm64
             desktop: true
           - platform: linux-x64-musl
@@ -388,8 +390,9 @@ jobs:
         run: |
           test -x dist/bin/client/codeaw
           test -s dist/bin/client/lib/libapp.so
-          ldd dist/bin/client/codeaw | tee dist/client-dependencies.txt
+          ldd dist/bin/client/codeaw 2>&1 | tee dist/client-dependencies.txt
           if grep -q 'not found' dist/client-dependencies.txt; then exit 1; fi
+          python3 scripts/verify-linux-abi.py dist/bin/client
           xvfb-run -a /usr/bin/python3 -I scripts/linux-menu-smoke.py
       - name: Verify runtime storage on Node and a native compiled Bun executable
         if: matrix.platform == 'windows-x64' || matrix.platform == 'linux-x64' || startsWith(matrix.platform, 'macos-')

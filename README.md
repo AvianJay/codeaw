@@ -450,7 +450,7 @@ Windows 執行 `codeaw-bridge tray`（或不帶指令）後可以關掉終端機
 - **已配對裝置**、**開啟日誌**、**登入後自動啟動系統匣**、**重新啟動 bridge**。
 - **關閉系統匣**：bridge 繼續運行；**停止 bridge 並退出**：停止 bridge 與 agent。
 
-設定儲存、重啟與停止會中止正在執行的回合，視窗會先提醒。三平台透過本機 IPC 取得精簡狀態與操作要求，不把管理功能暴露給 HTTP。macOS 沿用 AppKit 選單列，未連線時有新事件會在圖示旁顯示圓點。Linux 使用 AppIndicator／StatusNotifierItem，取決於面板是否提供支援，而非判斷 GNOME、Xfce 或 KDE 的名稱。沒有可用面板時會以 GTK 視窗列出相同操作，包含配對、基本設定、裝置清單、ACP 安裝、更新檢查及重啟。簡短提醒走桌面 D-Bus 通知服務。macOS 和 glibc Linux 的「開啟 App」直接啟動同包的 Flutter 桌面版，沿用本機配對與背景通知；「開啟網頁版」才會使用預設瀏覽器。Linux 桌面版需要 GTK 3、libsecret 和已解鎖的 Secret Service（例如 GNOME Keyring）；musl 套件保留網頁版，不含 glibc 用戶端。
+設定儲存、重啟與停止會中止正在執行的回合，視窗會先提醒。三平台透過本機 IPC 取得精簡狀態與操作要求，不把管理功能暴露給 HTTP。macOS 沿用 AppKit 選單列，未連線時有新事件會在圖示旁顯示圓點。Linux 使用 AppIndicator／StatusNotifierItem，取決於面板是否提供支援，而非判斷 GNOME、Xfce 或 KDE 的名稱。沒有可用面板時會以 GTK 視窗列出相同操作，包含配對、基本設定、裝置清單、ACP 安裝、更新檢查及重啟。簡短提醒走桌面 D-Bus 通知服務。macOS 和 glibc Linux 的「開啟 App」直接啟動同包的 Flutter 桌面版，沿用本機配對與背景通知；「開啟網頁版」才會使用預設瀏覽器。Linux 桌面版以 Ubuntu 22.04（glibc 2.35）為建置基準，需要 GTK 3、libsecret 和已解鎖的 Secret Service（例如 GNOME Keyring）；musl 套件保留網頁版，不含 glibc 用戶端。
 
 所有平台都可使用以下指令，`--config` 可以管理不同設定檔的程序：
 
