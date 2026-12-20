@@ -159,13 +159,13 @@ jobs:
       - name: Build iOS without signing
         run: flutter build ios --release --no-codesign --build-name="$APP_VERSION" --build-number="$APP_BUILD_NUMBER" --dart-define="CODEAW_UPDATE_CHANNEL=$UPDATE_CHANNEL" --dart-define="CODEAW_UPDATE_REPOSITORY=$GITHUB_REPOSITORY"
       - name: Verify embedded Live Activity extension
-        run: python3 ../scripts/verify-ios-live-activity.py build/ios/iphoneos/Runner.app
+        run: python3 ../scripts/verify-ios-live-activity.py build/ios/iphoneos/codeaw.app
       - name: Package unsigned IPA
         run: |
           set -euo pipefail
-          test -d build/ios/iphoneos/Runner.app
+          test -d build/ios/iphoneos/codeaw.app
           mkdir -p ../dist "$RUNNER_TEMP/unsigned-ipa/Payload"
-          cp -R build/ios/iphoneos/Runner.app "$RUNNER_TEMP/unsigned-ipa/Payload/Runner.app"
+          cp -R build/ios/iphoneos/codeaw.app "$RUNNER_TEMP/unsigned-ipa/Payload/codeaw.app"
           (cd "$RUNNER_TEMP/unsigned-ipa" && zip -qry "$GITHUB_WORKSPACE/dist/codeaw-ios-unsigned.ipa" Payload)
           unzip -t ../dist/codeaw-ios-unsigned.ipa
       - uses: actions/upload-artifact@v4
@@ -200,7 +200,7 @@ jobs:
       - name: Package simulator app
         run: |
           mkdir -p ../dist
-          ditto -c -k --keepParent build/ios/iphonesimulator/Runner.app ../dist/codeaw-ios-simulator.zip
+          ditto -c -k --keepParent build/ios/iphonesimulator/codeaw.app ../dist/codeaw-ios-simulator.zip
       - uses: actions/upload-artifact@v4
         with:
           name: ios-simulator
@@ -216,7 +216,7 @@ jobs:
           print(next(d["udid"] for runtime, group in devices.items() if ".iOS-" in runtime for d in group if d["name"].startswith("iPhone")))')
           xcrun simctl boot "$device"
           xcrun simctl bootstatus "$device" -b
-          app=build/ios/iphonesimulator/Runner.app
+          app=build/ios/iphonesimulator/codeaw.app
           bundle=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist")
           xcrun simctl install "$device" "$app"
           launch=$(xcrun simctl launch "$device" "$bundle")

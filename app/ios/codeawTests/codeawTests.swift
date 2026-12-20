@@ -1,8 +1,8 @@
 import UIKit
 import XCTest
-@testable import Runner
+@testable import codeaw
 
-final class RunnerTests: XCTestCase {
+final class CodeawTests: XCTestCase {
   private let bounds = CGRect(x: 0, y: 0, width: 600, height: 800)
   private func extra(corner: CGFloat, bar: CGRect, safe: CGFloat, previous: CGFloat = 0) -> CGFloat {
     CodeawViewController.additionalTop(

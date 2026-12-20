@@ -122,14 +122,14 @@ prove the phone has valid push signing or has received an APNs update.
 ## iOS build / signing
 
 The unsigned IPA embeds `PlugIns/CodeawLiveActivity.appex` with the same build
-number as Runner. The normal IPA keeps existing signing requirements and does
+number as the codeaw app. The normal IPA keeps existing signing requirements and does
 not force an APNs entitlement onto profiles that lack it. For local Live
 Activities, re-sign and install the app **and its extension**; do not remove
 extensions in the installer. Free signing may consume an additional App ID.
 
 For APNs, use a registered App ID with Push Notifications and a matching
-provisioning profile. `Runner/Runner-Push.entitlements` is supplied for signed
-Xcode builds. The Runner-only `CODEAW_CODE_SIGN_ENTITLEMENTS` build variable can
+provisioning profile. `Runner/codeaw-Push.entitlements` is supplied for signed
+Xcode builds. The app target's `CODEAW_CODE_SIGN_ENTITLEMENTS` build variable can
 be overridden to that path with `CODEAW_APNS_ENVIRONMENT=production` or
 `development`. The extension's provisioning/signing must also be valid.
 LCSign imports/signs/installs the IPA; APNs still requires a certificate/profile
