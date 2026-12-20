@@ -77,6 +77,8 @@ LangString ArchitectureError ${LANG_TRADCHINESE} "此安裝包需要 ${ARCH} 架
 LangString ServiceError ${LANG_ENGLISH} "A Windows service is registered for this bridge. Run codeaw-bridge service uninstall in an administrator terminal before updating or uninstalling; reinstall the service after the update."
 LangString ServiceError ${LANG_TRADCHINESE} "此 bridge 已註冊 Windows 服務。更新或移除前，請先從管理員終端機執行 codeaw-bridge service uninstall；更新後可重新安裝服務。"
 LangString StopError ${LANG_ENGLISH} "Cannot stop the running bridge. Close the bridge and retry."
+LangString AppOpen ${LANG_ENGLISH} "Close the codeaw desktop app before updating or uninstalling."
+LangString AppOpen ${LANG_TRADCHINESE} "請先關閉 codeaw 桌面 App，再更新或移除。"
 LangString StopError ${LANG_TRADCHINESE} "無法停止執行中的 bridge，請關閉 bridge 後重試。"
 LangString StartupError ${LANG_ENGLISH} "Bridge was installed, but login startup could not be enabled. Enable it from the tray menu."
 LangString StartupError ${LANG_TRADCHINESE} "Bridge 已安裝，但無法啟用登入自動啟動，請從系統匣選單設定。"
@@ -110,6 +112,16 @@ FunctionEnd
 ; The CLI sends a graceful stop through its local pipe. Never force-kill unrelated processes.
 !macro StopInstalledBridge Prefix
 Function ${Prefix}StopInstalledBridge
+  ; Check the client before stopping the bridge. Never overwrite an in-use DLL bundle.
+  IfFileExists "$INSTDIR\client\codeaw.exe" 0 clientClosed
+  ClearErrors
+  FileOpen $0 "$INSTDIR\client\codeaw.exe" a
+  IfErrors 0 +4
+    MessageBox MB_OK|MB_ICONSTOP "$(AppOpen)" /SD IDOK
+    SetErrorLevel 1
+    Quit
+  FileClose $0
+  clientClosed:
   IfFileExists "$INSTDIR\codeaw-bridge.exe" 0 done
   nsExec::ExecToStack /TIMEOUT=15000 '"$INSTDIR\codeaw-bridge.exe" service status'
   Pop $0
@@ -133,8 +145,22 @@ Function ${Prefix}StopInstalledBridge
     SetErrorLevel 1
     Quit
   ${EndIf}
-  ; Let the desktop companion notice the closed pipe and release its resources.
-  Sleep 500
+  ; A native tray holds its image until it observes the closed pipe.
+  StrCpy $1 0
+  waitTray:
+    IfFileExists "$INSTDIR\codeaw-tray.exe" 0 done
+    ClearErrors
+    FileOpen $0 "$INSTDIR\codeaw-tray.exe" a
+    IfErrors waitMore
+    FileClose $0
+    Goto done
+  waitMore:
+    Sleep 200
+    IntOp $1 $1 + 1
+    IntCmp $1 60 0 waitTray
+    MessageBox MB_OK|MB_ICONSTOP "$(StopError)" /SD IDOK
+    SetErrorLevel 1
+    Quit
   done:
 FunctionEnd
 !macroend
@@ -142,7 +168,7 @@ FunctionEnd
 !insertmacro StopInstalledBridge "un."
 
 Function LaunchTray
-  Exec '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "$INSTDIR\launch.ps1" -Page tray'
+  Exec '"$INSTDIR\codeaw-launcher.exe" --open tray'
 FunctionEnd
 
 Section "$(CoreName)" Core
@@ -151,11 +177,15 @@ Section "$(CoreName)" Core
   SetOutPath "$INSTDIR"
   File /oname=codeaw-bridge.exe "${BRIDGE_EXE}"
   File /oname=codeaw-launcher.exe "${LAUNCHER_EXE}"
+  File /oname=codeaw-tray.exe "${TRAY_EXE}"
+  Delete "$INSTDIR\launch.ps1"
+  SetOutPath "$INSTDIR\client"
+  File /r "${CLIENT_DIR}\*"
+  SetOutPath "$INSTDIR"
   !ifdef DESKTOP_HELPER
     File /oname=codeaw-desktop.exe "${DESKTOP_HELPER}"
     File /oname=codeaw-desktop-gateway.exe "${DESKTOP_GATEWAY}"
   !endif
-  File /oname=launch.ps1 "${INSTALLER_DIR}\launch.ps1"
   File /oname=LICENSE "${REPO_DIR}\LICENSE"
   File /oname=README.md "${REPO_DIR}\README.md"
   !ifdef WEB_DIR
@@ -166,11 +196,14 @@ Section "$(CoreName)" Core
   WriteUninstaller "$INSTDIR\uninstall.exe"
   !insertmacro MUI_STARTMENU_WRITE_BEGIN Application
     CreateDirectory "$SMPROGRAMS\$StartMenuFolder"
-    CreateShortcut "$SMPROGRAMS\$StartMenuFolder\codeaw bridge.lnk" "$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" '-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "$INSTDIR\launch.ps1" -Page tray' "$INSTDIR\codeaw-bridge.exe"
-    CreateShortcut "$SMPROGRAMS\$StartMenuFolder\Pair phone.lnk" "$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" '-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "$INSTDIR\launch.ps1" -Page pair' "$INSTDIR\codeaw-bridge.exe"
-    CreateShortcut "$SMPROGRAMS\$StartMenuFolder\Settings.lnk" "$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" '-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "$INSTDIR\launch.ps1" -Page settings' "$INSTDIR\codeaw-bridge.exe"
+    CreateShortcut "$SMPROGRAMS\$StartMenuFolder\codeaw bridge.lnk" "$INSTDIR\codeaw-launcher.exe" "--open tray" "$INSTDIR\codeaw-bridge.exe"
+    CreateShortcut "$SMPROGRAMS\$StartMenuFolder\Pair phone.lnk" "$INSTDIR\codeaw-launcher.exe" "--open pair" "$INSTDIR\codeaw-bridge.exe"
+    CreateShortcut "$SMPROGRAMS\$StartMenuFolder\Settings.lnk" "$INSTDIR\codeaw-launcher.exe" "--open settings" "$INSTDIR\codeaw-bridge.exe"
     CreateShortcut "$SMPROGRAMS\$StartMenuFolder\Uninstall.lnk" "$INSTDIR\uninstall.exe"
   !insertmacro MUI_STARTMENU_WRITE_END
+  ; Also migrate the optional shortcut during silent upgrades.
+  IfFileExists "$DESKTOP\codeaw bridge.lnk" 0 +2
+    CreateShortcut "$DESKTOP\codeaw bridge.lnk" "$INSTDIR\codeaw-launcher.exe" "--open tray" "$INSTDIR\codeaw-bridge.exe"
   WriteRegStr HKCU "${APP_KEY}" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayName" "${APP_NAME} (${ARCH})"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayVersion" "${APP_VERSION}"
@@ -196,7 +229,7 @@ Section /o "$(StartupName)" Startup
 SectionEnd
 
 Section /o "$(DesktopName)" Desktop
-  CreateShortcut "$DESKTOP\codeaw bridge.lnk" "$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" '-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "$INSTDIR\launch.ps1" -Page tray' "$INSTDIR\codeaw-bridge.exe"
+  CreateShortcut "$DESKTOP\codeaw bridge.lnk" "$INSTDIR\codeaw-launcher.exe" "--open tray" "$INSTDIR\codeaw-bridge.exe"
 SectionEnd
 
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
@@ -224,6 +257,8 @@ Section "Uninstall"
   Delete "$DESKTOP\codeaw bridge.lnk"
   Delete "$INSTDIR\codeaw-bridge.exe"
   Delete "$INSTDIR\codeaw-launcher.exe"
+  Delete "$INSTDIR\codeaw-tray.exe"
+  RMDir /r "$INSTDIR\client"
   Delete "$INSTDIR\codeaw-desktop.exe"
   Delete "$INSTDIR\codeaw-desktop-gateway.exe"
   Delete "$INSTDIR\launch.ps1"

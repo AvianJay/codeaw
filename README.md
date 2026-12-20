@@ -60,6 +60,8 @@ curl -fsSL https://raw.githubusercontent.com/AvianJay/codeaw/master/install.sh |
 
 macOS 會選擇 Intel／Apple Silicon 套件並使用內建 `shasum` 驗證；安裝後執行 `codeaw-bridge tray`，選單列提供配對、ACP 安裝、設定、裝置管理與更新。macOS 也可使用 `codeaw-bridge-macos-x64-setup.dmg`／`codeaw-bridge-macos-arm64-setup.dmg`，將 `codeaw.app` 拖到 Applications 後開啟。未公證版本可能需要在「系統設定 → 隱私權與安全性」允許開啟。
 
+Linux 桌面也可執行 `codeaw-bridge tray`。選單需要 `/usr/bin/python3`、PyGObject 和 GTK 3；可選裝 Ayatana AppIndicator。Debian／Ubuntu 套件為 `python3-gi gir1.2-gtk-3.0 gir1.2-ayatanaappindicator3-0.1`。不使用圖形選單的伺服器不需要這些套件。
+
 可指定穩定版（`latest`）、版本 tag，或安裝路徑：
 
 ```sh
@@ -83,7 +85,7 @@ npm run build
 npm link            # 之後就能直接用 codeaw-bridge 指令（或改用 node dist/index.js）
 ```
 
-Windows 從原始碼執行背景／系統匣模式前，需先安裝 Visual Studio 2022／2026 的 C++ 桌面開發工具，並在 `bridge` 執行 `npm run build:desktop`，產生原生啟動器。正式 Windows 安裝包與壓縮包已附帶此元件。
+Windows 從原始碼執行背景／系統匣模式前，需先安裝 Visual Studio 的 C++ 桌面開發工具，並在 `bridge` 執行 `npm run build:desktop`，產生原生啟動器及選單。要從選單開啟桌面 App，另需 Flutter、C++ CMake、Windows SDK、ATL，並執行 `npm run build:desktop-app`。`npm run build:bin` 在 Windows 會建置兩者，安裝包與可攜包都包含 `client/` 和必要的 VC++ DLL。CI 的 Windows ARM64 包使用 ARM64 bridge 和系統匣，Flutter 用戶端則以 x64 建置，需 Windows 11 on Arm 的 x64 模擬支援。
 
 第一次執行：
 
@@ -95,7 +97,7 @@ codeaw-bridge start   # 前景 CLI 模式；首次使用會印出配對 QR code
 
 `~/.codeaw/config.yaml` 重點：
 
-Windows 背景 bridge、系統匣與登入啟動由附帶的 `codeaw-launcher.exe` 直接呼叫 Windows `CreateProcess` 啟動，不使用 WMI broker 或編碼 PowerShell 指令；系統匣使用檔案形式的 PowerShell 腳本。啟動器關閉後，背景程序仍會繼續執行。終端機的 Windows Job 原則可能限制背景程序獨立執行；若 Windows 拒絕啟動，會明確回報錯誤，可從開始選單捷徑啟動，或使用前景 `start`／正式服務模式。原生啟動錯誤會記錄操作名稱與 Windows 錯誤碼。Codex 設定若指向已刪除的版本目錄，bridge 會先查找目前註冊的桌面版本，未找到時才使用固定 CLI 安裝路徑；自訂路徑及仍存在的明確路徑不會被替換。
+Windows 的開始選單、桌面捷徑及登入啟動都使用 `codeaw-launcher.exe`。可攜版直接雙擊這個檔案，不是命令列用的 `codeaw-bridge.exe`。啟動器透過 `CreateProcess` 在不建立主控台的情況下啟動 bridge，常駐選單為 Win32 `codeaw-tray.exe`。配對、設定等管理視窗才按需執行 PowerShell／WinForms，視窗關閉後退出。終端機的 Windows Job 原則可能限制背景程序獨立執行；若 Windows 拒絕啟動，會明確回報錯誤，可從開始選單捷徑啟動，或使用前景 `start`／正式服務模式。原生啟動錯誤會記錄操作名稱與 Windows 錯誤碼。Codex 設定若指向已刪除的版本目錄，bridge 會先查找目前註冊的桌面版本，未找到時才使用固定 CLI 安裝路徑；自訂路徑及仍存在的明確路徑不會被替換。
 
 | 設定 | 說明 |
 |---|---|
@@ -441,13 +443,14 @@ agents:
 
 Windows 執行 `codeaw-bridge tray`（或不帶指令）後可以關掉終端機，bridge 會繼續在背景運行。重複啟動會連到同一個 bridge，同一桌面只會有一個系統匣圖示。雙擊圖示開啟 App，右鍵選單提供：
 
-- **開啟 App**：以 Edge 獨立 App 視窗開啟本機 Web App，自動使用一次性配對碼並進入會話列表，無須掃碼或手動輸入。重複開啟會沿用有效的配對；已撤銷時自動重新配對。未安裝 Edge 時使用預設瀏覽器；原始碼開發需先在 `bridge` 執行 `npm run build:web`。啟動後會移除網址中的配對參數。
+- **開啟 App**：啟動 `client/codeaw.exe`（Flutter Windows），不開 Edge、不載入瀏覽器擴充功能，也不需要 `web/`。本機一次性配對資料經匿名管線傳入，不出現在程序參數。重複開啟會切換回同一視窗。更新或移除前請先關閉桌面 App。
+- **通知**：桌面 App 在背景時用 Windows 通知顯示權限請求、回合完成、錯誤及 agent 訊息，點擊回到對話。只有系統匣、沒有任何用戶端連線時，改送不含對話內容的簡短系統匣通知。顯示方式仍受 Windows 通知設定與勿擾模式控制。
 - **配對手機**：QR code、可複製的網址與配對碼、五分鐘倒數、重新產生配對碼及配對成功提示。也能執行 `codeaw-bridge pair --window`。
 - **設定**：連接埠、工作目錄、agent 開關、ACP agent 安裝與閒置時間。保留 YAML 註解及進階欄位；儲存後重啟，若新連接埠無法使用則回復原設定。也能執行 `codeaw-bridge settings`。
 - **已配對裝置**、**開啟日誌**、**登入後自動啟動系統匣**、**重新啟動 bridge**。
 - **關閉系統匣**：bridge 繼續運行；**停止 bridge 並退出**：停止 bridge 與 agent。
 
-設定儲存、重啟與停止會中止正在執行的回合，視窗會先提醒。系統匣和原生視窗目前支援 Windows；Linux／macOS 使用 CLI 與服務管理。
+設定儲存、重啟與停止會中止正在執行的回合，視窗會先提醒。三平台透過本機 IPC 取得精簡狀態與操作要求，不把管理功能暴露給 HTTP。macOS 沿用 AppKit 選單列，未連線時有新事件會在圖示旁顯示圓點。Linux 使用 AppIndicator／StatusNotifierItem，取決於面板是否提供支援，而非判斷 GNOME、Xfce 或 KDE 的名稱。沒有可用面板時會以 GTK 視窗列出相同操作，包含配對、基本設定、裝置清單、ACP 安裝、更新檢查及重啟。簡短提醒走桌面 D-Bus 通知服務。macOS 和 glibc Linux 的「開啟 App」直接啟動同包的 Flutter 桌面版，沿用本機配對與背景通知；「開啟網頁版」才會使用預設瀏覽器。Linux 桌面版需要 GTK 3、libsecret 和已解鎖的 Secret Service（例如 GNOME Keyring）；musl 套件保留網頁版，不含 glibc 用戶端。
 
 所有平台都可使用以下指令，`--config` 可以管理不同設定檔的程序：
 
@@ -596,6 +599,8 @@ npm run build:web   # 需要 Flutter；產生 app/build/web 並複製到 bridge/
 npm run build
 npm start -- start
 ```
+
+在對應架構的 macOS 或 glibc Linux 主機執行 `npm run build:bin -- --desktop-app` 可一起建置並打包 Flutter 桌面用戶端。macOS 需要 Xcode 和 CocoaPods，Linux 需要 clang、CMake、Ninja、pkg-config、GTK 3 與 libsecret 開發套件。選單只在開啟 App 時啟動 Flutter，配對資料透過匿名管線傳入。
 
 `npm run build:bin` 會把已建置的 `dist/web` 複製到執行檔旁；若也要打包 Web，請先執行 `npm run build:web`。開發時 `npm run dev -- start` 也能直接使用 `app/build/web`。
 

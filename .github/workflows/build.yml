@@ -254,7 +254,7 @@ jobs:
       - run: flutter pub get
       - run: flutter analyze
       - name: Test app updater
-        run: flutter test test/app_updater_test.dart
+        run: flutter test test/app_updater_test.dart test/host_test.dart test/agent_cards_test.dart
       - name: Build web app with local renderer assets
         run: flutter build web --release --no-web-resources-cdn --build-name="$APP_VERSION" --build-number="$APP_BUILD_NUMBER" --dart-define="CODEAW_UPDATE_CHANNEL=$UPDATE_CHANNEL" --dart-define="CODEAW_UPDATE_REPOSITORY=$GITHUB_REPOSITORY"
       - name: Archive web app
@@ -280,16 +280,24 @@ jobs:
     needs: [prepare, web]
     env:
       APP_BUILD_NUMBER: ${{ needs.prepare.outputs.build_number }}
+      CODEAW_BUILD_VERSION: ${{ needs.prepare.outputs.version }}
+      UPDATE_CHANNEL: ${{ needs.prepare.outputs.channel }}
     runs-on: ${{ matrix.runner || 'ubuntu-latest' }}
-    timeout-minutes: 20
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
         include:
           - platform: linux-x64
             target: bun-linux-x64
+            runner: ubuntu-24.04
+            arch: x64
+            desktop: true
           - platform: linux-arm64
             target: bun-linux-arm64
+            runner: ubuntu-24.04-arm
+            arch: arm64
+            desktop: true
           - platform: linux-x64-musl
             target: bun-linux-x64-musl
           - platform: linux-arm64-musl
@@ -306,10 +314,12 @@ jobs:
             runner: macos-15-intel
             target: bun-darwin-x64
             arch: x64
+            desktop: true
           - platform: macos-arm64
             runner: macos-latest
             target: bun-darwin-arm64
             arch: arm64
+            desktop: true
     defaults:
       run:
         working-directory: bridge
@@ -335,6 +345,26 @@ jobs:
           UPDATE_CHANNEL: ${{ needs.prepare.outputs.channel }}
           BUILD_TARGET: ${{ matrix.platform }}
         run: node scripts/set-build-metadata.mjs "$APP_VERSION" "$APP_BUILD_NUMBER" "$UPDATE_CHANNEL" "$GITHUB_REPOSITORY" "$BUILD_TARGET"
+      - name: Install Linux desktop build dependencies
+        if: runner.os == 'Linux' && matrix.desktop
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev libsecret-1-dev libpulse-dev libstdc++-12-dev python3-gi gir1.2-gtk-3.0 xvfb xauth
+      - uses: subosito/flutter-action@v2
+        if: startsWith(matrix.platform, 'windows-') || (matrix.desktop && matrix.platform != 'linux-arm64')
+        with:
+          channel: stable
+          flutter-version: '3.41.6'
+          cache: true
+      # This Flutter release has ARM64 Dart/engine artifacts but only publishes
+      # a preassembled Linux SDK archive for x64. Bootstrap the same revision.
+      - name: Bootstrap Flutter on the Linux ARM64 runner
+        if: matrix.platform == 'linux-arm64'
+        run: |
+          git clone --depth 1 --branch 3.41.6 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          test "$(git -C "$RUNNER_TEMP/flutter" rev-parse HEAD)" = db50e20168db8fee486b9abf32fc912de3bc5b6a
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/flutter/bin/flutter" precache --linux
       - name: Ensure Windows ARM64 C++ tools
         if: matrix.platform == 'windows-arm64'
         shell: pwsh
@@ -352,7 +382,15 @@ jobs:
       - name: Build every package bin
         run: |
           node --test ../scripts/macos-icon.test.mjs ../scripts/macos-dmg.test.mjs ../scripts/desktop-toolchain.test.mjs
-          npm run build:bin -- --target=${{ matrix.target }}
+          npm run build:bin -- --target=${{ matrix.target }} ${{ matrix.desktop && '--desktop-app' || '' }}
+      - name: Verify Linux Flutter dependencies and panel-free menu
+        if: runner.os == 'Linux' && matrix.desktop
+        run: |
+          test -x dist/bin/client/codeaw
+          test -s dist/bin/client/lib/libapp.so
+          ldd dist/bin/client/codeaw | tee dist/client-dependencies.txt
+          if grep -q 'not found' dist/client-dependencies.txt; then exit 1; fi
+          xvfb-run -a /usr/bin/python3 -I scripts/linux-menu-smoke.py
       - name: Verify runtime storage on Node and a native compiled Bun executable
         if: matrix.platform == 'windows-x64' || matrix.platform == 'linux-x64' || startsWith(matrix.platform, 'macos-')
         run: |
@@ -461,11 +499,13 @@ jobs:
         run: node scripts/installer-smoke.mjs dist/download/codeaw-bridge-windows-x64-setup.exe
       - name: Test tray survives CLI exit
         run: node scripts/tray-smoke.mjs dist/bin/codeaw-bridge.exe
+      - name: Test one-click tray menus during stalled IPC and console-free client launch
+        run: powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/native-tray-smoke.ps1
       - name: Test bridge and tray survive desktop job shutdown
         run: node scripts/background-job-smoke.mjs dist/bin/codeaw-bridge.exe
       - run: npm ci
       - name: Render packaged desktop windows including updater
-        run: npm run smoke:desktop -- dist/desktop-smoke/packaged-tray.ps1
+        run: npm run smoke:desktop -- dist/desktop-smoke/packaged-dialogs.ps1
 
   release:
     name: Publish app and bridge release
@@ -514,6 +554,7 @@ jobs:
           - Web: mobile and desktop browser app, included with every bridge release and also available as codeaw-web.tar.gz.
           - Bridge: standalone Windows, Linux (glibc/musl), and macOS executables for x64 and ARM64.
           - Windows: per-user NSIS installers and portable ZIPs for x64 and ARM64.
+          - Native Flutter clients are bundled with Windows, macOS and glibc Linux. The musl builds retain the browser client.
           - macOS: drag-to-Applications DMG installers and portable archives, with native menu bar, ACP installer and login startup.
           - Linux: run \`curl -fsSL https://raw.githubusercontent.com/$GITHUB_REPOSITORY/master/install.sh | sh\` for a per-user installation with checksum verification (nightly by default; add \`-s -- --version latest\` after \`sh\` for stable).
           - Bridge still requires Tailscale and the chosen ACP agents to be installed separately.

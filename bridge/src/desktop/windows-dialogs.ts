@@ -1,15 +1,8 @@
 /** Use a cooked template so bundler Unicode escapes become characters, not PowerShell text. */
-export const TRAY_SCRIPT = `
-param([Parameter(Mandatory=$true)][string]$PipeName, [string]$ReadyFile, [string]$IconPath, [string]$LogFile)
+export const DIALOG_SCRIPT = `
+param([Parameter(Mandatory=$true)][string]$PipeName, [Alias('Page')][ValidateSet('pair','settings','devices','agents','updates')][string]$InitialPage, [string]$IconPath, [string]$LogFile)
 $ErrorActionPreference = 'Stop'
 try {
-$script:mutex = [System.Threading.Mutex]::new($false, ('Local\\' + $PipeName + '-tray'))
-try { $owned = $script:mutex.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $owned = $true }
-if (-not $owned) {
-    # A second launcher acknowledges the existing tray without creating another icon.
-    if ($ReadyFile) { [IO.File]::WriteAllText($ReadyFile, '{"existing":true}') }
-    $script:mutex.Dispose(); exit 0
-}
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 [System.Windows.Forms.Application]::EnableVisualStyles()
@@ -18,8 +11,6 @@ $script:appIcon = if ([System.IO.Path]::GetExtension($IconPath) -eq '.ico') {
 } else {
     [System.Drawing.Icon]::ExtractAssociatedIcon($IconPath)
 }
-$script:trayIcon = [System.Drawing.Icon]::new($script:appIcon, [System.Windows.Forms.SystemInformation]::SmallIconSize)
-
 function Invoke-Control([string]$Command, [hashtable]$Fields = @{}) {
     $pipe = [System.IO.Pipes.NamedPipeClientStream]::new('.', $PipeName, [System.IO.Pipes.PipeDirection]::InOut)
     try {
@@ -43,21 +34,6 @@ function Invoke-Control([string]$Command, [hashtable]$Fields = @{}) {
 
 function Show-Error($ErrorRecord) {
     [System.Windows.Forms.MessageBox]::Show([string]$ErrorRecord, 'codeaw bridge', 'OK', 'Error') | Out-Null
-}
-
-function Show-App {
-    try { $app = Invoke-Control 'app' } catch { Show-Error $_; return }
-    $edge = Get-Command msedge.exe -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source
-    if (-not $edge) {
-        foreach ($folder in @('ProgramFilesX86', 'ProgramFiles', 'LocalApplicationData')) {
-            $candidate = Join-Path ([Environment]::GetFolderPath($folder)) 'Microsoft\\Edge\\Application\\msedge.exe'
-            if ([System.IO.File]::Exists($candidate)) { $edge = $candidate; break }
-        }
-    }
-    try {
-        if ($edge) { Start-Process -FilePath $edge -ArgumentList ('--app="' + $app.url + '"') }
-        else { Start-Process -FilePath $app.url }
-    } catch { Show-Error '無法開啟 App，請確認已安裝 Microsoft Edge 或預設瀏覽器。' }
 }
 
 function New-Window([string]$Title, [int]$Width, [int]$Height) {
@@ -422,61 +398,14 @@ function Show-Updater {
     $form.Activate()
 }
 
-$script:tray = [System.Windows.Forms.NotifyIcon]::new()
-$script:tray.Icon = $script:trayIcon
-$script:tray.Text = 'codeaw bridge'
-$menu = [System.Windows.Forms.ContextMenuStrip]::new()
-$script:statusItem = $menu.Items.Add('Bridge 啟動中…')
-$script:statusItem.Enabled = $false
-$menu.Items.Add('-') | Out-Null
-$menu.Items.Add('開啟 App').Add_Click({ Show-App })
-$menu.Items.Add('配對手機…').Add_Click({ Show-Pair })
-$menu.Items.Add('設定…').Add_Click({ Show-Settings })
-$menu.Items.Add('已配對裝置…').Add_Click({ Show-Devices })
-$menu.Items.Add('安裝 ACP agents…').Add_Click({ Show-AgentInstaller })
-$menu.Items.Add('Bridge 更新…').Add_Click({ Show-Updater })
-$script:startupItem = $menu.Items.Add('登入後自動啟動系統匣')
-$script:startupItem.Add_Click({
-    try {
-        $result = Invoke-Control 'setAutostart' @{ enabled = (-not $script:startupItem.Checked) }
-        $script:startupItem.Checked = $result.enabled
-    } catch { Show-Error $_ }
-})
-$menu.Add_Opening({
-    try { $script:startupItem.Checked = (Invoke-Control 'autostart').enabled } catch { $script:startupItem.Checked = $false }
-})
-$menu.Items.Add('開啟日誌').Add_Click({
-    try {
-        $status = Invoke-Control 'status'
-        if (-not [System.IO.File]::Exists($status.logFile)) { [System.IO.File]::WriteAllText($status.logFile, '') }
-        Start-Process notepad.exe -ArgumentList ('"' + $status.logFile + '"')
-    } catch { Show-Error $_ }
-})
-$menu.Items.Add('重新啟動 bridge').Add_Click({
-    if ([System.Windows.Forms.MessageBox]::Show('重新啟動 bridge？正在執行的回合將中止。', '重新啟動', 'OKCancel', 'Question') -eq 'OK') {
-        try { Invoke-Control 'restart' | Out-Null } catch { Show-Error $_ }
-    }
-})
-$menu.Items.Add('-') | Out-Null
-$menu.Items.Add('關閉系統匣（繼續背景運行）').Add_Click({ [System.Windows.Forms.Application]::Exit() })
-$menu.Items.Add('停止 bridge 並退出').Add_Click({
-    if ([System.Windows.Forms.MessageBox]::Show('停止 bridge？正在執行的回合將中止。', '停止 bridge', 'OKCancel', 'Question') -eq 'OK') {
-        try { Invoke-Control 'stop' | Out-Null; [System.Windows.Forms.Application]::Exit() } catch { Show-Error $_ }
-    }
-})
-$script:tray.ContextMenuStrip = $menu
-$script:tray.Add_DoubleClick({ Show-App })
-$script:tray.Visible = $true
 $script:failures = 0
 $script:timer = [System.Windows.Forms.Timer]::new()
 $script:timer.Interval = 2000
 $script:timer.Add_Tick({
     try {
-        $status = Invoke-Control 'poll'
+        if (-not $script:window -or $script:window.IsDisposed) { [System.Windows.Forms.Application]::Exit(); return }
+        $status = Invoke-Control 'status'
         $script:failures = 0
-        $script:statusItem.Text = 'Bridge ' + $status.state + ' · ' + $status.clients + ' 台連線 · :' + $status.port
-        $script:tray.Text = 'codeaw bridge · ' + $status.state + ' · ' + $status.clients + ' connected'
-        switch ($status.page) { 'pair' { Show-Pair }; 'settings' { Show-Settings }; 'devices' { Show-Devices }; 'agents' { Show-AgentInstaller }; 'updates' { Show-Updater } }
         if ($script:page -eq 'Bridge 更新' -and $script:window -and -not $script:window.IsDisposed) { Refresh-Updater }
         if ($script:page -eq '安裝 ACP agents' -and $script:window -and -not $script:window.IsDisposed) {
             $install = Invoke-Control 'installerStatus'
@@ -507,29 +436,26 @@ $script:timer.Add_Tick({
         }
     } catch {
         $script:failures++
-        $script:statusItem.Text = 'Bridge 已離線'
         if ($script:failures -ge 3) { [System.Windows.Forms.Application]::Exit() }
     }
 })
 try {
+    switch ($InitialPage) { 'pair' { Show-Pair }; 'settings' { Show-Settings }; 'devices' { Show-Devices }; 'agents' { Show-AgentInstaller }; 'updates' { Show-Updater } }
+    # A settings window may replace itself with the agent installer. Exit as
+    # soon as the last dialog closes, not while switching between forms.
+    [System.Windows.Forms.Application]::add_Idle({
+        if ($script:window -and $script:window.IsDisposed) { [System.Windows.Forms.Application]::Exit() }
+    })
     $script:timer.Start()
-    if ($ReadyFile) { [IO.File]::WriteAllText($ReadyFile, ('{"pid":' + $PID + '}')) }
     [System.Windows.Forms.Application]::Run()
 } finally {
     $script:timer.Stop()
     $script:timer.Dispose()
     if ($script:window -and -not $script:window.IsDisposed) { $script:window.Dispose() }
-    $script:tray.Visible = $false
-    $script:tray.Dispose()
-    $menu.Dispose()
-    $script:trayIcon.Dispose()
     $script:appIcon.Dispose()
-    $script:mutex.ReleaseMutex()
-    $script:mutex.Dispose()
-    if ($ReadyFile -and [IO.File]::Exists($ReadyFile)) { [IO.File]::Delete($ReadyFile) }
 }
 } catch {
-    if ($LogFile) { [IO.File]::AppendAllText($LogFile, ([DateTime]::UtcNow.ToString('o') + ' Tray failed: ' + $_.Exception.Message + [Environment]::NewLine)) }
+    if ($LogFile) { [IO.File]::AppendAllText($LogFile, ([DateTime]::UtcNow.ToString('o') + ' Dialog failed: ' + $_.Exception.Message + [Environment]::NewLine)) }
     else { [Console]::Error.WriteLine($_.Exception.Message) }
     exit 1
 }

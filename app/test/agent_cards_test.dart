@@ -6,8 +6,36 @@ import 'package:codeaw/data/timeline.dart';
 import 'package:codeaw/ui/chat/agent_cards.dart';
 import 'package:codeaw/ui/chat/items.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
+
+class _Notifications extends Fake implements FlutterLocalNotificationsPlugin {
+  late InitializationSettings platforms;
+  late DidReceiveNotificationResponseCallback tapped;
+  NotificationDetails? shown;
+  String? session;
+
+  @override
+  Future<bool?> initialize({
+    required InitializationSettings settings,
+    DidReceiveNotificationResponseCallback? onDidReceiveNotificationResponse,
+    DidReceiveBackgroundNotificationResponseCallback? onDidReceiveBackgroundNotificationResponse,
+  }) async {
+    platforms = settings;
+    tapped = onDidReceiveNotificationResponse!;
+    return true;
+  }
+
+  @override
+  Future<NotificationAppLaunchDetails?> getNotificationAppLaunchDetails() async => null;
+
+  @override
+  Future<void> show({required int id, String? title, String? body, NotificationDetails? notificationDetails, String? payload}) async {
+    shown = notificationDetails;
+    session = payload;
+  }
+}
 
 class _Client extends BridgeClient {
   _Client()
@@ -360,6 +388,28 @@ void main() {
     expect(find.text('好，提交'), findsNothing);
     expect(timeline.items.whereType<MessageItem>().single.text, '先跑測試');
     await tester.pump(const Duration(seconds: 1));
+  });
+
+  test('background desktop notices use platform settings and reopen their conversation', () async {
+    final client = _Client();
+    addTearDown(client.dispose);
+    final plugin = _Notifications();
+    final opened = <String>[];
+    final notifier = LocalNotifier(opened.add, plugin: plugin)..foreground = false;
+    addTearDown(notifier.dispose);
+    await notifier.init();
+    expect(plugin.platforms.windows?.appUserModelId, 'tw.codeaw.Desktop');
+    expect(plugin.platforms.linux, isNotNull);
+    expect(plugin.platforms.macOS, isNotNull);
+    notifier.watch(client, (id) => id, (_) => null);
+    expect(client.onNotice!({'sessionId': 'fake:one', 'message': 'Test'}), isTrue);
+    expect(plugin.shown?.windows, isNotNull);
+    expect(plugin.session, 'fake:one');
+    plugin.tapped(NotificationResponse(
+      notificationResponseType: NotificationResponseType.selectedNotification,
+      payload: plugin.session,
+    ));
+    expect(opened, ['fake:one']);
   });
 
   test('shows an agent notice in the app, and reports whether it could', () {

@@ -31,7 +31,7 @@ Usage: codeaw-bridge [command] [options]
 
 Commands:
   start            Run in the foreground (default on Linux)
-  tray             Run in the background with a tray / macOS menu bar
+  tray             Background bridge + Windows tray / macOS menu / Linux GTK menu
   stop             Gracefully stop the running bridge
   restart          Reload config and restart the running bridge
   status           Show bridge status and connected device count
@@ -88,8 +88,11 @@ async function main(): Promise<void> {
   const command = positionals[0] ?? (["win32", "darwin"].includes(process.platform) ? "tray" : "start");
   const port = values.port === undefined ? undefined : Number(values.port);
   if (port !== undefined && (!Number.isInteger(port) || port < 0 || port > 65535)) throw new Error("Port must be an integer from 0 to 65535");
-  if ((values.tray || command === "tray" || command === "settings" || values.window) && !["win32", "darwin"].includes(process.platform)) {
-    throw new Error("Native tray and windows are available on Windows and macOS");
+  if (values.tray || command === "tray" || command === "settings" || values.window) {
+    if (!["win32", "darwin", "linux"].includes(process.platform)) throw new Error("No desktop helper for this platform");
+    if (process.platform === "linux" && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY) {
+      throw new Error("A graphical session is required. Use codeaw-bridge start --background and codeaw-bridge pair instead.");
+    }
   }
 
   const showDesktop = async (page?: DesktopPage, channel?: string) => {

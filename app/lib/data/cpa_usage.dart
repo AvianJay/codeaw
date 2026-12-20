@@ -25,7 +25,7 @@ class CpaSettings {
 
 class CpaStore {
   CpaStore({FlutterSecureStorage? storage})
-    : _storage = storage ?? const FlutterSecureStorage();
+    : _storage = storage ?? const FlutterSecureStorage(mOptions: MacOsOptions(usesDataProtectionKeychain: false));
   final FlutterSecureStorage _storage;
   static const _key = 'codeaw.cpa.connection.v1';
   static const _ignoredAccountsKey = 'codeaw.cpa.ignored-accounts.v1';

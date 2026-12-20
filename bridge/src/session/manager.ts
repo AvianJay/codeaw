@@ -268,6 +268,8 @@ export class SessionManager implements AgentHandlers, McpHost {
   /** Shown file → chats that showed it; built from the saved chats on first use. */
   private shareIndex?: Map<string, Set<string>>;
   notifier?: PushNotifier;
+  /** Local desktop fallback; never pass conversation text or tool arguments. */
+  desktopNotice?: (sessionId: string, kind: PushKind, relevant?: () => boolean) => void;
   liveActivity?: LiveActivityPush;
   cpa?: CpaUsageService;
   /** The bridge's own tools for agents; absent when disabled in the config. */
@@ -1279,6 +1281,7 @@ export class SessionManager implements AgentHandlers, McpHost {
     const agentName = this.registry.has(s.meta.agentId) ? this.requireAgent(s.meta.agentId).config.name : s.meta.agentId;
     const params = { sessionId: s.id, agentId: s.meta.agentId, agentName, sessionTitle: s.meta.title, ...notice };
     if (await this.notifyDevices(capable, params)) return "devices";
+    this.desktopNotice?.(s.id, "message");
     const detail = notice.title ? `${notice.title}\n${notice.message}` : notice.message;
     const pushed = await this.notifier?.send({ kind: "message", sessionId: s.id, agentName, sessionTitle: s.meta.title, detail, urgent: notice.urgent });
     return pushed ? "push" : "none";
@@ -3073,6 +3076,7 @@ export class SessionManager implements AgentHandlers, McpHost {
   // ───────────────────────────── push & housekeeping ─────────────────────────────
 
   private push(s: BridgeSession, kind: PushKind, detail: string | undefined, stillRelevant: () => boolean): void {
+    this.desktopNotice?.(s.id, kind, stillRelevant);
     if (!this.notifier?.enabled) return;
     const agentName = this.registry.has(s.meta.agentId) ? this.requireAgent(s.meta.agentId).config.name : s.meta.agentId;
     this.notifier.schedule({ kind, sessionId: s.id, agentName, sessionTitle: s.meta.title, detail, stillRelevant });

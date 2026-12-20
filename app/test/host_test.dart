@@ -2,6 +2,16 @@ import 'package:codeaw/data/host.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('desktop launch only accepts the local bridge and ignores URL overrides', () {
+    final link = PairingLink.fromDesktopArgs(['http://[::1]:7860/?pair&c=TEST&u=ws://other&session=a%3Ab'])!;
+    expect(link.urls, ['ws://[::1]:7860/acp']);
+    expect(link.openSession, 'a:b');
+    for (final url in ['http://remote:7860', 'http://user@localhost:7860', 'http://127.0.0.1', 'file:///local']) {
+      expect(PairingLink.fromDesktopArgs(['$url/?pair&c=TEST']), isNull);
+    }
+    expect(PairingLink.fromDesktopArgs([]), isNull);
+  });
+
   test('browser launch pairs on its serving origin and supports hash routes', () {
     final link = PairingLink.fromBrowserUri(Uri.parse('http://127.0.0.1:9876/?pair&c=ABCD1234&n=Office%20PC&u=ws://other/acp'))!;
     expect(link.urls, ['ws://127.0.0.1:9876/acp']);

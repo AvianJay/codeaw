@@ -87,21 +87,33 @@ class HostLibrary {
 }
 
 class HostStore {
+  // A locked/unavailable desktop keyring must not strand the startup screen.
+  // Pairing credentials are still saved only through the secure store.
+  Future<String?> _preference(String key) async {
+    try {
+      return await _storage.read(key: key);
+    } catch (_) {
+      return null;
+    }
+  }
+
   Future<String?> loadExecutionView(bool companion) => _storage.read(key: 'codeaw.view.${companion ? 'companion' : 'agent'}');
   Future<void> saveExecutionView(bool companion, String mode) => _storage.write(key: 'codeaw.view.${companion ? 'companion' : 'agent'}', value: mode);
-  Future<String?> loadAppearance() => _storage.read(key: 'codeaw.appearance');
+  Future<String?> loadAppearance() => _preference('codeaw.appearance');
   Future<void> saveAppearance(String mode) => _storage.write(key: 'codeaw.appearance', value: mode);
-  Future<DataSaverMode> loadDataSaver() async => DataSaverMode.fromStored(await _storage.read(key: 'codeaw.dataSaver'));
+  Future<DataSaverMode> loadDataSaver() async => DataSaverMode.fromStored(await _preference('codeaw.dataSaver'));
   Future<void> saveDataSaver(DataSaverMode mode) => _storage.write(key: 'codeaw.dataSaver', value: mode.stored);
   String _desktopKey(HostConfig host) => 'codeaw.desktop.${host.deviceId}';
   Future<Map<String, dynamic>?> loadDesktopPreferences(HostConfig host) async {
     try { final raw = await _storage.read(key: _desktopKey(host)); return raw == null ? null : jsonDecode(raw) as Map<String, dynamic>; } catch (_) { return null; }
   }
   Future<void> saveDesktopPreferences(HostConfig host, Map<String, dynamic> value) => _storage.write(key: _desktopKey(host), value: jsonEncode(value));
-  Future<bool> loadEditReplace() async => await _storage.read(key: 'codeaw.editReplace') == 'true';
+  Future<bool> loadEditReplace() async => await _preference('codeaw.editReplace') == 'true';
   Future<void> saveEditReplace(bool replace) => _storage.write(key: 'codeaw.editReplace', value: '$replace');
   static const _key = 'codeaw.host';
-  final _storage = const FlutterSecureStorage();
+  // The ad-hoc signed macOS bundle uses the login keychain, without an
+  // App Store provisioning profile or shared keychain group.
+  final _storage = const FlutterSecureStorage(mOptions: MacOsOptions(usesDataProtectionKeychain: false));
   Future<void> _pendingWrite = Future.value();
 
   Future<HostLibrary> load() async {
@@ -127,10 +139,25 @@ class HostStore {
 
 /// Contents of a `codeaw://pair?u=…&u=…&c=…&n=…` link (the QR code printed by the bridge).
 class PairingLink {
-  PairingLink(this.urls, this.code, this.hostName);
+  PairingLink(this.urls, this.code, this.hostName, {this.openSession});
   final List<String> urls;
   final String code;
   final String? hostName;
+  final String? openSession;
+
+  /// A desktop runner passes the local tray's launch message, not OS argv.
+  static PairingLink? fromDesktopArgs(List<String> args) {
+    if (args.length != 1) return null;
+    final uri = Uri.tryParse(args.single);
+    if (uri == null || uri.scheme != 'http' || uri.userInfo.isNotEmpty ||
+        !const ['127.0.0.1', '::1', 'localhost'].contains(uri.host) ||
+        !uri.hasPort || uri.port < 1 || uri.port > 65535 || uri.path != '/') {
+      return null;
+    }
+    final link = fromBrowserUri(uri);
+    if (link == null) return null;
+    return PairingLink(link.urls, link.code, link.hostName, openSession: uri.queryParameters['session']);
+  }
 
   /// Browser launches use the serving bridge's origin, never a URL from the query.
   static PairingLink? fromBrowserUri(Uri uri) {

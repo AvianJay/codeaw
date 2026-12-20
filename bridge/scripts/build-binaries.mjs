@@ -12,6 +12,7 @@ const { values } = parseArgs({
       default: `bun-${process.platform === "win32" ? "windows" : process.platform}-${process.arch}`,
     },
     "out-dir": { type: "string", default: "dist/bin" },
+    "desktop-app": { type: "boolean", default: false },
   },
 });
 const pkg = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"));
@@ -25,6 +26,18 @@ if (windows && process.platform !== "win32") {
   throw new Error("Build Windows executables on Windows so Bun can embed the app icon.");
 }
 fs.mkdirSync(outputDir, { recursive: true });
+if (values.target.includes("linux")) {
+  fs.copyFileSync(path.join(bridgeDir, "src/assets/codeaw-menu.py"), path.join(outputDir, "codeaw-menu.py"));
+}
+if (windows || values["desktop-app"]) {
+  if (!windows && values.target !== `bun-${process.platform}-${process.arch}`) {
+    throw new Error("Build the desktop client on the target OS and architecture.");
+  }
+  const client = spawn.sync(process.execPath, [path.join(bridgeDir, "scripts/build-desktop-app.mjs"), "--out-dir", outputDir],
+    { cwd: bridgeDir, stdio: "inherit", windowsHide: true });
+  if (client.error) throw client.error;
+  if (client.status !== 0) process.exit(client.status ?? 1);
+}
 if (windows) {
   const helper = spawn.sync(process.execPath, [path.join(bridgeDir, "scripts/build-desktop.mjs"), "--out-dir", outputDir,
     "--arch", values.target.endsWith("arm64") ? "arm64" : "x64"], { cwd: bridgeDir, stdio: "inherit", windowsHide: true });

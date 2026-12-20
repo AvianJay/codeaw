@@ -22,6 +22,8 @@ export class BridgeRuntime {
   state = "starting";
   private server?: net.Server;
   private page?: DesktopPage;
+  private lastTrayPoll = 0;
+  private notices = new Map<string, { message: string; expires: number; relevant?: () => boolean }>();
   private queue: Promise<unknown> = Promise.resolve();
   private stopping?: Promise<void>;
   private automaticUpdate?: Promise<void>;
@@ -72,7 +74,7 @@ export class BridgeRuntime {
   }
 
   openDesktop(page?: DesktopPage): void {
-    if (!["win32", "darwin"].includes(process.platform)) throw new Error("Native tray and windows are available on Windows and macOS");
+    if (!["win32", "darwin", "linux"].includes(process.platform)) throw new Error("No desktop helper for this platform");
     this.page = page;
   }
 
@@ -82,9 +84,38 @@ export class BridgeRuntime {
     return result;
   }
 
+  /** Avoid device-store reads, agent discovery and registry queries on the tray heartbeat. */
+  private trayPoll() {
+    const page = this.page;
+    this.page = undefined;
+    this.lastTrayPoll = Date.now();
+    const manager = this.bridge?.manager;
+    if (manager) {
+      manager.desktopNotice ??= (sessionId, kind, relevant) => {
+        if (manager.clientCount || Date.now() - this.lastTrayPoll > 6000) return;
+        const message = { permission: "需要你的批准", turn_end: "回合已完成", error: "回合發生錯誤", message: "Agent 有訊息給你" }[kind];
+        this.notices.set(sessionId, { message, relevant, expires: Date.now() + 30_000 });
+        if (this.notices.size > 8) this.notices.delete(this.notices.keys().next().value!);
+      };
+    }
+    // Connected clients handle their own detailed notifications. Never replay
+    // old events on reconnect or after a desktop has been asleep.
+    if (!manager || manager.clientCount) this.notices.clear();
+    let notice;
+    for (const [sessionId, entry] of this.notices) {
+      this.notices.delete(sessionId);
+      if (entry.expires > Date.now() && (!entry.relevant || entry.relevant())) {
+        notice = { sessionId, message: entry.message };
+        break;
+      }
+    }
+    return { state: this.state, port: this.bridge?.port(), clients: manager?.clientCount ?? 0, page, notice };
+  }
+
   async restart(loaded = loadConfig(this.loaded.file)): Promise<void> {
     this.state = "restarting";
     await this.bridge?.stop();
+    this.notices.clear();
     this.bridge = undefined;
     try { this.bridge = await startBridge(loaded, this.options); this.loaded = loaded; this.state = "running"; }
     catch (err) { this.state = "error"; throw err; }
@@ -109,6 +140,7 @@ export class BridgeRuntime {
         return manager.listRuns({ all: true }).runs.map(({ runId, kind, state, updatedAt }) => ({ runId, kind, state, updatedAt }));
       }
       case "poll": { const page = this.page; this.page = undefined; return { ...this.status(), page }; }
+      case "trayPoll": return this.trayPoll();
       case "show": {
         if (request.page !== undefined && !["pair", "settings", "devices", "agents", "updates"].includes(String(request.page))) throw new Error("Unknown desktop page");
         this.openDesktop(request.page as DesktopPage | undefined);
@@ -118,10 +150,17 @@ export class BridgeRuntime {
         if (!this.bridge || this.state !== "running") throw new Error("Bridge is not running");
         return createPairing(this.loaded.home, this.bridge.port(), this.bridge.addresses());
       }
+      case "desktopApp":
       case "app": {
         if (!this.bridge || this.state !== "running") throw new Error("Bridge is not running");
-        if (!this.bridge.webRoot || !fs.existsSync(path.join(this.bridge.webRoot, "index.html"))) throw new Error("Web app not found. Run npm run build:web in bridge, or install a release with its web folder.");
-        return createAppLaunch(this.loaded.home, this.bridge.port(), this.bridge.addresses());
+        if (request.command === "app" && (!this.bridge.webRoot || !fs.existsSync(path.join(this.bridge.webRoot, "index.html")))) throw new Error("Web app not found. Run npm run build:web in bridge, or install a release with its web folder.");
+        const launch = createAppLaunch(this.loaded.home, this.bridge.port(), this.bridge.addresses());
+        if (request.command === "desktopApp" && typeof request.session === "string" && request.session) {
+          const url = new URL(launch.url);
+          url.searchParams.set("session", request.session);
+          launch.url = url.toString();
+        }
+        return launch;
       }
       case "settings": return desktopSettings(loadConfig(this.loaded.file));
       case "installDesktopService": await manageDesktopService(this.loaded.file, "install"); return this.status();

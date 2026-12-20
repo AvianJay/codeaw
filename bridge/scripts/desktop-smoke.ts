@@ -8,7 +8,7 @@ import YAML from "yaml";
 import { loadConfig } from "../src/config.js";
 import { controlAddress } from "../src/desktop/control.js";
 import { BridgeRuntime } from "../src/desktop/runtime.js";
-import { TRAY_SCRIPT } from "../src/desktop/windows-tray.js";
+import { DIALOG_SCRIPT } from "../src/desktop/windows-dialogs.js";
 import { SERVICE_HOST, SERVICE_INSTALL_SCRIPT } from "../src/desktop/windows-service.js";
 import { setLogSilent } from "../src/util/log.js";
 
@@ -27,7 +27,7 @@ fs.writeFileSync(file, YAML.stringify({ listen: { hosts: ["127.0.0.1"], port: 0 
   agents: { claude: { name: "Claude Code", command: "unused" }, codex: { name: "Codex", command: "unused", enabled: false } } }));
 // The packaged tray is exercised from source, so use the extracted release's web assets.
 const webRoot = process.argv[2] ? fileURLToPath(new URL("../dist/bin/web/", import.meta.url)) : undefined;
-const runtime = new BridgeRuntime(loadConfig(file), { webRoot });
+const runtime = new BridgeRuntime(loadConfig(file), { webRoot, autoUpdate: false });
 // Deterministic installer UI fixtures; this smoke never downloads or installs an agent.
 runtime.installer.list = async () => [
   { id: "codex-acp", name: "Codex", version: "1.0.0", description: "ACP adapter for Codex", configured: true, kind: "npx", supported: true, target: "windows-x86_64" },
@@ -57,36 +57,10 @@ try {
   if (app.status !== 200 || !(await app.text()).includes("<title>codeaw</title>")) throw new Error("Desktop smoke bridge did not serve its web app");
   runtime.bridge!.devices.addDeviceWithToken("Test phone", "synthetic-smoke-token");
   const smoke = String.raw`
-    function Start-Process {
-        param([string]$FilePath, [string]$ArgumentList)
-        $script:appExecutable = $FilePath
-        $script:appArguments = $ArgumentList
-    }
     function Capture-Window([string]$Name) {
         $bitmap = [System.Drawing.Bitmap]::new($script:window.Width, $script:window.Height)
         try { $script:window.DrawToBitmap($bitmap, [System.Drawing.Rectangle]::new(0, 0, $bitmap.Width, $bitmap.Height)); $bitmap.Save((Join-Path $OutputDirectory ($Name + '.png'))) }
         finally { $bitmap.Dispose() }
-    }
-    function Capture-Menu {
-        $menu.Show([System.Drawing.Point]::new(20, 20))
-        [System.Windows.Forms.Application]::DoEvents()
-        [System.Threading.Thread]::Sleep(200)
-        $menu.Refresh()
-        $menu.Update()
-        [System.Windows.Forms.Application]::DoEvents()
-        if ($menu.Items[2].Text -ne '開啟 App' -or $menu.Items[3].Text -ne '配對手機…' -or $menu.Items[4].Text -ne '設定…') { throw 'Chinese tray menu labels are corrupted' }
-        $bitmap = [System.Drawing.Bitmap]::new($menu.Width, $menu.Height)
-        try {
-            $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
-            try {
-                $paint = [System.Windows.Forms.PaintEventArgs]::new($graphics, [System.Drawing.Rectangle]::new(0, 0, $bitmap.Width, $bitmap.Height))
-                $flags = [Reflection.BindingFlags]::Instance -bor [Reflection.BindingFlags]::NonPublic
-                $menu.GetType().GetMethod('OnPaintBackground', $flags).Invoke($menu, @($paint)) | Out-Null
-                $menu.GetType().GetMethod('OnPaint', $flags).Invoke($menu, @($paint)) | Out-Null
-            } finally { $graphics.Dispose() }
-            $bitmap.Save((Join-Path $OutputDirectory 'tray-menu.png'))
-        }
-        finally { $bitmap.Dispose(); $menu.Close() }
     }
     $script:step = 0
     $script:smoke = [System.Windows.Forms.Timer]::new()
@@ -94,12 +68,7 @@ try {
     $script:smoke.Add_Tick({
         try {
             switch ($script:step) {
-                0 {
-                    Capture-Menu
-                    $menu.Items[2].PerformClick()
-                    if ($script:appArguments -notmatch '^--app="http://127\.0\.0\.1:\d+/\?pair=&c=[A-Z0-9]+&n=.+"$' -or -not [IO.File]::Exists($script:appExecutable)) { throw 'Open App did not launch Edge with the local pairing URL' }
-                    Show-Pair
-                }
+                0 { if ($script:page -ne '配對手機') { throw 'Initial dialog did not open' } }
                 1 { if (-not $script:qr.Image -or $script:pairCode.Text.Length -ne 9) { throw 'Pair window did not load' }; Capture-Window 'pair'; Show-Settings }
                 2 { if ($script:agents.Items.Count -ne 2 -or $script:folders.Text -ne 'D:\projects') { throw 'Settings window did not load' }; Capture-Window 'settings'; Show-AgentInstaller }
                 3 {
@@ -133,8 +102,8 @@ try {
     $script:smoke.Dispose()
     if ($script:smokeFailed) { exit 1 }
 `;
-  const traySource = process.argv[2] ? fs.readFileSync(path.resolve(process.argv[2]), "utf8").replace(/^\ufeff/, "") : TRAY_SCRIPT;
-  const script = traySource.replace("[string]$LogFile)", "[string]$LogFile, [string]$OutputDirectory)")
+  const dialogSource = process.argv[2] ? fs.readFileSync(path.resolve(process.argv[2]), "utf8").replace(/^\ufeff/, "") : DIALOG_SCRIPT;
+  const script = dialogSource.replace("[string]$LogFile)", "[string]$LogFile, [string]$OutputDirectory)")
     .replace("[System.Windows.Forms.Application]::Run()", () => smoke)
     .replace("function Show-Error($ErrorRecord) {", "function Show-Error($ErrorRecord) { throw $ErrorRecord; #");
   const scriptFile = path.join(home, "smoke.ps1");
@@ -150,11 +119,11 @@ try {
   fs.writeFileSync(check, "param([string]$Installer)\n$errors=$null\n[System.Management.Automation.Language.Parser]::ParseFile($Installer, [ref]$null, [ref]$errors) | Out-Null\nif ($errors.Count) { throw ($errors | Out-String) }\n");
   await run("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", check, "-Installer", installer]);
   await run("powershell.exe", ["-NoProfile", "-STA", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File", scriptFile,
-    "-PipeName", controlAddress(file).replace(/^\\\\\.\\pipe\\/, ""), "-OutputDirectory", output,
+    "-PipeName", controlAddress(file).replace(/^\\\\\.\\pipe\\/, ""), "-Page", "pair", "-OutputDirectory", output,
     "-IconPath", fileURLToPath(new URL("../src/assets/codeaw.ico", import.meta.url))]);
   const detected = loadConfig(file).config.agents.kimi;
   if (detected?.command.toLowerCase() !== path.join(detectionBin, "kimi.exe").toLowerCase() || detected.args.join(" ") !== "acp") throw new Error("Tray detection did not persist the fixture ACP launch command");
-  for (const name of ["tray-menu", "pair", "settings", "agents", "agents-detected", "devices", "updates"]) {
+  for (const name of ["pair", "settings", "agents", "agents-detected", "devices", "updates"]) {
     if (!fs.existsSync(path.join(output, `${name}.png`))) throw new Error(`Missing ${name} screenshot`);
   }
   process.stdout.write(`Desktop windows rendered; service host compiled. Screenshots: ${output}\n`);

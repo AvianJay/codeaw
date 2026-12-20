@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 
 import 'bridge_client.dart';
@@ -8,10 +9,11 @@ import 'bridge_client.dart';
 /// Local notifications while the app is in the background but still connected
 /// (when it is not connected at all, the bridge pushes through ntfy instead).
 class LocalNotifier {
-  LocalNotifier(this.onOpenSession);
+  LocalNotifier(this.onOpenSession, {FlutterLocalNotificationsPlugin? plugin})
+      : _plugin = plugin ?? FlutterLocalNotificationsPlugin();
 
   final void Function(String sessionId) onOpenSession;
-  final _plugin = FlutterLocalNotificationsPlugin();
+  final FlutterLocalNotificationsPlugin _plugin;
   final _lastState = <String, String>{};
   bool _ready = false;
   bool foreground = true;
@@ -33,22 +35,37 @@ class LocalNotifier {
   Future<void> init() async {
     if (kIsWeb) return;
     try {
-      await _plugin.initialize(
+      final initialized = await _plugin.initialize(
         settings: const InitializationSettings(
           android: AndroidInitializationSettings('@mipmap/ic_launcher'),
           iOS: DarwinInitializationSettings(requestAlertPermission: false, requestBadgePermission: false, requestSoundPermission: false),
+          macOS: DarwinInitializationSettings(requestAlertPermission: false, requestBadgePermission: false, requestSoundPermission: false),
+          linux: LinuxInitializationSettings(defaultActionName: '開啟對話'),
+          windows: WindowsInitializationSettings(
+            appName: 'codeaw',
+            appUserModelId: 'tw.codeaw.Desktop',
+            guid: '8f5b7010-9349-4dc9-9427-4ab0dabc1c24',
+          ),
         ),
         onDidReceiveNotificationResponse: (r) {
           final id = r.payload;
-          if (id != null && id.isNotEmpty) onOpenSession(id);
+          if (id != null && id.isNotEmpty) _open(id);
         },
       );
+      if (initialized == false) return;
+      _ready = true;
       final launch = await _plugin.getNotificationAppLaunchDetails();
       final payload = launch?.notificationResponse?.payload;
-      if ((launch?.didNotificationLaunchApp ?? false) && payload != null) onOpenSession(payload);
-      _ready = true;
+      if ((launch?.didNotificationLaunchApp ?? false) && payload != null && payload.isNotEmpty) _open(payload);
     } catch (_) {
-      _ready = false;
+      // Launch details are optional, e.g. on Linux.
+    }
+  }
+
+  void _open(String id) {
+    onOpenSession(id);
+    if (defaultTargetPlatform == TargetPlatform.windows || defaultTargetPlatform == TargetPlatform.macOS) {
+      unawaited(const MethodChannel('tw.codeaw/desktop').invokeMethod<void>('activate').catchError((_) {}));
     }
   }
 
@@ -56,6 +73,7 @@ class LocalNotifier {
     if (kIsWeb) return;
     await _plugin.resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>()?.requestNotificationsPermission();
     await _plugin.resolvePlatformSpecificImplementation<IOSFlutterLocalNotificationsPlugin>()?.requestPermissions(alert: true, badge: true, sound: true);
+    await _plugin.resolvePlatformSpecificImplementation<MacOSFlutterLocalNotificationsPlugin>()?.requestPermissions(alert: true, badge: true, sound: true);
   }
 
   void watch(BridgeClient client, String Function(String agentId) agentName, String? Function(String sessionId) title) {
@@ -115,9 +133,12 @@ class LocalNotifier {
     id: '$sessionId$slot'.hashCode & 0x7fffffff,
     title: title,
     body: body,
-    notificationDetails: const NotificationDetails(android: _channel, iOS: DarwinNotificationDetails()),
+    notificationDetails: const NotificationDetails(
+      android: _channel, iOS: DarwinNotificationDetails(), macOS: DarwinNotificationDetails(),
+      linux: LinuxNotificationDetails(), windows: WindowsNotificationDetails(),
+    ),
     payload: sessionId,
-  );
+  ).catchError((_) { _ready = false; });
 
   void dispose() => unwatch();
 }

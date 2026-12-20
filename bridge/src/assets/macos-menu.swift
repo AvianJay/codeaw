@@ -76,6 +76,9 @@ class MenuDelegate: NSObject, NSApplicationDelegate {
     var agentChecks: [(String, NSButton)] = []
     var settings: [String: Any] = [:]
     var timer: Timer?
+    let clientPath = argument("--client")
+    var clientProcess: Process?
+    var openingClient = false
 
     init(socketPath: String, readyFile: String) { self.socketPath = socketPath; self.readyFile = readyFile }
 
@@ -103,7 +106,8 @@ class MenuDelegate: NSObject, NSApplicationDelegate {
         statusLine = NSMenuItem(title: "Bridge 啟動中…", action: nil, keyEquivalent: "")
         menu.addItem(statusLine)
         menu.addItem(.separator())
-        addMenu(menu, "開啟 App", #selector(openApp))
+        if clientPath != nil { addMenu(menu, "開啟 App", #selector(openApp)) }
+        addMenu(menu, "開啟網頁版", #selector(openWeb))
         addMenu(menu, "配對手機…", #selector(showPair))
         addMenu(menu, "安裝 ACP agent…", #selector(showAgents))
         addMenu(menu, "設定…", #selector(showSettings))
@@ -132,11 +136,15 @@ class MenuDelegate: NSObject, NSApplicationDelegate {
         polling = true
         DispatchQueue.global(qos: .utility).async {
             do {
-                let result = try control(self.socketPath, ["command": "poll"]) as? [String: Any] ?? [:]
+                let result = try control(self.socketPath, ["command": "trayPoll"]) as? [String: Any] ?? [:]
                 DispatchQueue.main.async {
                     self.polling = false
                     self.failures = 0
                     self.statusLine.title = "Bridge \(result["state"] ?? "running") · \(result["clients"] ?? 0) 連線"
+                    if let notice = result["notice"] as? [String: Any], let message = notice["message"] as? String {
+                        self.statusItem.button?.title = " •"
+                        self.statusItem.button?.toolTip = "codeaw · \(message)"
+                    }
                     if let next = result["page"] as? String { self.showPage(next) }
                     if self.page == "agents", self.window?.isVisible == true { self.refreshInstaller() }
                     if self.page == "updates", self.window?.isVisible == true { self.refreshUpdater() }
@@ -212,6 +220,52 @@ class MenuDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc func openApp() {
+        guard let path = clientPath, !openingClient else { return }
+        statusItem.button?.title = ""
+        statusItem.button?.toolTip = "codeaw"
+        if let process = clientProcess, process.isRunning {
+            let app = NSRunningApplication(processIdentifier: process.processIdentifier)
+            app?.unhide()
+            app?.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+            return
+        }
+        openingClient = true
+        let socket = socketPath
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                let launch = try control(socket, ["command": "desktopApp"]) as? [String: Any]
+                guard let url = launch?["url"] as? String, url.utf8.count <= 4096 else {
+                    throw ControlError.message("Invalid launch response")
+                }
+                let process = Process()
+                let pipe = Pipe()
+                process.executableURL = URL(fileURLWithPath: path)
+                var environment = ProcessInfo.processInfo.environment
+                environment["CODEAW_DESKTOP_STDIN"] = "1"
+                process.environment = environment
+                process.standardInput = pipe
+                process.standardOutput = FileHandle.nullDevice
+                process.standardError = FileHandle.nullDevice
+                // Fill the pipe while we still own both ends. No URL in argv.
+                try pipe.fileHandleForWriting.write(contentsOf: Data(url.utf8))
+                try pipe.fileHandleForWriting.close()
+                try process.run()
+                DispatchQueue.main.async {
+                    self.clientProcess = process
+                    self.openingClient = false
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self.openingClient = false
+                    self.showError("無法啟動桌面 App，請檢查安裝或選擇「開啟網頁版」。")
+                }
+            }
+        }
+    }
+
+    @objc func openWeb() {
+        statusItem.button?.title = ""
+        statusItem.button?.toolTip = "codeaw"
         request("app") { result in
             if let value = (result as? [String: Any])?["url"] as? String, let url = URL(string: value) { NSWorkspace.shared.open(url) }
         }
@@ -419,7 +473,10 @@ class MenuDelegate: NSObject, NSApplicationDelegate {
         request("restart") { _ in self.poll() }
     }
 
-    @objc func quitBridge() { request("stop") { _ in NSApp.terminate(nil) } }
+    @objc func quitBridge() {
+        guard confirm("停止 Bridge？正在執行的回合將中止。") else { return }
+        request("stop") { _ in NSApp.terminate(nil) }
+    }
 }
 
 if let preview = argument("--icon-preview") {

@@ -4,29 +4,31 @@ import crypto from "node:crypto";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { controlAddress, runningStatus } from "./control.js";
-import { TRAY_SCRIPT } from "./windows-tray.js";
+import { DIALOG_SCRIPT } from "./windows-dialogs.js";
 import { desktopEnvironment } from "../util/environment.js";
-import { launchWindowsProcess } from "./windows-launcher.js";
+import { writeFileAtomic } from "../util/paths.js";
+import { launchWindowsProcess, windowsLauncher } from "./windows-launcher.js";
 
 /** Launch in the caller's interactive session, including when the bridge runs in SCM Session 0. */
 export async function launchDesktop(file: string): Promise<void> {
-  if (process.platform === "darwin") { await launchMacDesktop(file); return; }
-  if (process.platform !== "win32") throw new Error("Native tray and windows are currently available on Windows");
+  if (process.platform === "darwin" || process.platform === "linux") return launchUnixDesktop(file);
+  if (process.platform !== "win32") throw new Error("No desktop helper for this platform");
   const directory = path.join(path.dirname(file), "runtime");
   fs.mkdirSync(directory, { recursive: true });
-  const script = path.join(directory, "tray.ps1");
-  fs.writeFileSync(script, "\ufeff" + TRAY_SCRIPT, "utf8");
+  const script = path.join(directory, "dialogs.ps1");
+  writeFileAtomic(script, "\ufeff" + DIALOG_SCRIPT);
   const logFile = path.join(path.dirname(file), "desktop.log");
   const readyFile = path.join(directory, `tray-ready-${crypto.randomUUID()}.json`);
   // Standalone builds carry the icon in their PE resources; Node builds ship the ICO asset.
   const invocation = bridgeInvocation();
   const iconPath = invocation.args.length ? fileURLToPath(new URL("../assets/codeaw.ico", import.meta.url)) : invocation.executable;
-  const powershell = path.join(process.env.SystemRoot ?? process.env.WINDIR ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-  const args = ["-NoProfile", "-NonInteractive", "-STA", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass",
-    "-File", script, "-PipeName", controlAddress(file).replace(/^\\\\\.\\pipe\\/, ""), "-ReadyFile", readyFile,
-    "-IconPath", iconPath];
+  const tray = path.join(path.dirname(windowsLauncher()), "codeaw-tray.exe");
+  const client = invocation.args.length
+    ? path.resolve(fileURLToPath(new URL("../../../app/build/windows/", import.meta.url)), process.arch, "runner/Release/codeaw.exe")
+    : path.join(path.dirname(invocation.executable), "client/codeaw.exe");
+  const args = [controlAddress(file).replace(/^\\\\\.\\pipe\\/, ""), readyFile, iconPath, script, client];
   try {
-    const pid = await launchWindowsProcess(powershell, args, directory, logFile);
+    const pid = await launchWindowsProcess(tray, args, directory, logFile);
     for (let attempt = 0; attempt < 100; attempt++) {
       if (fs.existsSync(readyFile)) return;
       try { process.kill(pid, 0); }
@@ -37,12 +39,18 @@ export async function launchDesktop(file: string): Promise<void> {
   } finally { fs.rmSync(readyFile, { force: true }); }
 }
 
-async function launchMacDesktop(file: string): Promise<void> {
-  const candidates = [path.join(path.dirname(process.execPath), "codeaw-menu"),
-    fileURLToPath(new URL("../assets/codeaw-menu", import.meta.url)),
-    fileURLToPath(new URL("../../dist/assets/codeaw-menu", import.meta.url))];
-  const executable = candidates.find((candidate) => fs.existsSync(candidate));
-  if (!executable) throw new Error("macOS menu bar helper not found. Install a macOS release or run npm run build:macos in bridge.");
+async function launchUnixDesktop(file: string): Promise<void> {
+  const linux = process.platform === "linux";
+  const name = linux ? "codeaw-menu.py" : "codeaw-menu";
+  const candidates = [path.join(path.dirname(process.execPath), name),
+    fileURLToPath(new URL(`../assets/${name}`, import.meta.url)),
+    fileURLToPath(new URL(`../../dist/assets/${name}`, import.meta.url))];
+  const helper = candidates.find((candidate) => fs.existsSync(candidate));
+  if (!helper) throw new Error(`Missing ${name}. Install a complete desktop release.`);
+  const executable = linux ? "/usr/bin/python3" : helper;
+  const args = linux ? ["-I", helper] : [];
+  const client = path.join(path.dirname(helper), linux ? "client/codeaw" : "client/codeaw.app/Contents/MacOS/codeaw");
+  if (fs.existsSync(client)) args.push("--client", client);
   const directory = path.join(path.dirname(file), "runtime");
   fs.mkdirSync(directory, { recursive: true });
   const readyFile = path.join(directory, `tray-ready-${crypto.randomUUID()}.json`);
@@ -50,7 +58,7 @@ async function launchMacDesktop(file: string): Promise<void> {
   const log = fs.openSync(logFile, "a", 0o600);
   let exited = false;
   try {
-    const child = spawn(executable, ["--socket", controlAddress(file), "--ready", readyFile], {
+    const child = spawn(executable, [...args, "--socket", controlAddress(file), "--ready", readyFile], {
       detached: true, stdio: ["ignore", log, log], env: desktopEnvironment(),
     });
     child.once("error", () => { exited = true; });
@@ -61,7 +69,8 @@ async function launchMacDesktop(file: string): Promise<void> {
       if (exited) break;
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
-    throw new Error(`Cannot start the macOS menu bar. See ${logFile}`);
+    const reason = linux ? "Linux menu requires Python 3, PyGObject, GTK 3 and a graphical session." : "Cannot start the macOS menu bar.";
+    throw new Error(`${reason} See ${logFile}`);
   } finally { fs.closeSync(log); fs.rmSync(readyFile, { force: true }); }
 }
 

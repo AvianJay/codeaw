@@ -112,7 +112,7 @@ export function bridgeInstallation(): string | undefined {
   const invocation = bridgeInvocation();
   if (invocation.args.length) return;
   const directory = path.dirname(invocation.executable);
-  if (fs.existsSync(path.join(directory, "uninstall.exe")) && fs.existsSync(path.join(directory, "launch.ps1"))) return directory;
+  if (fs.existsSync(path.join(directory, "uninstall.exe")) && fs.existsSync(path.join(directory, "codeaw-launcher.exe"))) return directory;
 }
 
 export class BridgeUpdater {

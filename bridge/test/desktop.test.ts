@@ -208,6 +208,39 @@ describe("desktop runtime", () => {
     expect(fs.existsSync(path.join(path.dirname(file), "pairing.json"))).toBe(false);
   });
 
+  it("launches the native client without web assets and keeps notification navigation local", async () => {
+    const file = configFile();
+    const runtime = await start(file, { webRoot: path.join(path.dirname(file), "missing") });
+    const session = "fake:a&u=other";
+    const { url } = await requestControl(file, { command: "desktopApp", session });
+    const target = new URL(url);
+    expect(target.origin).toBe(`http://127.0.0.1:${runtime.bridge!.port()}`);
+    expect(target.searchParams.get("session")).toBe(session);
+    expect(target.searchParams.has("u")).toBe(false);
+    expect(runtime.bridge!.devices.isPairingCodePending(target.searchParams.get("c")!)).toBe(true);
+  });
+
+  it("delivers compact one-shot tray events, not files, agent settings or stale prompts", async () => {
+    const runtime = await start();
+    const poll = () => requestControl(runtime.loaded.file, { command: "trayPoll" });
+    runtime.openDesktop("settings");
+    const list = vi.spyOn(runtime.bridge!.devices, "list");
+    expect(await poll()).toEqual({ state: "running", clients: 0, port: runtime.bridge!.port(), page: "settings" });
+    expect(list).not.toHaveBeenCalled();
+    const manager = runtime.bridge!.manager;
+    manager.desktopNotice!("old", "permission", () => false);
+    manager.desktopNotice!("fake:1", "turn_end");
+    manager.desktopNotice!("fake:1", "error");
+    const reply = await poll();
+    expect(reply.page).toBeUndefined();
+    expect(reply.notice).toEqual({ sessionId: "fake:1", message: "回合發生錯誤" });
+    expect((await poll()).notice).toBeUndefined();
+    const clients = vi.spyOn(manager, "clientCount", "get").mockReturnValue(1);
+    manager.desktopNotice!("fake:2", "message");
+    clients.mockRestore();
+    expect((await poll()).notice).toBeUndefined();
+  });
+
   it("uses loopback for wildcard and IPv6 listeners and rejects remote-only listeners", () => {
     const home = path.dirname(configFile());
     expect(new URL(createAppLaunch(home, 7860, ["100.64.0.10:7860", "0.0.0.0:7860"]).url).host).toBe("127.0.0.1:7860");
@@ -409,5 +442,7 @@ describe("service launch arguments", () => {
     expect(startup).toContain('"C:\\app space\\codeaw-launcher.exe" "--launch"');
     expect(startup).toContain('"C:\\node space\\node.exe" "C:\\index.js" "tray" "--config" "C:\\a\'b space\\config.yaml"');
     expect(startup).not.toMatch(/powershell|EncodedCommand/);
+    const installed = loginCommand("C:\\state\\config.yaml", { executable: "C:\\app\\codeaw-bridge.exe", args: [] }, "C:\\app\\codeaw-launcher.exe");
+    expect(installed).toBe('"C:\\app\\codeaw-launcher.exe" "--open" "tray" "--config" "C:\\state\\config.yaml"');
   });
 });

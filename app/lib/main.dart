@@ -25,13 +25,17 @@ import 'ui/remote_desktop/remote_desktop_page.dart';
 import 'ui/usage/cpa_usage_page.dart';
 import 'ui/workspace/workspace_shell.dart';
 import 'util/browser_location.dart';
+import 'util/desktop_launch_stub.dart'
+    if (dart.library.io) 'util/desktop_launch_io.dart';
 
 String sessionRoute(String id) => '/session?id=${Uri.encodeQueryComponent(id)}';
 
-void main() {
+Future<void> main([List<String> args = const []]) async {
   WidgetsFlutterBinding.ensureInitialized();
-  final launchPairing = kIsWeb ? PairingLink.fromBrowserUri(Uri.base) : null;
-  if (launchPairing != null) clearBrowserPairing();
+  final launchPairing = kIsWeb
+      ? PairingLink.fromBrowserUri(Uri.base)
+      : PairingLink.fromDesktopArgs(await desktopLaunchArgs(args));
+  if (kIsWeb && launchPairing != null) clearBrowserPairing();
   late final GoRouter router;
   late final AppState state;
   state = AppState(

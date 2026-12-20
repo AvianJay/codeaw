@@ -13,7 +13,7 @@ const { values } = parseArgs({ options: {
 } });
 if (!["x64", "arm64"].includes(values.arch)) throw new Error("macOS architecture must be x64 or arm64");
 const bin = path.resolve(root, values["bin-dir"]);
-for (const file of ["codeaw-bridge", "codeaw-menu", "web/index.html"]) {
+for (const file of ["codeaw-bridge", "codeaw-menu", "web/index.html", "client/codeaw.app/Contents/MacOS/codeaw"]) {
   if (!fs.existsSync(path.join(bin, file))) throw new Error(`Missing ${file}. Build the standalone bridge, menu bar and web app first.`);
 }
 const output = path.resolve(root, values["out-dir"]);
@@ -31,7 +31,10 @@ try {
   fs.mkdirSync(path.join(contents, "MacOS"), { recursive: true });
   const resources = path.join(contents, "Resources");
   fs.mkdirSync(resources);
-  for (const file of ["codeaw-bridge", "codeaw-menu", "web"]) fs.cpSync(path.join(bin, file), path.join(resources, file), { recursive: true });
+  for (const file of ["codeaw-bridge", "codeaw-menu", "web", "client"]) {
+    fs.cpSync(path.join(bin, file), path.join(resources, file), { recursive: true, verbatimSymlinks: true });
+  }
+  run("codesign", ["--verify", "--deep", path.join(resources, "client/codeaw.app")]);
   fs.copyFileSync(path.join(root, "../LICENSE"), path.join(resources, "LICENSE"));
   fs.writeFileSync(path.join(contents, "MacOS/codeaw"), '#!/bin/sh\nset -eu\nresources=$(CDPATH= cd -- "$(dirname -- "$0")/../Resources" && pwd)\nexec "$resources/codeaw-bridge" tray "$@"\n', { mode: 0o755 });
   fs.writeFileSync(path.join(contents, "Info.plist"), `<?xml version="1.0" encoding="UTF-8"?>
@@ -52,7 +55,7 @@ try {
   fs.writeFileSync(path.join(stage, "安裝說明.txt"), "將 codeaw.app 拖到 Applications，然後開啟 App；選單列會出現 codeaw。\n首次開啟未公證版本時，請到「系統設定 → 隱私權與安全性」允許開啟。\n使用選單列「安裝 ACP agent…」安裝 Claude 或 Codex；安裝完成後重新啟動 Bridge。\n設定與配對資料保留在 ~/.codeaw。\n");
   for (const file of ["codeaw-bridge", "codeaw-menu"]) run("codesign", ["--force", "--sign", "-", path.join(resources, file)]);
   run("codesign", ["--force", "--sign", "-", path.join(stage, "codeaw.app")]);
-  fs.cpSync(path.join(stage, "codeaw.app"), path.join(output, "codeaw.app"), { recursive: true });
+  fs.cpSync(path.join(stage, "codeaw.app"), path.join(output, "codeaw.app"), { recursive: true, verbatimSymlinks: true });
   const disk = path.join(output, `codeaw-bridge-macos-${values.arch}-setup.dmg`);
   await createMacosDmg(stage, disk);
   run("hdiutil", ["verify", disk]);

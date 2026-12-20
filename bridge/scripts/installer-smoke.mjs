@@ -45,7 +45,7 @@ async function uninstall() {
 try {
   installed = true;
   await setup();
-  for (const file of ["codeaw-bridge.exe", "codeaw-launcher.exe", "launch.ps1", "uninstall.exe", "LICENSE", "README.md"]) {
+  for (const file of ["codeaw-bridge.exe", "codeaw-launcher.exe", "codeaw-tray.exe", "client/codeaw.exe", "client/flutter_local_notifications_windows.dll", "uninstall.exe", "LICENSE", "README.md"]) {
     if (!fs.existsSync(path.join(destination, file))) throw new Error(`Installer did not copy ${file}`);
   }
   const hasWeb = fs.existsSync(path.resolve("dist/bin/web/index.html"));
@@ -53,9 +53,16 @@ try {
   for (const file of ["codeaw bridge.lnk", "Pair phone.lnk", "Settings.lnk", "Uninstall.lnk"]) {
     if (!fs.existsSync(path.join(menu, file))) throw new Error(`Installer did not create ${file}`);
   }
+  if (fs.existsSync(path.join(destination, "launch.ps1"))) throw new Error("Legacy launcher installed");
+  for (const [shortcut, page] of [["codeaw bridge", "tray"], ["Pair phone", "pair"], ["Settings", "settings"]]) {
+    const link = path.join(menu, shortcut + ".lnk").replaceAll("'", "''");
+    const target = await powershell(`$s = (New-Object -ComObject WScript.Shell).CreateShortcut('${link}'); $s.TargetPath + ' ' + $s.Arguments`);
+    if (target !== `${path.join(destination, "codeaw-launcher.exe")} --open ${page}`) throw new Error(`Wrong shortcut for ${shortcut}`);
+  }
   if (!await registryPresent()) throw new Error("Installer did not register the app");
   if (!(await cli("status")).includes("stopped")) throw new Error("Silent install unexpectedly launched the bridge");
-  await cli("start", "--background");
+  fs.writeFileSync(path.join(state, "devices.json"), JSON.stringify([{ id: "d_installer", name: "Test", tokenHash: "0".repeat(64), createdAt: new Date().toISOString() }]));
+  await exec(path.join(destination, "codeaw-launcher.exe"), ["--open", "tray"], { env, windowsHide: true, timeout: 25_000 });
   if (!(await cli("status")).includes("running")) throw new Error("Installed bridge did not start");
   if (hasWeb) {
     const port = (await cli("status")).match(/127\.0\.0\.1:(\d+)/)?.[1];
@@ -71,6 +78,7 @@ try {
   await cli("start", "--background");
   await uninstall();
   installed = false;
+  if (fs.existsSync(path.join(destination, "client"))) throw new Error("Uninstall left desktop app assets");
   if (hasWeb && fs.existsSync(path.join(destination, "web"))) throw new Error("Uninstall left web app assets");
   if (!fs.existsSync(path.join(destination, "keep-me.txt"))) throw new Error("Uninstall removed a user file");
   if (fs.existsSync(menu)) throw new Error("Uninstall left Start Menu shortcuts");

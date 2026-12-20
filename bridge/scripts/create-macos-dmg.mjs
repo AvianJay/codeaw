@@ -5,7 +5,7 @@ export async function createMacosDmg(stage, disk, {
   spawn = spawnSync, wait = setTimeout, report = (message) => process.stderr.write(message),
 } = {}) {
   for (let attempt = 1; attempt <= 3; attempt++) {
-    const result = spawn("hdiutil", ["create", "-ov", "-size", "512m", "-fs", "HFS+", "-format", "UDZO", "-volname", "codeaw", "-srcfolder", stage, disk], {
+    const result = spawn("hdiutil", ["create", "-ov", "-size", "1g", "-fs", "HFS+", "-format", "UDZO", "-volname", "codeaw", "-srcfolder", stage, disk], {
       stdio: ["ignore", "inherit", "pipe"], encoding: "utf8",
     });
     if (result.error) throw result.error;

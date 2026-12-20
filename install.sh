@@ -177,6 +177,7 @@ main() {
     if [ "$system" = Darwin ]; then
         printf '\nStart the menu bar and optionally enable login startup:\n  %s tray\n  %s autostart install\n' "$(quote "$link")" "$(quote "$link")"
     else
+        printf '\nOptional Linux desktop menu (Python 3 + PyGObject + GTK 3):\n  %s tray\n' "$(quote "$link")"
         printf '\nOptional systemd user service:\n  %s service install\n  %s service start\n' "$(quote "$link")" "$(quote "$link")"
     fi
     printf '\nTailscale and your chosen ACP agents must be installed separately.\n'

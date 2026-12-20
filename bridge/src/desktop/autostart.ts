@@ -15,6 +15,10 @@ const exec = promisify(execFile);
 const RUN_KEY = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 
 export function loginCommand(file: string, invocation = bridgeInvocation(), launcher = windowsLauncher()): string {
+  // Keep the installed Run entry short; don't repeat the state and install paths.
+  if (!invocation.args.length && path.win32.basename(invocation.executable).toLowerCase() === "codeaw-bridge.exe") {
+    return [launcher, "--open", "tray", "--config", file].map(quoteWindowsArgument).join(" ");
+  }
   const args = [...invocation.args, "tray", "--config", file];
   return [launcher, "--launch", path.dirname(file), path.join(path.dirname(file), "desktop-launch.log"), invocation.executable, ...args]
     .map(quoteWindowsArgument).join(" ");

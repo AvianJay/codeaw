@@ -71,8 +71,8 @@ try {
  if ($before -notmatch 'PID (\d+)') { throw "Isolated bridge failed to start: $before" }
  $bridgePid = [int]$Matches[1]
  $member = [CodeawJobProbe]::Member($bridgePid)
-$pattern = [Regex]::Escape((Join-Path (Split-Path -Parent $Config) "runtime/tray.ps1"))
-$trays = @(Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" | Where-Object { $_.CommandLine -match $pattern })
+$pattern = [Regex]::Escape((Join-Path (Split-Path -Parent $Config) "runtime/dialogs.ps1"))
+$trays = @(Get-CimInstance Win32_Process -Filter "Name = 'codeaw-tray.exe'" | Where-Object { $_.CommandLine -match $pattern })
 if ($trays.Count -ne 1) { throw "Expected one isolated tray" }
 $trayMember = [CodeawJobProbe]::Member([int]$trays[0].ProcessId)
  [CodeawJobProbe]::Stop()

@@ -8,6 +8,10 @@ import '../../data/host.dart';
 import '../common/adaptive.dart';
 import '../common/app_theme.dart';
 
+bool get _desktop => !kIsWeb && const {
+  TargetPlatform.windows, TargetPlatform.linux, TargetPlatform.macOS,
+}.contains(defaultTargetPlatform);
+
 class PairPage extends StatefulWidget {
   const PairPage({super.key, this.autoPair = false});
   final bool autoPair;
@@ -22,6 +26,8 @@ class _PairPageState extends State<PairPage> {
   final _name = TextEditingController(
     text: kIsWeb
         ? '瀏覽器'
+        : _desktop
+        ? '桌面 App'
         : defaultTargetPlatform == TargetPlatform.iOS
         ? 'iPhone / iPad'
         : 'Android 手機',
@@ -68,7 +74,7 @@ class _PairPageState extends State<PairPage> {
     final urls = kIsWeb ? [bridgeWebSocketUrl(Uri.base.origin)] : link.urls;
     _url.text = urls.first;
     _code.text = link.code;
-    _pending = PairingLink(urls, link.code, link.hostName);
+    _pending = PairingLink(urls, link.code, link.hostName, openSession: link.openSession);
   }
 
   PairingLink? _pending;
@@ -124,7 +130,8 @@ class _PairPageState extends State<PairPage> {
       final host = await pairWithBridge(link, _name.text.trim().isEmpty ? 'codeaw 裝置' : _name.text.trim(), existingHost: existing);
       await state.setHost(host);
       await state.notifier.requestPermission();
-      router.go('/');
+      final session = widget.autoPair ? pending?.openSession : null;
+      router.go(session != null && session.isNotEmpty ? state.routeForSession(session) : '/');
     } catch (e) {
       if (mounted) setState(() => _error = '$e');
     } finally {
@@ -165,26 +172,28 @@ class _PairPageState extends State<PairPage> {
             child: const SelectableText('codeaw-bridge pair', style: TextStyle(fontFamily: 'monospace')),
           ),
           const SizedBox(height: 8),
-          Text(kIsWeb ? '這台裝置需先連上 Tailscale，再輸入電腦上的配對碼或掃描 QR code。' : '手機需先開啟 Tailscale，再掃描終端機上的 QR code。', style: TextStyle(color: scheme.outline)),
+          Text(_desktop ? '輸入 bridge 網址與配對碼，或從本機系統匣選擇「開啟 App」。' : kIsWeb ? '這台裝置需先連上 Tailscale，再輸入電腦上的配對碼或掃描 QR code。' : '手機需先開啟 Tailscale，再掃描終端機上的 QR code。', style: TextStyle(color: scheme.outline)),
           if (!_secureBrowser)
             Padding(
               padding: const EdgeInsets.only(top: 12),
               child: Text('請在電腦執行 tailscale serve --bg 7860，再用顯示的 HTTPS 網址開啟。瀏覽器需要 HTTPS 才能儲存配對及使用相機。', style: TextStyle(color: scheme.error)),
             ),
           const SizedBox(height: 20),
-          FilledButton.icon(
-            onPressed: _busy || !_secureBrowser ? null : _scan,
-            icon: const Icon(Icons.qr_code_scanner_rounded),
-            label: const Text('掃描 QR code'),
-            style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(52)),
-          ),
-          const SizedBox(height: 28),
-          Row(children: [
-            const Expanded(child: Divider()),
-            Padding(padding: const EdgeInsets.symmetric(horizontal: 12), child: Text('或手動輸入', style: TextStyle(color: scheme.outline))),
-            const Expanded(child: Divider()),
-          ]),
-          const SizedBox(height: 16),
+          if (!_desktop) ...[
+            FilledButton.icon(
+              onPressed: _busy || !_secureBrowser ? null : _scan,
+              icon: const Icon(Icons.qr_code_scanner_rounded),
+              label: const Text('掃描 QR code'),
+              style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(52)),
+            ),
+            const SizedBox(height: 28),
+            Row(children: [
+              const Expanded(child: Divider()),
+              Padding(padding: const EdgeInsets.symmetric(horizontal: 12), child: Text('或手動輸入', style: TextStyle(color: scheme.outline))),
+              const Expanded(child: Divider()),
+            ]),
+            const SizedBox(height: 16),
+          ],
           TextField(
             controller: _url,
             keyboardType: TextInputType.url,
