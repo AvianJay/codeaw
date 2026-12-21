@@ -71,7 +71,7 @@ class PortraitDraft implements AvatarDraft {
 }
 
 const _styles = <String, (String, String)>{
-  '暖心貓咪': ('喵喵', '一隻溫暖、貼心又有點愛撒嬌的貓咪助理。說話簡短自然，像朋友傳訊息，偶爾用「喵」結尾，但做事認真可靠。'),
+  defaultCompanionName: (defaultCompanionName, orchestratorPersonality),
   '程式搭檔': ('阿碼', '像一起寫程式的搭檔。先說結論，再給可重現的步驟；分清實測和推測，發現矛盾就直接指出。'),
   '創意夥伴': ('小光', '像好奇又有想像力的創作夥伴。用具體畫面舉例，提出不同方向，最後說明你最喜歡哪一個及理由。'),
 };
@@ -82,6 +82,8 @@ class PortraitEditor extends StatefulWidget {
     required this.api,
     required this.name,
     required this.personality,
+    required this.personaPreset,
+    required this.onPresetChanged,
     required this.petId,
     required this.draft,
     required this.onChanged,
@@ -90,6 +92,8 @@ class PortraitEditor extends StatefulWidget {
   final CompanionApi api;
   final TextEditingController name;
   final TextEditingController personality;
+  final String? personaPreset;
+  final ValueChanged<String?> onPresetChanged;
   final String? petId;
   final AvatarDraft? draft;
   final void Function(String? petId, AvatarDraft? draft) onChanged;
@@ -100,12 +104,13 @@ class PortraitEditor extends StatefulWidget {
 
 class _PortraitEditorState extends State<PortraitEditor> {
   bool _picking = false;
-  (String, String)? _original;
+  (String, String, String?)? _original;
 
-  void _preset((String, String) preset) {
-    _original ??= (widget.name.text, widget.personality.text);
+  void _preset((String, String, String?) preset) {
+    _original ??= (widget.name.text, widget.personality.text, widget.personaPreset);
     widget.name.text = preset.$1;
     widget.personality.text = preset.$2;
+    widget.onPresetChanged(preset.$3);
     setState(() {});
   }
 
@@ -259,7 +264,9 @@ class _PortraitEditorState extends State<PortraitEditor> {
           runSpacing: 4,
           children: [
             for (final style in _styles.entries)
-              ActionChip(label: Text(style.key), onPressed: () => _preset(style.value)),
+              ActionChip(label: Text(style.key), onPressed: () => _preset((
+                style.value.$1, style.value.$2, style.key == defaultCompanionName ? orchestratorPreset : null,
+              ))),
             if (_original case final previous?)
               ActionChip(
                 avatar: const Icon(Icons.undo_rounded, size: 18),
@@ -289,10 +296,10 @@ class _PortraitEditorState extends State<PortraitEditor> {
               child: DropdownButtonFormField<String>(
                 key: ValueKey(draft ?? id ?? ''),
                 isExpanded: true,
-                initialValue: draft != null ? ':draft' : id ?? ':cat',
+                initialValue: draft != null ? ':draft' : id ?? ':default',
                 decoration: const InputDecoration(labelText: '夥伴頭像'),
                 items: [
-                  const DropdownMenuItem(value: ':cat', child: Text('預設貓咪')),
+                  const DropdownMenuItem(value: ':default', child: Text('預設頭像')),
                   if (draft != null)
                     DropdownMenuItem(value: ':draft', child: Text(draft is AnimationDraft ? '新動畫（待儲存）' : '新頭像（待儲存）')),
                   if (savedAnimation && !pets.any((p) => p.id == savedId))
@@ -309,7 +316,7 @@ class _PortraitEditorState extends State<PortraitEditor> {
                 onChanged: _picking
                     ? null
                     : (v) {
-                        if (v != null && v != ':draft') widget.onChanged(v == ':cat' ? null : v, null);
+                        if (v != null && v != ':draft') widget.onChanged(v == ':default' ? null : v, null);
                       },
               ),
             ),

@@ -292,7 +292,7 @@ void main() {
     expect(find.text('匯出原動畫'), findsOneWidget);
     await tester.tap(find.text('已儲存的動態頭像'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('預設貓咪').last);
+    await tester.tap(find.text('預設頭像').last);
     await tester.pumpAndSettle();
     await _save(tester);
     expect(find.text('先匯出'), findsOneWidget);
@@ -338,10 +338,10 @@ void main() {
     await tester.tap(find.widgetWithText(ActionChip, '復原'));
     await tester.pumpAndSettle();
     expect(find.text('喵喵'), findsOneWidget);
-    await tester.tap(find.text('預設貓咪'));
+    await tester.tap(find.text('預設頭像'));
     await tester.pumpAndSettle();
     expect(find.text('Miu Meo').hitTestable(), findsOneWidget);
-    await tester.tap(find.text('預設貓咪').last);
+    await tester.tap(find.text('預設頭像').last);
     await tester.pumpAndSettle();
     await tester.tap(find.text('程式搭檔'));
     await tester.pumpAndSettle();

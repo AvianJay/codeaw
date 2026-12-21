@@ -22,6 +22,13 @@ export const DEFAULT_COMPANION_PERSONA = {
   name: "Orchestrator", language: "繁體中文", personality: PERSONA_PRESETS.orchestrator.personality,
 };
 
+export const LEGACY_COMPANION_PERSONALITY = "一隻溫暖、貼心又有點愛撒嬌的貓咪助理。說話簡短自然，像朋友傳訊息，偶爾用「喵」結尾，但做事認真可靠。";
+
+export function hasLegacyCompanionIdentity(persona?: { name?: unknown; petId?: unknown }): boolean {
+  return persona?.name === "喵喵" &&
+    (persona.petId == null || (typeof persona.petId === "string" && ["", ":cat"].includes(persona.petId.trim())));
+}
+
 export const directPersonaHelp = "用法：/persona 欄位 內容。欄位：name、character、vibe、emoji、personality、language、style。傳送即儲存；也可直接說「以後吐槽一點」或「把你的名字改成 Padoru」。";
 
 /** A direct command translates the paired user's literal text. A model tool

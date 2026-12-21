@@ -3,13 +3,14 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { CompanionSchema } from "../src/config.js";
+import { CompanionSchema, loadConfig } from "../src/config.js";
 import { compactionInput } from "../src/companion/context.js";
 import { MemoryStore } from "../src/companion/memory.js";
 import { CompanionOrchestratorHost } from "../src/companion/orchestrator-host.js";
 import { orchestratorTools } from "../src/companion/orchestrator-tools.js";
 import { OrchestratorStore } from "../src/companion/orchestrator.js";
 import { PERSONA_PRESETS } from "../src/companion/persona.js";
+import { CompanionService } from "../src/companion/service.js";
 import { compactionPrompt, systemPrompt } from "../src/companion/prompt.js";
 import { descriptorForAction, toolRegistry } from "../src/companion/registry.js";
 import { builtinTools, type ToolContext } from "../src/companion/tools.js";
@@ -33,6 +34,42 @@ beforeEach(() => {
 });
 
 afterEach(() => { fs.rmSync(root, { recursive: true, force: true }); });
+
+describe("companion defaults", () => {
+  it.each([undefined, "", ":cat"])("loads and saves the legacy default with pet %s", async petId => {
+    const file = path.join(root, "config.yaml");
+    fs.writeFileSync(file, JSON.stringify({ agents: {}, companion: { persona: {
+      name: "喵喵", petId,
+      personality: "一隻溫暖、貼心又有點愛撒嬌的貓咪助理。說話簡短自然，像朋友傳訊息，偶爾用「喵」結尾，但做事認真可靠。",
+    } } }));
+    const service = new CompanionService(loadConfig(file));
+    try {
+      const info = service.info();
+      expect(info).toMatchObject({
+        personaPreset: "orchestrator",
+        persona: { name: "Orchestrator", ...PERSONA_PRESETS.orchestrator },
+      });
+      expect(info.persona.petId).toBeUndefined();
+      expect(service.configure({
+        personaRevision: info.personaRevision, persona: { name: "My Bot" },
+        orchestratorMode: false, autoApproveMemory: false,
+      })).toMatchObject({
+        orchestratorMode: false, autoApproveMemory: false, personaPreset: "orchestrator",
+        persona: { name: "My Bot", ...PERSONA_PRESETS.orchestrator },
+      });
+      expect(fs.readFileSync(file, "utf8")).not.toContain("喵喵");
+    } finally { await service.stop(); }
+  });
+
+  it("preserves custom names, portraits and persona fields", () => {
+    for (const persona of [{ name: "Ray's bot" }, { name: "喵喵", petId: "codeaw-portrait-custom" }]) {
+      expect(CompanionSchema.parse({ persona }).persona).toMatchObject(persona);
+    }
+    expect(CompanionSchema.parse({
+      personaPreset: "orchestrator", persona: { name: "喵喵", personality: "Thoughtful", style: "Formal" },
+    }).persona).toMatchObject({ name: "Orchestrator", personality: "Thoughtful", style: "Formal" });
+  });
+});
 
 describe("workflow records and tools", () => {
   it("dispatches a board action in a paired companion turn and restores board state in the next prompt", async () => {

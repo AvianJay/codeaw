@@ -246,7 +246,9 @@ class _PetSpriteState extends State<PetSprite> with WidgetsBindingObserver {
         height: size,
         alignment: Alignment.center,
         decoration: BoxDecoration(color: scheme.primaryContainer, shape: BoxShape.circle),
-        child: Text(_failed || widget.petId == null ? '🐱' : '', style: TextStyle(fontSize: size * .5)),
+        child: _failed || widget.petId == null
+            ? Icon(Icons.smart_toy_outlined, size: size * .5, color: scheme.onPrimaryContainer)
+            : null,
       );
     } else {
       final source = version == null
