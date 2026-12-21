@@ -155,6 +155,8 @@ export const CompanionSchema = z.object({
 export type CompanionConfig = z.infer<typeof CompanionSchema>;
 
 export const ConfigSchema = z.object({
+  /** Direct Bridge origin advertised to trusted peers instead of Tailscale auto-discovery. */
+  subbridgeUrl: z.string().max(512).optional(),
   listen: z
     .object({
       /** `auto` = this machine's Tailscale IPv4 (if any) + 127.0.0.1. Or a list of addresses. */

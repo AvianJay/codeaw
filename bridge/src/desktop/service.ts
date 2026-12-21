@@ -46,8 +46,13 @@ export function launchdPlist(file: string, name: string, invocation = bridgeInvo
 }
 
 export async function manageService(file: string, action: string): Promise<void> {
-  if (!["install", "uninstall", "start", "stop", "restart", "status"].includes(action)) {
-    throw new Error("Usage: codeaw-bridge service <install|uninstall|start|stop|restart|status>");
+  if (process.platform === "linux" && action === "logs") {
+    await run("journalctl", ["--user", "--unit", `${serviceName(file)}.service`, "--lines=100", "--no-pager", "--output=cat"]);
+    return;
+  }
+  const ensure = process.platform === "linux" && action === "ensure";
+  if (!ensure && !["install", "uninstall", "start", "stop", "restart", "status"].includes(action)) {
+    throw new Error("Usage: codeaw-bridge service <install|uninstall|start|stop|restart|status> (Linux also supports ensure and logs)");
   }
   const name = serviceName(file);
   if (process.platform === "win32") {
@@ -92,13 +97,26 @@ export async function manageService(file: string, action: string): Promise<void>
   } else if (process.platform === "linux") {
     const unit = `${name}.service`;
     const target = path.join(os.homedir(), ".config", "systemd", "user", unit);
-    if (action === "install") {
+    if (action === "install" || ensure) {
       fs.mkdirSync(path.dirname(target), { recursive: true });
-      fs.writeFileSync(target, systemdUnit(file), { mode: 0o600 });
+      const desired = systemdUnit(file);
+      if (ensure && fs.existsSync(target)) {
+        // SSH provisioning may be repeated. Preserve local hardening, and
+        // never adopt an unrelated executable sharing the same config path.
+        const expected = desired.split("\n").find(line => line.startsWith("ExecStart="));
+        const existing = fs.lstatSync(target).isFile()
+          ? fs.readFileSync(target, "utf8").split(/\r?\n/).filter(line => /^\s*ExecStart\s*=/.test(line))
+          : [];
+        if (existing.length !== 1 || existing[0] !== expected) {
+          throw new Error("Existing service does not match this Bridge installation.");
+        }
+      } else {
+        fs.writeFileSync(target, desired, { mode: 0o600, flag: ensure ? "wx" : "w" });
+      }
       await run("systemctl", ["--user", "daemon-reload"]);
       await run("systemctl", ["--user", "enable", unit]);
     } else if (action === "uninstall") {
-      await run("systemctl", ["--user", "disable", "--now", unit]);
+      if (fs.existsSync(target)) await run("systemctl", ["--user", "disable", "--now", unit]);
       fs.rmSync(target, { force: true });
       await run("systemctl", ["--user", "daemon-reload"]);
     } else await run("systemctl", ["--user", action, unit]);

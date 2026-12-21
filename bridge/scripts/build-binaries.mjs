@@ -67,6 +67,9 @@ for (const [name, entry] of Object.entries(bins)) {
     "build", path.resolve(bridgeDir, entry), "--compile", "--minify", "--sourcemap",
     "--no-compile-autoload-dotenv", "--no-compile-autoload-bunfig",
     "--external", "@lydell/node-pty",
+    // ssh2 has portable JS fallbacks. Never bundle optional native accelerators
+    // built for the build machine into a cross-compiled release.
+    "--external", "cpu-features", "--external", "*/sshcrypto.node",
     ...(windows ? ["--windows-icon", path.join(bridgeDir, "src/assets/codeaw.ico")] : []),
     `--target=${values.target}`, "--outfile", path.join(outputDir, name + suffix),
   ], { cwd: bridgeDir, stdio: "inherit", windowsHide: true });

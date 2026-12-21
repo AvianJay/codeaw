@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { readJson, writeFileAtomic } from "../util/paths.js";
+import { permitsDevices } from "../subbridge/identity.js";
 
 export interface Device {
   id: string;
@@ -9,6 +10,8 @@ export interface Device {
   tokenHash: string;
   createdAt: string;
   lastSeenAt?: string;
+  /** Imported device grants cannot act as a local pairing authority. */
+  issuer?: { bridgeId: string; deviceId: string };
 }
 
 interface PairingCode {
@@ -41,16 +44,18 @@ export function formatCode(code: string): string {
 export class DeviceStore {
   private readonly devicesFile: string;
   private readonly pairingFile: string;
+  private readonly deniedFile: string;
   private cache?: { mtimeMs: number; devices: Device[] };
   private lastSeenWrites = new Map<string, number>();
   private failures: number[] = [];
 
-  constructor(home: string, private readonly readOnly = false) {
+  constructor(private readonly home: string, private readonly readOnly = false) {
     this.devicesFile = path.join(home, "devices.json");
     this.pairingFile = path.join(home, "pairing.json");
+    this.deniedFile = path.join(home, "revoked-grants.json");
   }
 
-  list(): Device[] {
+  private records(): Device[] {
     let mtimeMs = 0;
     try {
       mtimeMs = fs.statSync(this.devicesFile).mtimeMs;
@@ -61,6 +66,24 @@ export class DeviceStore {
       this.cache = { mtimeMs, devices: readJson<Device[]>(this.devicesFile, []) };
     }
     return this.cache.devices;
+  }
+
+  list(): Device[] {
+    // A concurrent CLI unlink or interrupted cleanup must not resurrect access.
+    // Check the current trust policy even when the device file is cached.
+    const devices = this.records();
+    if (!devices.length) return devices;
+    try {
+      const denied = this.denied();
+      const allowed = new Map<string, boolean>();
+      return devices.filter(d => {
+        if (denied.has(d.id)) return false;
+        if (!d.issuer) return true;
+        const id = d.issuer.bridgeId;
+        if (!allowed.has(id)) allowed.set(id, permitsDevices(this.home, id));
+        return allowed.get(id);
+      });
+    } catch { return []; }
   }
 
   private save(devices: Device[]): void {
@@ -93,12 +116,45 @@ export class DeviceStore {
     }
   }
 
-  revoke(idOrName: string): boolean {
+  revokeId(id: string): boolean {
+    return this.revoke(id, true);
+  }
+
+  revoke(idOrName: string, exact = false): boolean {
     const devices = this.list();
-    const kept = devices.filter((d) => d.id !== idOrName && d.name !== idOrName);
+    const kept = devices.filter((d) => d.id !== idOrName && (exact || d.name !== idOrName));
     if (kept.length === devices.length) return false;
+    // A local veto must survive another enrollment/heartbeat from the issuer
+    // or an in-flight update to lastSeenAt by the service.
+    const denied = this.denied();
+    for (const device of devices) if (!kept.includes(device)) denied.add(device.id);
+    writeFileAtomic(this.deniedFile, JSON.stringify([...denied]));
     this.save(kept);
     return true;
+  }
+
+  private denied(): Set<string> {
+    return new Set(fs.existsSync(this.deniedFile) ? JSON.parse(fs.readFileSync(this.deniedFile, "utf8")) : []);
+  }
+
+  /** Install only a target-specific verifier. Never accept an update to a live identity. */
+  grant(target: string, issuer: NonNullable<Device["issuer"]>, name: string, tokenHash: string): string | undefined {
+    const id = "dg_" + sha256(`${target}:${issuer.bridgeId}:${issuer.deviceId}`).slice(0, 32);
+    if (this.denied().has(id)) return undefined;
+    const devices = this.list();
+    const old = devices.find(d => d.id === id);
+    if (old) return old.tokenHash === tokenHash ? id : undefined;
+    if (devices.some(d => d.tokenHash === tokenHash)) return undefined;
+    this.save([...devices, { id, name, tokenHash, issuer, createdAt: new Date().toISOString() }]);
+    return id;
+  }
+
+  /** An issuer can remove only its own grants, never a local device or another peer's. */
+  reconcile(bridgeId: string, authorized: string[]) {
+    const ids = new Set(authorized);
+    const devices = this.records();
+    const kept = devices.filter(d => d.issuer?.bridgeId !== bridgeId || ids.has(d.issuer.deviceId));
+    if (kept.length !== devices.length) this.save(kept);
   }
 
   /** Creates a fresh single-use code (valid 5 minutes) and returns it in plain text. */

@@ -23,6 +23,7 @@ import { manageDesktopService } from "./remote-desktop/service.js";
 import { gatewayRegistration } from "./remote-desktop/gateway-config.js";
 import { MCP_EXTERNAL_COMMAND, MCP_STDIO_COMMAND, runExternalMcpStdio, runMcpStdio } from "./mcp/stdio.js";
 import { leaveClaudeSession } from "./util/environment.js";
+import { enroll, Identity } from "./subbridge/identity.js";
 
 const log = logger("main");
 const HELP = `codeaw-bridge ${VERSION}
@@ -45,7 +46,8 @@ Commands:
   devices          List paired devices
   mcp              Relay MCP over stdio (--url <endpoint>, --token <paired device token>)
   revoke <id|name> Remove a paired device
-  service <action> install / uninstall / start / stop / restart / status
+  subbridge <action> enroll / forget (local peer registration via JSON on stdin)
+  service <action> install / uninstall / start / stop / restart / status / ensure or logs (Linux)
                    Windows SCM, Linux systemd --user, macOS LaunchAgent
   remote-desktop <action> enable / disable / install / uninstall / status
 
@@ -85,7 +87,7 @@ async function main(): Promise<void> {
   if (values.help) { process.stdout.write(HELP); return; }
   if (values.debug) setLogLevel("debug");
   const inherited = leaveClaudeSession();
-  if (inherited.length) log.info(`started from a Claude Code session; not passing its ${inherited.length} session variables to agents`);
+  if (inherited.length && positionals[0] !== "subbridge") log.info(`started from a Claude Code session; not passing its ${inherited.length} session variables to agents`);
   const file = path.resolve(values.config ?? defaultConfigFile());
   const command = positionals[0] ?? (["win32", "darwin"].includes(process.platform) ? "tray" : "start");
   const port = values.port === undefined ? undefined : Number(values.port);
@@ -107,6 +109,21 @@ async function main(): Promise<void> {
   };
 
   switch (command) {
+    case "subbridge": {
+      const { home, config } = loadConfig(file);
+      let input = "";
+      process.stdin.setEncoding("utf8");
+      for await (const part of process.stdin) {
+        input += part;
+        if (input.length > 16384) throw new Error("Enrollment too large");
+      }
+      try {
+        const identity = new Identity(home, new DeviceStore(home));
+        const result = enroll(identity, positionals[1], JSON.parse(input), config.listen.port, config.subbridgeUrl);
+        process.stdout.write(JSON.stringify(result) + "\n");
+      } catch { throw new Error("Cannot enroll peer. Verify the descriptor, target ID, network and trust records."); }
+      return;
+    }
     case "den": return denCommand(file, ensureConfig(file).home, positionals.slice(1));
     case "init": {
       process.stdout.write(writeDefaultConfig(file) ? `Wrote ${file}\n` : `${file} already exists\n`);
@@ -239,7 +256,7 @@ async function main(): Promise<void> {
       return;
     }
     case "service": {
-      if (positionals[1] === "install") ensureConfig(file);
+      if (positionals[1] === "install" || positionals[1] === "ensure") ensureConfig(file);
       await manageService(file, positionals[1] ?? "status");
       return;
     }
@@ -278,7 +295,7 @@ async function main(): Promise<void> {
       const target = positionals[1];
       if (!target) throw new Error("Usage: codeaw-bridge revoke <device id or name>");
       const ok = new DeviceStore(loaded.home).revoke(target);
-      process.stdout.write(ok ? `Revoked ${target}. Open connections drop on their next reconnect.\n` : `No device ${target}\n`);
+      process.stdout.write(ok ? `Revoked ${target}. Trusted peers reconcile on their next health check.\n` : `No device ${target}\n`);
       return;
     }
     case "start": {
