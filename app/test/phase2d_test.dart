@@ -11,6 +11,7 @@ import 'package:codeaw/data/notifications.dart';
 import 'package:codeaw/data/session_controller.dart';
 import 'package:codeaw/data/timeline.dart';
 import 'package:codeaw/ui/chat/execution_options.dart';
+import 'package:codeaw/ui/chat/chat_page.dart';
 import 'package:codeaw/ui/chat/items.dart';
 import 'package:codeaw/ui/usage/run_activity.dart';
 import 'package:flutter/material.dart';
@@ -198,16 +199,14 @@ void main() {
         });
         for (final mode in ExecutionView.values) {
           final items = chatTimelineLayout(s, mode: mode).items;
-          expect(
-            (agent == 'companion' ? items.whereType<CompanionToolActivity>().single.tools : items.whereType<ToolItem>()).map((t) => t.title),
-            containsAll(['write', 'failed', 'diff']),
-          );
+          final tools = items.whereType<ToolItem>().map((t) => t.title);
+          expect(tools, agent == 'companion' ? isEmpty : containsAll(['write', 'failed', 'diff']));
           expect(items.whereType<PermissionItem>(), hasLength(1));
           expect(items.whereType<ElicitationItem>(), hasLength(1));
           expect(items.whereType<NoticeItem>(), hasLength(1));
           expect(items.whereType<ErrorItem>(), hasLength(1));
           expect(items.length, switch ((agent, mode)) {
-            ('companion', _) => 5,
+            ('companion', _) => 4,
             (_, ExecutionView.minimal) => 7,
             (_, ExecutionView.summary) => 8,
             (_, ExecutionView.detailed) => 9,
@@ -348,4 +347,53 @@ void main() {
     expect(find.textContaining('持續允許'), findsOneWidget);
     expect(c.calls, isEmpty);
   });
+
+  for (final (capability, action, title, input, scope) in [
+    ('orchestrator.workers', 'spawn', '委派工作給協作者',
+      {'agentId': 'codex', 'cwd': r'C:\work\demo', 'prompt': 'Fix a failing test'}, '任務內容：Fix a failing test'),
+    ('orchestrator.git', 'create_pr', '開啟 Pull Request',
+      {'title': 'Fix a test', 'head': 'fix/test', 'base': 'main', 'body': 'Verified in CI'}, '目標分支：main'),
+  ]) {
+    testWidgets('bot $action approval is readable without raw JSON', (tester) async {
+      const id = 'companion:home';
+      final client = _Client()..status = ConnStatus.online;
+      final state = AppState(HostStore(), openSession: (_) {})
+        ..client = client
+        ..hub = SessionHub(client);
+      addTearDown(state.dispose);
+      final controller = state.hub!.adopt(id, '', {});
+      final token = CancelToken();
+      addTearDown(token.cancel);
+      final tool = <String, dynamic>{
+        'toolCallId': 'tool', 'title': '$capability: $action',
+        'rawInput': {'action': action, ...input, 'fixture': {'nested': true}},
+        '_meta': {'codeaw': {'capability': capability, 'effects': ['execute']}},
+      };
+      final options = [
+        {'kind': 'allow_once', 'optionId': 'allow_once', 'name': '允許'},
+        {'kind': 'reject_once', 'optionId': 'reject_once', 'name': '拒絕'},
+      ];
+      controller.timeline.apply('_codeaw/event', {'event': {
+        'type': 'permission_request', 'requestId': 'permission', 'toolCall': tool, 'options': options,
+      }});
+      final answer = controller.onServerRequest('session/request_permission', {
+        'sessionId': id, 'toolCall': tool, 'options': options,
+        '_meta': {'codeaw': {'requestId': 'permission'}},
+      }, token);
+      await tester.pumpWidget(AppScope(state: state, child: const MaterialApp(home: ChatPage(sessionId: id))));
+      await tester.pump();
+      expect(find.text('需要批准：$title'), findsOneWidget);
+      expect(find.byType(PermissionCard), findsNothing);
+      expect(find.text('允許'), findsOneWidget);
+      expect(find.textContaining('"fixture"', findRichText: true), findsNothing);
+      await tester.tap(find.textContaining('檢視授權範圍'));
+      await tester.pumpAndSettle();
+      expect(find.byWidgetPredicate((widget) => widget is SelectableText && (widget.data?.contains(scope) ?? false)), findsOneWidget);
+      expect(find.textContaining('"fixture"', findRichText: true), findsNothing);
+      await tester.tap(find.text('返回'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('拒絕'));
+      expect(await answer, {'outcome': {'outcome': 'selected', 'optionId': 'reject_once'}});
+    });
+  }
 }

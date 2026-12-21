@@ -82,7 +82,16 @@ ChatTimelineLayout chatTimelineLayout(SessionController controller, {ExecutionVi
     hidden.addAll(roots.whereType<TurnSummaryItem>());
   }
   final visible = roots.where((i) => !hidden.contains(i) && !(i is MessageItem && i.removed)).toList();
-  if (companion) return (items: _companionTimeline(roots, visible.toSet()), files: files);
+  if (companion) {
+    return (
+      items: [
+        for (final item in visible)
+          if (item is ToolItem) ..._companionAttachments(item)
+          else if (item is! PermissionItem || !controller.pending.containsKey(item.requestId)) item,
+      ],
+      files: files,
+    );
+  }
   if (mode == ExecutionView.detailed) return (items: visible, files: files);
   final folded = <TimelineItem>[];
   for (var i = 0; i < visible.length;) {
@@ -103,91 +112,17 @@ ChatTimelineLayout chatTimelineLayout(SessionController controller, {ExecutionVi
   return (items: folded, files: files);
 }
 
-List<TimelineItem> _companionTimeline(List<TimelineItem> roots, Set<TimelineItem> visible) {
-  final items = <TimelineItem>[];
-  CompanionToolActivity? activity;
-  for (final item in roots) {
-    if (item is TurnSummaryItem || (item is MessageItem && item.role == MessageRole.user && !item.removed && !item.queued)) {
-      activity = null;
-    }
-    if (!visible.contains(item)) continue;
-    if (item is ToolItem) {
-      if (activity == null) {
-        activity = CompanionToolActivity(item);
-        items.add(activity);
-      } else {
-        activity.tools.add(item);
-      }
-    } else {
-      items.add(item);
+Iterable<_CompanionAttachment> _companionAttachments(ToolItem tool) sync* {
+  for (final (index, part) in (tool.content ?? const <Map<String, dynamic>>[]).indexed) {
+    if (part case {'type': 'content', 'content': final Map<String, dynamic> block} when block['type'] == 'image') {
+      yield _CompanionAttachment('attachment:${tool.key}:$index', block);
     }
   }
-  return items;
 }
 
-class CompanionToolActivity extends TimelineItem {
-  CompanionToolActivity(ToolItem first) : tools = [first], super('companion-tools:${first.key}');
-  final List<ToolItem> tools;
-}
-
-class _CompanionToolPill extends StatefulWidget {
-  const _CompanionToolPill(this.activity, {required this.controller});
-  final CompanionToolActivity activity;
-  final SessionController controller;
-
-  @override
-  State<_CompanionToolPill> createState() => _CompanionToolPillState();
-}
-
-class _CompanionToolPillState extends State<_CompanionToolPill> {
-  bool _expanded = false;
-
-  @override
-  Widget build(BuildContext context) {
-    final tools = widget.activity.tools;
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-    return ListenableBuilder(
-      listenable: Listenable.merge(tools),
-      builder: (context, _) {
-        final failures = tools.where((tool) => tool.status == 'failed').length;
-        final running = widget.controller.running && tools.contains(widget.controller.timeline.activeTool);
-        final label = running ? '使用工具中' : '已執行 ${tools.length} 項工具';
-        return Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 2),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              ActionChip(
-                label: Text(failures == 0 ? label : '$label · $failures 項失敗'),
-                labelStyle: theme.textTheme.labelSmall?.copyWith(color: scheme.onSurfaceVariant),
-                avatar: Icon(_expanded ? Icons.expand_less : Icons.expand_more, size: 16, color: scheme.onSurfaceVariant),
-                onPressed: () => setState(() => _expanded = !_expanded),
-              ),
-              if (_expanded)
-                for (final tool in tools) ...[
-                  Padding(
-                    padding: const EdgeInsets.only(left: 8, bottom: 4),
-                    child: Text(
-                      tool.status == 'failed' ? '${tool.displayTitle} · 失敗' : tool.displayTitle,
-                      style: theme.textTheme.bodySmall,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ),
-                  if (tool.detailsDeferred) _DeferredDetails(tool, controller: widget.controller),
-                  if (!tool.detailsDeferred) _ToolDetails(tool, showInput: false, showEmpty: false, showImages: false),
-                ],
-              for (final tool in tools)
-                for (final part in tool.content ?? const <Map<String, dynamic>>[])
-                  if (part case {'type': 'content', 'content': final Map<String, dynamic> block} when block['type'] == 'image')
-                    Padding(padding: const EdgeInsets.only(top: 4), child: BlockImage(block)),
-            ],
-          ),
-        );
-      },
-    );
-  }
+class _CompanionAttachment extends TimelineItem {
+  _CompanionAttachment(super.key, this.block);
+  final Map<String, dynamic> block;
 }
 
 /// Do not collapse ambiguous actions, failed commands, diffs, or policy warnings.
@@ -239,7 +174,10 @@ class TimelineItemView extends StatelessWidget {
             : m.role == MessageRole.thought
                 ? ThoughtView(m, markdown: controller.thoughtSummary)
                 : AgentMessageView(m, streaming: isLast && controller.running, controller: controller, files: files),
-        CompanionToolActivity g => _CompanionToolPill(g, controller: controller),
+        _CompanionAttachment a => Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+          child: Align(alignment: Alignment.centerLeft, child: BlockImage(a.block)),
+        ),
         _ReadGroup g => ExpansionTile(
           key: PageStorageKey(g.key),
           dense: true,
@@ -873,11 +811,10 @@ class _McpServerTag extends StatelessWidget {
 }
 
 class _ToolDetails extends StatelessWidget {
-  const _ToolDetails(this.t, {this.showInput = true, this.showEmpty = true, this.showImages = true, this.excludeText});
+  const _ToolDetails(this.t, {this.showInput = true, this.showEmpty = true, this.excludeText});
   final ToolItem t;
   final bool showInput;
   final bool showEmpty;
-  final bool showImages;
   final String? excludeText;
 
   @override
@@ -910,7 +847,7 @@ class _ToolDetails extends StatelessWidget {
         case 'content':
           final block = c['content'] as Map<String, dynamic>? ?? const {};
           if (block['type'] == 'image') {
-            if (showImages) children.add(BlockImage(block));
+            children.add(BlockImage(block));
           } else {
             final text = blockText(block).trim();
             if (text.isEmpty || text == excludeText || (t.terminalOutput.isNotEmpty && text == t.terminalOutput.trim())) continue;
@@ -1025,7 +962,10 @@ class PermissionCard extends StatelessWidget {
           Row(children: [
             Icon(icon, size: 18, color: color),
             const SizedBox(width: 8),
-            Expanded(child: Text(p.displayTitle, maxLines: 3, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w500))),
+            Expanded(child: Text(
+              controller.agentId == 'companion' ? companionPermissionTitle(p.toolCall ?? const {}) : p.displayTitle,
+              maxLines: 3, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
+            )),
           ]),
           const SizedBox(height: 4),
           Padding(

@@ -15,9 +15,9 @@ class CompanionWorkingStatus extends StatelessWidget {
   Widget build(BuildContext context) {
     if (!timeline.running) return const SizedBox.shrink();
     final queued = timeline.queued;
-    final label = timeline.state == 'requires_action' || timeline.activeTool != null
+    final label = timeline.state == 'requires_action'
         ? null
-        : timeline.activity == TurnActivity.responding ? '回覆中…' : '思考中…';
+        : timeline.activity == TurnActivity.responding ? '回覆中…' : '處理中…';
     if (label == null && queued == 0) return const SizedBox.shrink();
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 2, 16, 6),
