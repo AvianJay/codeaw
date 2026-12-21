@@ -9,6 +9,7 @@ import 'package:codeaw/ui/chat/items.dart';
 import 'package:codeaw/ui/chat/composer.dart';
 import 'package:codeaw/ui/chat/turn_summary.dart';
 import 'package:codeaw/ui/chat/working_indicator.dart';
+import 'package:codeaw/ui/common/diff_view.dart';
 import 'package:codeaw/ui/companion/companion_manage.dart';
 import 'package:flutter/material.dart';
 import 'package:codeaw/data/timeline.dart';
@@ -32,10 +33,14 @@ class _Client extends BridgeClient {
   _Client() : super(HostConfig(name: 'PC', urls: ['ws://localhost/acp'], token: 't', deviceId: 'phone', deviceName: 'phone'));
 
   final decisions = <Map<String, dynamic>>[];
+  Map<String, dynamic>? toolDetails;
 
   @override
   Future<dynamic> request(String method, [Map<String, dynamic>? params]) async {
     switch (method) {
+      case '_codeaw/history/tool':
+        if (toolDetails case final details?) return details;
+        throw StateError('Tool details unavailable');
       case '_codeaw/companion/get':
         return {
           'channels': [
@@ -196,6 +201,48 @@ void main() {
       await tester.pumpWidget(const SizedBox());
     });
   }
+
+  testWidgets('expanded companion activity shows deferred output and diff after loading or retrying', (tester) async {
+    const id = 'companion:home';
+    final client = _Client()..status = ConnStatus.online;
+    final state = AppState(HostStore(), openSession: (_) {})
+      ..client = client
+      ..hub = SessionHub(client);
+    addTearDown(state.dispose);
+    final c = state.hub!.adopt(id, '/work', {})..epoch = 'fixture';
+    c.timeline.apply('session/update', {'update': {
+      'sessionUpdate': 'tool_call', 'toolCallId': 'edit', 'title': 'Edit notes', 'status': 'completed',
+      '_meta': {'codeaw': {'deferredTool': {'seq': 2, 'hasDiff': true}}},
+    }});
+    c.timeline.flush();
+    await tester.pumpWidget(AppScope(state: state, child: MaterialApp(home: ChatPage(sessionId: id))));
+    await tester.pump();
+    expect(find.text('讀取完整輸出'), findsNothing);
+    await tester.tap(find.text('已執行 1 項工具'));
+    await tester.pump();
+    await tester.tap(find.text('讀取完整輸出'));
+    await tester.pump();
+    expect(find.text('無法讀取完整輸出，點此重試'), findsOneWidget);
+    expect(find.byType(DiffView), findsNothing);
+    client.toolDetails = {
+      'epoch': 'fixture', 'seq': 2, 't': 1,
+      'update': {
+        'toolCallId': 'edit', 'title': 'Edit notes', 'status': 'completed',
+        'content': [
+          {'type': 'content', 'content': {'type': 'text', 'text': 'Edit completed with details'}},
+          {'type': 'diff', 'path': '/work/notes', 'oldText': 'old', 'newText': 'new'},
+        ],
+      },
+    };
+    await tester.tap(find.text('無法讀取完整輸出，點此重試'));
+    await tester.pumpAndSettle();
+    expect(find.text('Edit completed with details', findRichText: true), findsOneWidget);
+    expect(find.byType(DiffView), findsOneWidget);
+    await tester.tap(find.text('已執行 1 項工具'));
+    await tester.pump();
+    expect(find.byType(DiffView), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+  });
 
   for (final platform in [TargetPlatform.iOS, TargetPlatform.android]) {
     testWidgets('$platform: searchable friendly model chips preserve the selected route', (tester) async {

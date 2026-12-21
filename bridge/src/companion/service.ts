@@ -330,6 +330,7 @@ export class CompanionService {
       const input = [{ type: "message" as const, role: "user" as const,
         content: `User:\n${userText.slice(0, 3000)}\n\nAssistant:\n${answer.slice(0, 3000)}\n\nAlready proposed: ${[...written].join(", ").slice(0, 512) || "none"}` }];
       if (estimateTokens(input) + estimateTokens(instructions) > 12000) return;
+      const unchanged = this.memory.revisionSnapshot();
       const report = this.memoryBudget.reserve(today(), this.config.dailyMemoryCalls);
       if (!report) return;
       const result = await this.client().stream({ model, instructions, input, effort: "low", noRetry: true,
@@ -349,6 +350,7 @@ export class CompanionService {
           confidence: MEMORY_CONFIDENCE.find(level => level === op.confidence),
           topic: typeof op.topic === "string" ? op.topic : undefined,
         };
+        if (!unchanged(input)) continue;
         if (paired && this.config.autoApproveMemory) {
           this.memory.writeDirect({ ...input, source: sessionId }, { origin: "extraction", source: sessionId, runId });
         } else this.memory.propose({ op: "write", input }, sessionId, "extraction", runId);

@@ -2533,7 +2533,7 @@ export class SessionManager implements AgentHandlers, McpHost {
       (s.meta.connection === "desktop" || s.backendGen === agent.generation);
     const create = () => this.recorded(this.runs.create(s.meta, promptId, "interactive"));
     const initialRun = steering ? undefined : create();
-    this.logUserMessage(s, blocks, promptId, { queued: busy, steered: !!steering });
+    this.logUserMessage(s, blocks, promptId, { queued: busy, steered: !!steering && agent.config.transport !== "companion" });
     this.receipt(s, promptId, "received");
     if (steering) {
       const targetTurn = s.turn;

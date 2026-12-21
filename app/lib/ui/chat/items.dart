@@ -176,6 +176,7 @@ class _CompanionToolPillState extends State<_CompanionToolPill> {
                     ),
                   ),
                   if (tool.detailsDeferred) _DeferredDetails(tool, controller: widget.controller),
+                  if (!tool.detailsDeferred) _ToolDetails(tool, showInput: false, showEmpty: false, showImages: false),
                 ],
               for (final tool in tools)
                 for (final part in tool.content ?? const <Map<String, dynamic>>[])
@@ -872,10 +873,11 @@ class _McpServerTag extends StatelessWidget {
 }
 
 class _ToolDetails extends StatelessWidget {
-  const _ToolDetails(this.t, {this.showInput = true, this.showEmpty = true, this.excludeText});
+  const _ToolDetails(this.t, {this.showInput = true, this.showEmpty = true, this.showImages = true, this.excludeText});
   final ToolItem t;
   final bool showInput;
   final bool showEmpty;
+  final bool showImages;
   final String? excludeText;
 
   @override
@@ -908,7 +910,7 @@ class _ToolDetails extends StatelessWidget {
         case 'content':
           final block = c['content'] as Map<String, dynamic>? ?? const {};
           if (block['type'] == 'image') {
-            children.add(BlockImage(block));
+            if (showImages) children.add(BlockImage(block));
           } else {
             final text = blockText(block).trim();
             if (text.isEmpty || text == excludeText || (t.terminalOutput.isNotEmpty && text == t.terminalOutput.trim())) continue;

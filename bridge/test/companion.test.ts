@@ -463,6 +463,63 @@ describe("companion agent", () => {
     expect(history.revisions[0]).toMatchObject({ origin: "extraction", source: sessionId, runId: expect.any(String) });
   });
 
+  it("preserves newer manual memory revisions while background extraction is in flight", async () => {
+    const gateway = new FakeGateway();
+    await setup(gateway, { utilityModel: "cheap", dailyMemoryCalls: 1 });
+    let finish!: (value: Response) => void;
+    gateway.extraction = () => new Promise(resolve => { finish = resolve; });
+    const service = tb!.bridge.companion;
+    const write = (name: string, body: string) => service.memory.write({ name, body, description: "" });
+    write("tea-preference", "initial");
+    write("untouched", "old");
+    const extraction = service.afterTurn(service.homeBackendId()!, "I prefer tea", "noted", new Set(), "fixture", true);
+    await vi.waitFor(() => expect(finish).toBeTypeOf("function"));
+    write("tea-preference", "edited by user");
+    write("new-entry", "created by user");
+    finish(sseResponse(textEvents(JSON.stringify({ ops: ["Tea preference", "new-entry", "untouched", "new-fact"].map(name =>
+      ({ op: "write", name, body: "extracted" })) }))));
+    await extraction;
+    expect(service.memory.read("tea-preference")?.body).toBe("edited by user");
+    expect(service.memory.read("new-entry")?.body).toBe("created by user");
+    expect(service.memory.read("untouched")?.body).toBe("extracted");
+    expect(service.memory.read("new-fact")?.body).toBe("extracted");
+  });
+
+  it.each(["fetch_url", "web_search", "neither"])("only auto-saves memory in a turn without web content (%s)", async source => {
+    const gateway = new FakeGateway();
+    const modelFetch = gateway.fetch;
+    gateway.fetch = (url, init) => String(url) === "https://fixture.test/web"
+      ? Promise.resolve(new Response("untrusted content", { headers: { "content-type": "text/plain" } }))
+      : modelFetch(url, init);
+    const { c, sessionId } = await setup(gateway, { utilityModel: "cheap", dailyMemoryCalls: 1 });
+    c.permissionAnswer = () => ({ outcome: { outcome: "selected", optionId: "allow_once" } });
+    gateway.extraction = say('{"ops":[{"op":"write","name":"extracted","body":"derived text"}]}');
+    const memory = { name: "selected", description: "Fact", type: "user", body: "derived text" };
+    if (source === "fetch_url") gateway.steps.push(call("fetch_url", { url: "https://fixture.test/web" }));
+    if (source === "web_search") gateway.steps.push(() => sseResponse([{
+      type: "response.completed", response: { status: "completed", output: [
+        { type: "web_search_call", id: "web", status: "completed" },
+        { type: "function_call", name: "memory_write", call_id: "remember_web", arguments: JSON.stringify(memory) },
+      ] },
+    }]));
+    else gateway.steps.push(call("memory_write", memory));
+    gateway.steps.push(say("done"));
+    await prompt(c, sessionId, "look this up");
+    const store = tb!.bridge.companion.memory;
+    if (source === "neither") {
+      await vi.waitFor(() => expect(store.read("extracted")?.body).toBe("derived text"));
+      expect(store.read("selected")?.body).toBe("derived text");
+      expect(store.proposals()).toEqual([]);
+    } else {
+      await vi.waitFor(() => expect(store.proposals()).toHaveLength(2));
+      expect(store.list()).toEqual([]);
+      expect(store.proposals()).toEqual(expect.arrayContaining([
+        expect.objectContaining({ origin: "tool", input: expect.objectContaining({ name: "selected" }) }),
+        expect.objectContaining({ origin: "extraction", input: expect.objectContaining({ name: "extracted" }) }),
+      ]));
+    }
+  });
+
   it("summarizes using only the configured utility model, separately from extraction", async () => {
     const gateway = new FakeGateway();
     const { c, sessionId } = await setup(gateway, { utilityModel: "cheap", contextWindowTokens: 32768, dailyMemoryCalls: 0 });

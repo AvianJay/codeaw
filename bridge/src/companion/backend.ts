@@ -56,7 +56,7 @@ interface Chat extends SavedChat {
   turn?: {
     runtime: RunContext; abort: AbortController; images?: ImageTurn; hold?: acp.SessionUpdate[];
     steering?: Map<string, { text: string; settle(outcome: "injected" | "promptRequired" | "cancelled"): void }>;
-    persona?: CompanionConfig["persona"]; personaAttempted?: boolean;
+    persona?: CompanionConfig["persona"]; personaAttempted?: boolean; readWeb?: boolean;
   };
   allowAlways: Set<string>;
   observed?: ToolDescriptor[];
@@ -540,14 +540,15 @@ export class CompanionBackend implements AgentBackend {
       if (entry.source === "builtin") {
         const ctx: ToolContext = {
           cwd: chat.cwd, filePath: this.service.filePaths(chat.cwd), runId: runtime.runId, sessionId: extId(this.id, chat.id), signal, scheduled: chat.transient, memory: this.service.memory, scheduler: this.service.scheduler,
-          autoApproveMemory: liveConfig.autoApproveMemory && this.service.manager?.isPairedCompanionTurn(extId(this.id, chat.id), runtime.runId),
-          ...(workflow && { orchestrator: this.service.orchestrator, orchestratorHost: this.service.orchestratorHost }),
+          autoApproveMemory: !chat.turn?.readWeb && liveConfig.autoApproveMemory && this.service.manager?.isPairedCompanionTurn(extId(this.id, chat.id), runtime.runId),
+          ...(workflow && { orchestrator: this.service.orchestrator, orchestratorHost: this.service.orchestratorHost, modelMeter: runtime }),
           ...(descriptor.id === "native:channel_send" && { channels: this.service.channels }),
           homeSessionId: this.service.homeSessionId(), createImage: image?.run, updatePersona,
           art: chat.transient ? undefined : this.service.artContext(extId(this.id, chat.id)),
           progress: (text) => this.emit(chat, { sessionUpdate: "tool_call_update", toolCallId, content: [{ type: "content", content: { type: "text", text: "```\n" + clip(text.trim(), 8000) + "\n```" } }] }),
         };
         const out = await entry.tool.run(args, ctx);
+        if (entry.tool.name === "fetch_url" && out.source && chat.turn) chat.turn.readWeb = true;
         if (entry.tool.name === "memory_write" && !out.isError && typeof args.name === "string") written.add(args.name);
         if (entry.tool.name.startsWith("schedule_") && !out.isError) this.service.schedulesChanged();
         return finish(out);
@@ -706,22 +707,32 @@ export class CompanionBackend implements AgentBackend {
       for (let step = 0; step < maxSteps; step++) {
         if (signal.aborted) break;
         const steering = chat.turn?.steering;
+        let steeredItems: InputItem[] | undefined;
         if (step && steering?.size) {
           const items: InputItem[] = [...chat.items, ...[...steering.values()].map(({ text }): InputItem =>
             ({ type: "message", role: "user", content: text }))];
           const before = chat.items.findLastIndex(item => item.type === "message" && item.role === "user");
           const candidate = tryFitContext(items, instructions, list, window, scale());
-          if (candidate && candidate.start <= before) {
-            chat.items = items;
-            for (const item of steering.values()) item.settle("injected");
-            steering.clear();
-            this.save(chat);
-          }
+          if (!candidate || candidate.start > before) break;
+          steeredItems = items;
         }
-        const fitted = fitContext(chat.items, instructions, list, window, scale());
+        const fitted = fitContext(steeredItems ?? chat.items, instructions, list, window, scale());
+        const meter = steeredItems ? {
+          beforeModel: () => {
+            runtime.beforeModel();
+            if (!steeredItems) return;
+            chat.items = steeredItems;
+            steeredItems = undefined;
+            this.save(chat);
+            for (const item of steering!.values()) item.settle("injected");
+            steering!.clear();
+          },
+          afterModel: (tokens?: number) => runtime.afterModel(tokens),
+        } : runtime;
         let stepText = "";
+        const webCalls = new Set<string>();
         const result = await this.service.client().stream({
-          meter: runtime, model: chat.model, input: fitted.input, tools: list, effort: chat.effort, fast: chat.fast,
+          meter, model: chat.model, input: fitted.input, tools: list, effort: chat.effort, fast: chat.fast,
           instructions: fitted.start ? `${instructions}\nOlder turns were omitted for space. Ask if missing details matter.` : instructions,
           maxOutputTokens: fitted.reserve, cacheKey: wakeup ? `codeaw-schedule-${wakeup.scheduleId ?? chat.id}` : `codeaw-${chat.id}`,
         }, {
@@ -740,9 +751,13 @@ export class CompanionBackend implements AgentBackend {
           },
           onReasoning: (delta) => this.emit(chat, { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: delta } }),
           onServerTool: (e) => {
-            if (e.status === "in_progress") runtime.beforeTools(1);
-            if (e.status === "in_progress") this.emit(chat, { sessionUpdate: "tool_call", toolCallId: `ws_${e.id}`, title: "Web search", kind: "fetch", status: "in_progress" });
-            else this.emit(chat, { sessionUpdate: "tool_call_update", toolCallId: `ws_${e.id}`, status: e.status, ...(e.detail ? { title: `Web search: ${e.detail}`.slice(0, 200) } : {}) });
+            if (chat.turn) chat.turn.readWeb = true;
+            if (!webCalls.has(e.id)) {
+              runtime.beforeTools(1);
+              webCalls.add(e.id);
+              this.emit(chat, { sessionUpdate: "tool_call", toolCallId: `ws_${e.id}`, title: "Web search", kind: "fetch", status: "in_progress" });
+            }
+            if (e.status !== "in_progress") this.emit(chat, { sessionUpdate: "tool_call_update", toolCallId: `ws_${e.id}`, status: e.status, ...(e.detail ? { title: `Web search: ${e.detail}`.slice(0, 200) } : {}) });
           },
         }, signal);
         for (const [k, v] of Object.entries(result.usage ?? {})) (usage as any)[k] += v;
@@ -804,7 +819,7 @@ export class CompanionBackend implements AgentBackend {
         if (held) this.update(chat, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: held } });
       }
       if (signal.aborted) return { stopReason: "cancelled" };
-      if (!channel && !wakeup && !blocked) void this.service.afterTurn(chat.id, textOf(blocks), finalText, written, runtime.runId, !!paired);
+      if (!channel && !wakeup && !blocked) void this.service.afterTurn(chat.id, textOf(blocks), finalText, written, runtime.runId, !!paired && !chat.turn?.readWeb);
       return {
         stopReason: "end_turn",
         usage: { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, totalTokens: usage.totalTokens, thoughtTokens: usage.reasoningTokens, cachedReadTokens: usage.cachedTokens },

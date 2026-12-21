@@ -13,7 +13,8 @@ import { PERSONA_PRESETS } from "../src/companion/persona.js";
 import { compactionPrompt, systemPrompt } from "../src/companion/prompt.js";
 import { descriptorForAction, toolRegistry } from "../src/companion/registry.js";
 import { builtinTools, type ToolContext } from "../src/companion/tools.js";
-import type { TurnResult } from "../src/companion/llm.js";
+import { ResponsesClient, type TurnResult } from "../src/companion/llm.js";
+import { RuntimeDenied } from "../src/runtime/budget.js";
 import { startTestBridge, TestClient } from "./helpers.js";
 
 let root: string;
@@ -27,7 +28,8 @@ beforeEach(() => {
   root = fs.mkdtempSync(path.join(os.tmpdir(), "codeaw-orchestrator-"));
   store = new OrchestratorStore(root);
   ctx = { cwd: root, filePath: input => path.resolve(root, input), memory: new MemoryStore(root),
-    sessionId: "companion:parent", orchestrator: store, signal: new AbortController().signal };
+    sessionId: "companion:parent", orchestrator: store, signal: new AbortController().signal,
+    modelMeter: { beforeModel() {}, afterModel() {} } };
 });
 
 afterEach(() => { fs.rmSync(root, { recursive: true, force: true }); });
@@ -122,6 +124,27 @@ describe("workflow records and tools", () => {
 });
 
 describe("worker lifecycles", () => {
+  it("charges the caller's meter for native model requests and blocks dispatch when exhausted", async () => {
+    let calls = 0;
+    const afterModel = vi.fn();
+    ctx.modelMeter = { beforeModel: () => { if (calls++ >= 1) throw new RuntimeDenied("Root models budget exhausted"); }, afterModel };
+    const fetchImpl = vi.fn(async () => Response.json({ output: [
+      { type: "message", content: [{ type: "output_text", text: "analysis" }] },
+    ], usage: { total_tokens: 12 } }));
+    const client = new ResponsesClient({ baseUrl: "https://fixture.test", apiKey: "test", fetchImpl });
+    ctx.orchestratorHost = new CompanionOrchestratorHost(store, { client: () => client, model: () => "test", manager: () => undefined });
+    const spawn = await result("subagent_orchestrate", { action: "spawn", agentId: "companion", prompt: "Think" });
+    expect(await result("subagent_orchestrate", { action: "status", id: spawn.runId, waitMs: 1000 })).toMatchObject({ status: "completed" });
+    const next = await result("subagent_orchestrate", { action: "message", id: spawn.runId, message: "And again?" });
+    expect(await result("subagent_orchestrate", { action: "status", id: next.runId, waitMs: 1000 })).toMatchObject({
+      status: "failed", summary: "Root models budget exhausted",
+    });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(afterModel).toHaveBeenCalledExactlyOnceWith(12);
+    expect((await run("subagent_orchestrate", { action: "spawn", agentId: "companion", prompt: "No runtime" },
+      { ...ctx, modelMeter: undefined })).isError).toBe(true);
+  });
+
   it("streams a native request with the selected model, low effort and no fast or tool mode", async () => {
     const stream = vi.fn().mockResolvedValue(worker("analysis result"));
     ctx.orchestratorHost = new CompanionOrchestratorHost(store, { client: () => ({ stream }), model: () => "default-model", manager: () => undefined });
@@ -204,6 +227,13 @@ describe("memory, persona and compaction", () => {
     const orchestratorSummary = store.contextSummary();
     const enabled = { ...context, config: CompanionSchema.parse({ orchestratorMode: true, personaPreset: "orchestrator" }), orchestratorSummary };
     expect(systemPrompt(enabled)).toContain(PERSONA_PRESETS.orchestrator.style);
+    const customized = systemPrompt({ ...enabled, config: CompanionSchema.parse({
+      personaPreset: "orchestrator", persona: { name: "Ray's helper", personality: "Thoughtful", style: "Formal sentences" },
+    }) });
+    expect(customized).toContain("You are Ray's helper");
+    expect(customized).toContain("Personality: Thoughtful");
+    expect(customized).toContain("Reply style: Formal sentences");
+    expect(customized).not.toContain(PERSONA_PRESETS.orchestrator.style);
     expect(systemPrompt(enabled)).toContain("TASK-1");
     expect(systemPrompt({ ...enabled, wakeup: true })).not.toContain("TASK-1");
     expect(compactionInput([{ type: "message", role: "user", content: "Request" }], "Earlier", orchestratorSummary)).toContain("TASK-1");

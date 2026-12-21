@@ -5,6 +5,9 @@ import { DiscordAdapter } from "./discord.js";
 import { IMessageAdapter } from "./imessage.js";
 import { TelegramAdapter } from "./telegram.js";
 import type { ChannelAdapter, ChannelKind, InboundMessage } from "./types.js";
+import { logger } from "../../util/log.js";
+
+const log = logger("channels");
 
 export function channelThread(message: InboundMessage): string {
   return createHash("sha256").update(JSON.stringify([message.kind, message.chatId, message.senderId])).digest("hex");
@@ -43,10 +46,14 @@ export class ChannelManager {
 
   statuses() { return [...this.adapters.values()].map(adapter => adapter.status()); }
 
-  private receive(adapter: ChannelAdapter, message: InboundMessage): void {
-    if (adapter !== this.adapters.get(message.kind) || this.queued >= 64 || !message.text.trim()) return;
+  private receive(adapter: ChannelAdapter, message: InboundMessage): void | false {
+    if (adapter !== this.adapters.get(message.kind) || !message.text.trim()) return;
     const id = JSON.stringify([message.kind, message.chatId, message.messageId]);
     if (this.seen.has(id)) return;
+    if (this.queued >= 64) {
+      log.warn(`Inbound ${message.kind} queue at capacity; message not accepted`);
+      return false;
+    }
     this.seen.add(id);
     if (this.seen.size > 1024) this.seen.delete(this.seen.values().next().value!);
     const thread = channelThread(message);

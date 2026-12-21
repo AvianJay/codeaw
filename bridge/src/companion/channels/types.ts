@@ -25,7 +25,7 @@ export interface ChannelStatus {
 
 export interface ChannelAdapter {
   readonly kind: ChannelKind;
-  start(onMessage: (message: InboundMessage) => void): void;
+  start(onMessage: (message: InboundMessage) => void | false): void;
   stop(): void;
   send(message: OutboundMessage): Promise<void>;
   react?(chatId: string, messageId: string, emoji: string): Promise<void>;

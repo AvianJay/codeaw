@@ -17,19 +17,21 @@ export class TelegramAdapter implements ChannelAdapter {
     return result.result;
   }
 
-  start(onMessage: (message: InboundMessage) => void): void {
+  start(onMessage: (message: InboundMessage) => void | false): void {
     if (!this.config.allowedChatIds.length) return;
     this.poller.start(async signal => {
       const rows = await this.call("getUpdates", { offset: this.offset, timeout: 25, allowed_updates: ["message"] }, signal, 32_000);
       if (signal.aborted || !Array.isArray(rows)) return;
       for (const row of rows) {
         if (!Number.isSafeInteger(row?.update_id) || row.update_id < this.offset) continue;
-        this.offset = row.update_id + 1;
         const m = row.message;
-        if (m?.chat?.type !== "private" || m.from?.is_bot || !Number.isSafeInteger(m.from?.id) ||
-            !this.config.allowedChatIds.includes(String(m.chat.id)) || typeof m.text !== "string" || !m.text.trim() ||
-            !Number.isSafeInteger(m.message_id)) continue;
-        onMessage({ kind: this.kind, chatId: String(m.chat.id), senderId: String(m.from.id), messageId: String(m.message_id), text: m.text });
+        if (m?.chat?.type === "private" && !m.from?.is_bot && Number.isSafeInteger(m.from?.id) &&
+            this.config.allowedChatIds.includes(String(m.chat.id)) && typeof m.text === "string" && m.text.trim() &&
+            Number.isSafeInteger(m.message_id)) {
+          const accepted = onMessage({ kind: this.kind, chatId: String(m.chat.id), senderId: String(m.from.id), messageId: String(m.message_id), text: m.text });
+          if (accepted === false) throw new Error("Telegram inbound queue is full");
+        }
+        this.offset = row.update_id + 1;
       }
     }, 100);
   }

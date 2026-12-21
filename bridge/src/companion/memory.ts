@@ -246,6 +246,16 @@ export class MemoryStore {
     return this.write(input, provenance);
   }
 
+  revisionSnapshot(): (input: MemoryWrite) => boolean {
+    const entries = new Map(this.list().map(entry => [entry.name, entry]));
+    return input => {
+      const { name } = this.normalize(input);
+      const before = entries.get(name);
+      const current = this.read(name)?.entry;
+      return before?.memoryId === current?.memoryId && before?.revision === current?.revision;
+    };
+  }
+
   private revision(change: MemoryChange): string | null {
     const file = change.op === "profile" ? path.join(this.dir, "profile.md")
       : this.file(change.op === "write" ? change.input.name : change.name);

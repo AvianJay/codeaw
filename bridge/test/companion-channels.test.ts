@@ -21,6 +21,33 @@ const companion = { apiKey: "fixture-key", baseUrl: "http://gateway.test", model
 afterEach(() => vi.unstubAllGlobals());
 
 describe("channel adapters", () => {
+  it("retries the first unaccepted Telegram update and preserves the rest of the batch", async () => {
+    const offsets: number[] = [];
+    const rows = Array.from({ length: 66 }, (_, i) => ({ update_id: i + 1, message: {
+      chat: { id: 42, type: "private" }, from: { id: 42 }, message_id: i + 1, text: "hello",
+    } }));
+    const fetchImpl: typeof fetch = async (_url, init) => {
+      const { offset } = body(init);
+      offsets.push(offset);
+      return ok(rows.filter(row => row.update_id >= offset));
+    };
+    let release!: () => void;
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    const receive = vi.fn(async (_message: InboundMessage) => { await blocked; return undefined; });
+    const config = ChannelsSchema.parse({ telegram: { token: "42:fixture", allowedChatIds: ["42"] } });
+    const adapter = new TelegramAdapter(config.telegram!, fetchImpl);
+    const manager = new ChannelManager(receive, () => [adapter]);
+    manager.start(config);
+    try {
+      await vi.waitFor(() => expect(adapter.status().state).toBe("retrying"));
+      expect(offsets).toEqual([0]);
+      release();
+      await vi.waitFor(() => expect(offsets).toContain(67), { timeout: 4000 });
+      expect(offsets.slice(0, 3)).toEqual([0, 65, 67]);
+      expect(receive.mock.calls.map(([message]) => Number(message.messageId))).toEqual(rows.map(row => row.update_id));
+    } finally { release(); manager.stop(); }
+  });
+
   it("long-polls Telegram with an offset and ignores unauthorized chats, groups and bots", async () => {
     const calls: Array<{ route: string; data: any }> = [];
     const update = (seq: number, chat: number, is_bot = false, type = "private") => ({ update_id: seq, message: {
@@ -157,7 +184,12 @@ describe("channel routing", () => {
       } }]);
     });
     vi.stubGlobal("fetch", poll);
-    const provider = vi.fn(async (url, init) => String(url).endsWith("/models") ? Response.json({ data: [] }) : gatewayText("bridge reply"));
+    const provider = vi.fn(async (url, init) => String(url).endsWith("/models") ? Response.json({ data: [] }) :
+      new Response(`event: response.completed\ndata: ${JSON.stringify({
+        type: "response.completed", response: { status: "completed", output: [
+          { type: "message", role: "assistant", content: [{ type: "output_text", text: "bridge reply" }] },
+        ] },
+      })}\n\n`, { headers: { "content-type": "text/event-stream" } }));
     const bridge = await startTestBridge({ fetchImpl: provider, companion: { ...companion,
       channels: { telegram: { token: "42:fixture-channel-token", allowedChatIds: ["42"] } },
     } });
@@ -197,23 +229,61 @@ describe("companion steering", () => {
           client.request("session/prompt", { sessionId, prompt: [{ type: "text", text }], _meta: { codeaw: { clientPromptId, delivery } } });
         const first = send("start");
         await vi.waitFor(() => expect(turns).toHaveLength(1));
-        const steer = send("new direction");
+        const steerId = randomUUID();
+        const steer = send("new direction", steerId);
         const queued = send("keep this queued", randomUUID(), "queue");
         const removed = [randomUUID(), randomUUID()];
         const cancelled = [send("discard steering", removed[0]), send("discard queue", removed[1], "queue")];
         await client.waitFor(() => removed.every(id => client.received.some(row => JSON.stringify(row).includes(id))));
+        const steerUpdates = () => client.updates(sessionId).filter(row => row.update?._meta?.codeaw?.promptId === steerId)
+          .map(row => row.update._meta.codeaw);
+        expect(steerUpdates()).toEqual([expect.objectContaining({ queued: true, steered: false })]);
         for (const promptId of removed) {
           expect(await client.request("_codeaw/session/remove_prompt", { sessionId, promptId })).toEqual({ removed: true });
         }
         release();
         expect(await Promise.all(cancelled)).toMatchObject([{ stopReason: "cancelled" }, { stopReason: "cancelled" }]);
         await Promise.all([first, steer, queued]);
+        expect(steerUpdates().at(-1)).toMatchObject({ queued: false, steered: true });
         expect(turns).toHaveLength(3);
         expect(turns[1].input.at(-2)).toMatchObject({ type: "function_call_output", call_id: "clock" });
         expect(turns[1].input.at(-1)).toMatchObject({ role: "user", content: "new direction" });
         expect(JSON.stringify(turns[2].input)).toContain("keep this queued");
         expect(turns[2].tools).toContainEqual(expect.objectContaining({ name: "board_ticket" }));
         expect(JSON.stringify(turns)).not.toContain("discard");
+      } finally { release(); client.close(); }
+    } finally { await bridge.stop(); }
+  });
+
+  it("queues steering as a separate prompt when joining the active turn would exceed context", async () => {
+    let release!: () => void;
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    const turns: any[] = [];
+    const bridge = await startTestBridge({ companion: { ...companion, contextWindowTokens: 32768 }, fetchImpl: async (url, init) => {
+      if (String(url).endsWith("/models")) return Response.json({ data: [] });
+      turns.push(body(init));
+      if (turns.length !== 1) return gatewayText("follow-up complete");
+      await blocked;
+      return gatewayText("long result ".repeat(4500));
+    } });
+    try {
+      const client = await TestClient.connect(bridge.url, bridge.tokenFor("phone"));
+      try {
+        const { sessionId } = await client.request("_codeaw/companion/home", {});
+        await client.request("session/load", { sessionId, cwd: "", mcpServers: [] });
+        const send = (text: string, clientPromptId = randomUUID()) =>
+          client.request("session/prompt", { sessionId, prompt: [{ type: "text", text }], _meta: { codeaw: { clientPromptId } } });
+        const first = send("first turn");
+        await vi.waitFor(() => expect(turns).toHaveLength(1));
+        const id = randomUUID();
+        const steering = send("separate follow-up", id);
+        const updates = () => client.updates(sessionId).filter(row => row.update?._meta?.codeaw?.promptId === id);
+        await client.waitFor(() => updates().length > 0);
+        release();
+        expect(await Promise.all([first, steering])).toMatchObject([{ stopReason: "end_turn" }, { stopReason: "end_turn" }]);
+        expect(turns).toHaveLength(2);
+        expect(turns[1].input).toEqual([{ type: "message", role: "user", content: [{ type: "input_text", text: "separate follow-up" }] }]);
+        expect(updates().every(row => !row.update._meta.codeaw.steered)).toBe(true);
       } finally { release(); client.close(); }
     } finally { await bridge.stop(); }
   });

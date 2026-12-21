@@ -17,6 +17,7 @@ import type { Scheduler, ScheduleInput } from "./scheduler.js";
 import type { OrchestratorStore } from "./orchestrator.js";
 import { orchestratorTools, type OrchestratorHost } from "./orchestrator-tools.js";
 import { channelSendTool, type ChannelManager } from "./channels/manager.js";
+import type { ResponsesRequest } from "./llm.js";
 
 export interface ToolImage { data: string; mimeType: string }
 
@@ -35,6 +36,7 @@ export interface ToolContext {
   filePath: (input: string, write?: boolean) => string;
   sessionId: string;
   runId?: string;
+  modelMeter?: NonNullable<ResponsesRequest["meter"]>;
   signal: AbortSignal;
   memory: MemoryStore;
   autoApproveMemory?: boolean;
