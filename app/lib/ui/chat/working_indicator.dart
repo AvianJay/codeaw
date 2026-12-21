@@ -7,6 +7,28 @@ import '../common/app_theme.dart';
 import 'thought_summary.dart';
 import 'turn_summary.dart';
 
+class CompanionWorkingStatus extends StatelessWidget {
+  const CompanionWorkingStatus({super.key, required this.timeline});
+  final Timeline timeline;
+
+  @override
+  Widget build(BuildContext context) {
+    if (!timeline.running) return const SizedBox.shrink();
+    final queued = timeline.queued;
+    final label = timeline.state == 'requires_action'
+        ? null
+        : timeline.activity == TurnActivity.responding ? '回覆中…' : '處理中…';
+    if (label == null && queued == 0) return const SizedBox.shrink();
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 2, 16, 6),
+      child: Text(
+        [?label, if (queued > 0) '還有 $queued 則排隊'].join(' · '),
+        style: Theme.of(context).textTheme.bodySmall?.copyWith(color: Theme.of(context).colorScheme.onSurfaceVariant),
+      ),
+    );
+  }
+}
+
 /// A turn's actual activity and elapsed wall time; only this widget ticks.
 class WorkingIndicator extends StatefulWidget {
   const WorkingIndicator({super.key, required this.timeline, this.waitingForInput = false, this.showThoughts = false, this.now = DateTime.now});

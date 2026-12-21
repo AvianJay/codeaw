@@ -23,7 +23,7 @@ class CompanionManagePage extends StatelessWidget {
   final String? schedule;
   final String? tab;
 
-  static const _tabs = ['memory', 'schedules', 'tasks', 'activity', 'tools', 'settings'];
+  static const _tabs = ['memory', 'schedules', 'tasks', 'activity', 'tools', 'settings', 'channels'];
 
   @override
   Widget build(BuildContext context) {
@@ -35,13 +35,14 @@ class CompanionManagePage extends StatelessWidget {
       child: Scaffold(
         appBar: AppBar(
           title: const Text('夥伴'),
-          bottom: const TabBar(labelPadding: EdgeInsets.symmetric(horizontal: 4), tabs: [
+          bottom: const TabBar(isScrollable: true, tabAlignment: TabAlignment.start, tabs: [
             Tab(text: '記憶'),
             Tab(text: '排程'),
             Tab(text: '任務'),
             Tab(text: '動態'),
             Tab(text: '工具'),
             Tab(text: '設定'),
+            Tab(text: '訊息平台'),
           ]),
         ),
         body: TabBarView(children: [
@@ -51,10 +52,77 @@ class CompanionManagePage extends StatelessWidget {
           _ActivityTab(api: api, schedule: schedule),
           ToolCatalog(api: api),
           CompanionSettingsForm(key: ObjectKey(api), api: api),
+          _ChannelsTab(api: api),
         ]),
       ),
     );
   }
+}
+
+class _ChannelsTab extends StatefulWidget {
+  const _ChannelsTab({required this.api});
+  final CompanionApi api;
+
+  @override
+  State<_ChannelsTab> createState() => _ChannelsTabState();
+}
+
+class _ChannelsTabState extends State<_ChannelsTab> {
+  @override
+  void initState() {
+    super.initState();
+    unawaited(widget.api.refresh());
+  }
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: widget.api,
+    builder: (context, _) {
+      final api = widget.api;
+      final info = api.info;
+      final channels = {for (final channel in info?.channels ?? const <CompanionChannel>[]) channel.kind: channel};
+      return ListView(
+        padding: const EdgeInsets.symmetric(vertical: 8),
+        children: [
+          if (api.loading) const LinearProgressIndicator(),
+          if (api.error != null)
+            ListTile(title: const Text('無法更新訊息平台狀態'), subtitle: Text(errorText('${api.error}'))),
+          if (info != null && !info.supportsChannels)
+            const ListTile(title: Text('這個 bridge 版本尚未提供訊息平台狀態。')),
+          for (final (kind, name) in const [('telegram', 'Telegram'), ('discord', 'Discord'), ('imessage', 'iMessage')])
+            ListTile(
+              title: Text(name),
+              subtitle: Text(switch (channels[kind]) {
+                (state: 'ready', :final inbound, :final reactions, kind: _) =>
+                  [inbound ? '可收發訊息' : '只能傳送訊息', if (reactions) '支援表情回應'].join(' · '),
+                (state: 'connecting', inbound: _, reactions: _, kind: _) => '連線中',
+                (state: 'retrying', inbound: _, reactions: _, kind: _) => '重試連線中',
+                (state: 'stopped', inbound: _, reactions: _, kind: _) => '已停止',
+                (state: 'unavailable', inbound: _, reactions: _, kind: _) => '無法使用',
+                null when info?.supportsChannels == true => '未設定',
+                _ => '狀態未知',
+              }),
+            ),
+          const ExpansionTile(
+            title: Text('設定訊息平台'),
+            childrenPadding: EdgeInsets.fromLTRB(16, 0, 16, 16),
+            expandedCrossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('在電腦的 bridge config.yaml 編輯 companion.channels，設定後重啟 bridge。憑證不會顯示在此。'),
+              SizedBox(height: 8),
+              Text('Telegram：telegram.token、allowedChatIds。\nDiscord：discord.token、allowedChannelIds、allowedUserIds。\niMessage：imessage.mode 設為 bluebubbles（baseUrl、password）或 macos（只能傳送），並設定 allowedChatIds。'),
+            ],
+          ),
+          ListTile(
+            leading: const Icon(Icons.refresh),
+            title: const Text('重新整理'),
+            enabled: !api.loading,
+            onTap: api.refresh,
+          ),
+        ],
+      );
+    },
+  );
 }
 
 Future<T?> _guard<T>(BuildContext context, Future<T> Function() run) async {

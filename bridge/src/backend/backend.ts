@@ -10,6 +10,7 @@ export interface AgentBackend {
   readonly running: boolean;
   readonly capabilities: acp.AgentCapabilities | undefined;
   readonly supportsSteering: boolean;
+  cancelSteering?(sessionId: string, promptId: string): boolean;
   /** `session/fork` can start from a given message (editing a sent prompt). */
   readonly supportsForkAtMessage: boolean;
   readonly inflight: number;

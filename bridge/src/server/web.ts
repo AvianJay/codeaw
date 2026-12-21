@@ -46,7 +46,7 @@ export function findWebRoot(): string | undefined {
 
 /** Public app assets only; /api and /acp remain under the bridge's auth handlers. */
 export function serveWeb(req: http.IncomingMessage, res: http.ServerResponse, pathname: string, root?: string): boolean {
-  if (!root || !["GET", "HEAD"].includes(req.method ?? "") || /^\/(api|acp)(\/|$)/.test(pathname)) return false;
+  if (!root || !["GET", "HEAD"].includes(req.method ?? "") || /^\/(api|acp|mcp)(\/|$)/.test(pathname)) return false;
   let decoded: string;
   try { decoded = decodeURIComponent(pathname); } catch { return false; }
   const parts = decoded.split("/");

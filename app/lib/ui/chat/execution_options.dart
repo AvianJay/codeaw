@@ -5,6 +5,7 @@ import 'package:go_router/go_router.dart';
 import '../../app_state.dart';
 import '../../data/execution_view.dart';
 import '../../data/session_controller.dart';
+import '../../data/tool_display.dart';
 import '../common/adaptive.dart';
 import '../companion/persona_files.dart';
 import '../usage/run_activity.dart';
@@ -83,6 +84,50 @@ Future<void> showExecutionOptions(
   }
 }
 
+String companionPermissionTitle(Map<String, dynamic> tool) {
+  final capability = (tool['_meta'] as Map?)?['codeaw'];
+  final action = switch (tool['rawInput']) { Map input => input['action'], _ => null };
+  return switch ((capability is Map ? capability['capability'] : null, action)) {
+    ('orchestrator.workers', 'spawn') => '委派工作給協作者',
+    ('orchestrator.workers', 'message') => '傳送後續工作給協作者',
+    ('orchestrator.workers', 'cancel') => '停止協作者',
+    ('orchestrator.git', 'create_pr') => '開啟 Pull Request',
+    _ => toolTitle(title: tool['title'] as String?, name: tool['name'] as String?, kind: tool['kind'] as String?, metadata: tool['_meta']),
+  };
+}
+
+String? companionPermissionSummary(Map<String, dynamic> tool) {
+  final meta = (tool['_meta'] as Map?)?['codeaw'];
+  final input = tool['rawInput'];
+  if (meta is! Map || input is! Map) return null;
+  final fields = switch ((meta['capability'], input['action'])) {
+    ('orchestrator.workers', 'spawn') => ['agentId', 'cwd'],
+    ('orchestrator.git', 'create_pr') => ['title', 'head', 'base'],
+    _ => const <String>[],
+  };
+  final summary = [
+    for (final field in fields)
+      if (input[field] case final String value when value.isNotEmpty) '${_permissionLabels[field]}：$value',
+  ].join(' · ');
+  return summary.isEmpty ? null : summary;
+}
+
+const _permissionLabels = {
+  'action': '動作', 'agentId': '協作者', 'cwd': '工作目錄', 'prompt': '任務內容',
+  'ticketId': '任務編號', 'title': '標題', 'head': '來源分支', 'base': '目標分支',
+  'body': '說明', 'command': '指令', 'draft': '草稿', 'model': '模型', 'effort': '推理強度',
+};
+
+String _permissionText(Object? value) => switch (value) {
+  Map map => [
+    for (final entry in map.entries)
+      '${_permissionLabels[entry.key] ?? entry.key}：${_permissionText(entry.value)}',
+  ].join('\n'),
+  List list => list.map(_permissionText).join('\n'),
+  null => '未提供',
+  _ => '$value',
+};
+
 /// Inspect the original request without sending a decision or inferring an authorization.
 class PermissionPreview extends StatelessWidget {
   const PermissionPreview({
@@ -97,6 +142,7 @@ class PermissionPreview extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final tool = request.toolCall;
+    final companion = controller.agentId == 'companion';
     final meta = (tool['_meta'] as Map?)?['codeaw'];
     final effects = meta is Map ? meta['effects'] : null;
     final kind = tool['kind'];
@@ -138,7 +184,7 @@ class PermissionPreview extends StatelessWidget {
             shrinkWrap: true,
             padding: const EdgeInsets.fromLTRB(24, 4, 24, 24),
             children: [
-              Text(request.title, style: Theme.of(ctx).textTheme.titleMedium),
+              Text(companion ? companionPermissionTitle(tool) : request.title, style: Theme.of(ctx).textTheme.titleMedium),
               const SizedBox(height: 12),
               SelectableText(
                 [
@@ -159,19 +205,28 @@ class PermissionPreview extends StatelessWidget {
                 SelectableText(changes),
                 const Divider(height: 28),
               ],
-              SelectableText(
-                const JsonEncoder.withIndent('  ').convert({
-                  '輸入': ?input,
+              if (companion)
+                SelectableText(_permissionText({
+                  if (input is Map) ...input else if (input != null) '輸入': input,
                   if (tool['locations'] != null) '位置': tool['locations'],
                   if (tool['content'] != null) '內容': tool['content'],
-                  if (input == null && detail != null) '摘要': detail,
-                  if (input == null &&
-                      detail == null &&
-                      tool['content'] == null)
-                    '提示': '未提供完整參數',
-                }),
-                style: const TextStyle(fontFamily: 'monospace', fontSize: 13),
-              ),
+                  if (input == null) '摘要': ?detail,
+                  if (input == null && detail == null && tool['content'] == null) '提示': '未提供完整參數',
+                }))
+              else
+                SelectableText(
+                  const JsonEncoder.withIndent('  ').convert({
+                    '輸入': ?input,
+                    if (tool['locations'] != null) '位置': tool['locations'],
+                    if (tool['content'] != null) '內容': tool['content'],
+                    if (input == null && detail != null) '摘要': detail,
+                    if (input == null &&
+                        detail == null &&
+                        tool['content'] == null)
+                      '提示': '未提供完整參數',
+                  }),
+                  style: const TextStyle(fontFamily: 'monospace', fontSize: 13),
+                ),
               TextButton(
                 onPressed: () => Navigator.pop(ctx),
                 child: const Text('返回'),

@@ -8,7 +8,6 @@ import '../../data/companion.dart';
 import '../../data/session_controller.dart';
 import '../../data/timeline.dart';
 import '../chat/chat_page.dart';
-import '../chat/execution_options.dart';
 import '../common/adaptive.dart';
 import '../common/error_text.dart';
 import 'companion_manage.dart';
@@ -19,7 +18,7 @@ import 'pet_pose.dart';
 import 'pet_sprite.dart';
 import 'persona_files.dart';
 
-/// The companion's own screen: its main chat under a header with the animated pet.
+/// The companion's main chat.
 class CompanionPage extends StatefulWidget {
   const CompanionPage({super.key});
 
@@ -92,22 +91,13 @@ class _CompanionPageState extends State<CompanionPage> {
     return ListenableBuilder(
       listenable: api,
       builder: (context, _) {
-        final name = api.info?.name ?? client.companion?.name ?? '喵喵';
+        final name = api.info?.configuredName ?? client.companion?.name ?? defaultCompanionName;
         final petId = api.info == null ? client.companion?.petId : api.info!.petId;
         return ChatPage(
           key: ValueKey('companion:$id'),
           sessionId: id,
           appBarBuilder: (context, c) => _CompanionHeader(controller: c, name: name, petId: petId, paused: api.info?.json['paused'] == true),
-          emptyBuilder: (context) => Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              PetSprite(petId: petId, mood: PetMood.waving, size: 120),
-              const SizedBox(height: 12),
-              Text('嗨，我是$name', style: Theme.of(context).textTheme.titleMedium),
-              const SizedBox(height: 4),
-              Text('想聊什麼、要我幫忙做什麼，或請我之後提醒你都可以', style: TextStyle(color: Theme.of(context).colorScheme.outline, fontSize: 13)),
-            ],
-          ),
+          emptyBuilder: (context) => Text('嗨，我是$name', style: Theme.of(context).textTheme.titleMedium),
         );
       },
     );
@@ -144,7 +134,7 @@ class _CompanionHeader extends StatefulWidget implements PreferredSizeWidget {
   final String? petId;
 
   @override
-  Size get preferredSize => const Size.fromHeight(68);
+  Size get preferredSize => const Size.fromHeight(kToolbarHeight);
 
   @override
   State<_CompanionHeader> createState() => _CompanionHeaderState();
@@ -175,12 +165,11 @@ class _CompanionHeaderState extends State<_CompanionHeader> {
       PetMood.waiting => '等你回覆',
       PetMood.thinking => '正在想…',
       PetMood.responding => '正在回覆…',
-      PetMood.review => timeline.activeTool?.title ?? '正在檢查…',
-      PetMood.working || PetMood.running => timeline.activeTool?.title ?? '工作中…',
+      PetMood.review => '正在檢查…',
+      PetMood.working || PetMood.running => '工作中…',
       _ => !c.client.isOnline ? '電腦離線' : widget.paused ? '已暫停' : '在線上',
     };
     return AppBar(
-      toolbarHeight: 68,
       automaticallyImplyLeading: false,
       leading: useWideLayout(context)
           ? null
@@ -195,7 +184,7 @@ class _CompanionHeaderState extends State<_CompanionHeader> {
             allowEffects: c.client.isOnline && c.attached && !c.loading && !widget.paused,
             petId: widget.petId,
             mood: _mood,
-            size: 52,
+            size: 36,
             onTap: () => context.push('/companion/manage?tab=settings'),
           ),
           const SizedBox(width: 10),
@@ -218,20 +207,16 @@ class _CompanionHeaderState extends State<_CompanionHeader> {
         ],
       ),
       actions: [
-        IconButton(
-          tooltip: '記憶',
-          icon: const Icon(Icons.psychology_alt_outlined),
-          onPressed: () => context.push('/companion/manage?tab=memory'),
-        ),
-        IconButton(
-          tooltip: '排程與任務',
-          icon: const Icon(Icons.alarm_rounded),
-          onPressed: () => context.push(widget.paused ? '/companion/manage?tab=tasks' : '/companion/manage?tab=schedules'),
-        ),
-        IconButton(
-          tooltip: '顯示與執行紀錄',
-          icon: const Icon(Icons.tune_rounded),
-          onPressed: () => showExecutionOptions(context, c, companionSettings: true),
+        PopupMenuButton<String>(
+          tooltip: '管理夥伴',
+          onSelected: (tab) => context.push('/companion/manage?tab=$tab'),
+          itemBuilder: (context) => const [
+            PopupMenuItem(value: 'settings', child: Text('設定')),
+            PopupMenuItem(value: 'memory', child: Text('記憶')),
+            PopupMenuItem(value: 'schedules', child: Text('排程')),
+            PopupMenuItem(value: 'tasks', child: Text('任務')),
+            PopupMenuItem(value: 'channels', child: Text('訊息平台')),
+          ],
         ),
       ],
     );

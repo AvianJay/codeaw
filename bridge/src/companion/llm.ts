@@ -199,6 +199,7 @@ export class ResponsesClient {
     }
     if (!res.body) throw new LlmError("Empty response stream", undefined, true);
     const items = new Map<number, any>();
+    const completedWebCalls = new Set<string>();
     let text = "";
     let final: any;
     let failure: string | undefined;
@@ -223,9 +224,8 @@ export class ResponsesClient {
         case "response.output_item.done":
           items.set(typeof data.output_index === "number" ? data.output_index : items.size, data.item);
           if (data.item?.type === "web_search_call") {
-            const action = data.item.action ?? {};
-            handlers.onServerTool?.({ id: String(data.item.id ?? data.output_index), name: "web_search",
-              status: data.item.status === "failed" ? "failed" : "completed", detail: action.query ?? action.url });
+            completedWebCalls.add(String(data.item.id ?? data.output_index));
+            this.emitWebResult(data.item, data.output_index, handlers);
           }
           break;
         case "response.completed":
@@ -247,17 +247,27 @@ export class ResponsesClient {
     const streamed = [...items.entries()].sort(([a], [b]) => a - b).map(([, item]) => item);
     // Prefer whichever list knows more items; translating gateways sometimes leave one sparse.
     const output = streamed.length > finalOutput.length ? streamed : finalOutput;
+    for (const [index, item] of finalOutput.entries()) {
+      if (item?.type === "web_search_call" && !completedWebCalls.has(String(item.id ?? index))) this.emitWebResult(item, index, handlers);
+    }
     const result = this.collect({ ...(final ?? {}), output }, handlers, false);
     if (!result.text && text) {
       result.text = text;
       result.items.unshift({ type: "message", role: "assistant", content: [{ type: "output_text", text }] });
     }
+    if (!text && result.text) handlers.onText?.(result.text);
     return result;
+  }
+
+  private emitWebResult(item: any, index: number, handlers: StreamHandlers) {
+    handlers.onServerTool?.({ id: String(item.id ?? index), name: "web_search",
+      status: item.status === "failed" ? "failed" : "completed", detail: item.action?.query ?? item.action?.url });
   }
 
   private collect(response: any, handlers: StreamHandlers, emit: boolean): TurnResult {
     const result: TurnResult = { text: "", calls: [], items: [] };
-    for (const item of Array.isArray(response?.output) ? response.output : []) {
+    for (const [index, item] of (Array.isArray(response?.output) ? response.output : []).entries()) {
+      if (emit && item?.type === "web_search_call") this.emitWebResult(item, index, handlers);
       if (item?.type === "message") {
         const parts = (Array.isArray(item.content) ? item.content : []).filter((c: any) => c?.type === "output_text" && typeof c.text === "string");
         const text = parts.map((c: any) => c.text).join("");

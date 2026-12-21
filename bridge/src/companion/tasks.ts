@@ -13,12 +13,12 @@ const Trigger = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('interval'), everyMinutes: z.number().int().min(5).max(10080) }).strict(),
   z.object({ kind: z.literal('after'), taskId: z.string().uuid() }).strict(),
 ]);
-const Template = z.object({
+export const TaskTemplateSchema = z.object({
   id: z.string().uuid(), label: z.string().trim().min(1).max(80), prompt: z.string().trim().min(1).max(8000),
   trigger: Trigger, delivery: z.enum(['notify', 'silent']), memory: z.string().min(1).max(128).optional(),
   worker: z.object({ sessionId: z.string().min(1), fingerprint: z.string().length(64) }).strict().optional(),
 }).strict();
-export type TaskTemplate = z.infer<typeof Template>;
+export type TaskTemplate = z.infer<typeof TaskTemplateSchema>;
 export interface Task extends TaskTemplate {
   state: 'active' | 'paused' | 'archived'; createdAt: number; next?: number; baseline?: string;
   history: Attempt[];
@@ -60,7 +60,7 @@ export class TaskStore {
         if (data.version !== 1 || !Array.isArray(data.tasks)) throw new Error();
         let recovered = false;
         for (const t of data.tasks) {
-          Template.strip().parse(t);
+          TaskTemplateSchema.strip().parse(t);
           if (!['active', 'paused', 'archived'].includes(t.state) || !Array.isArray(t.history) ||
               (t.next !== undefined && (!['daily','interval'].includes(t.trigger.kind) || !Number.isSafeInteger(t.next)))) throw new Error();
           for (const a of t.history) if (a.status === 'running') { a.status = 'interrupted'; recovered = true; }
@@ -85,10 +85,10 @@ export class TaskStore {
   }
   create(input: unknown) {
     this.check();
-    const spec = Template.parse(input);
+    const spec = TaskTemplateSchema.parse(input);
     const existing = this.tasks.find(t => t.id === spec.id);
     if (existing) {
-      if (JSON.stringify(Template.strip().parse(existing)) !== JSON.stringify(spec)) throw new Error('Task ID already used');
+      if (JSON.stringify(TaskTemplateSchema.strip().parse(existing)) !== JSON.stringify(spec)) throw new Error('Task ID already used');
       return existing.id;
     }
     if (this.tasks.filter(t => t.state !== 'archived').length >= 100) throw new Error('Task limit reached');

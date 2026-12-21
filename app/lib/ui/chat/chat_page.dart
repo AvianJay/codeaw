@@ -128,7 +128,7 @@ class _ChatPageState extends State<ChatPage> {
             final wide = constraints.maxWidth >= 1000;
             final compact = constraints.maxWidth < 600 || !useWideLayout(context);
             // Subagent controls appear once the conversation has delegated work.
-            final subagentCount = c.timeline.subagents.length;
+            final subagentCount = c.agentId == 'companion' ? 0 : c.timeline.subagents.length;
             final drawer = !wide && subagentCount > 0;
             final showSubagents = subagentCount > 0 && (_showSubagents ?? true);
             return Scaffold(
@@ -268,7 +268,7 @@ class _ChatPageState extends State<ChatPage> {
                                   content: Text(errorText(c.error!)),
                                   actions: [TextButton(onPressed: c.attach, child: const Text('重試'))],
                                 ),
-                              if (c.timeline.planChecklist.isNotEmpty) PlanPanel(c.timeline.planChecklist),
+                              if (c.agentId != 'companion' && c.timeline.planChecklist.isNotEmpty) PlanPanel(c.timeline.planChecklist),
                             ],
                           ),
                         ),
@@ -375,6 +375,9 @@ class _TimelineList extends StatelessWidget {
         itemCount: items.length + extra + (older ? 1 : 0),
         itemBuilder: (context, index) {
           if (extra == 1 && index == 0) {
+            if (controller.agentId == 'companion') {
+              return CompanionWorkingStatus(timeline: controller.timeline);
+            }
             return WorkingIndicator(
               key: ValueKey('working:${controller.sessionId}'),
               timeline: controller.timeline,
@@ -440,8 +443,12 @@ class _PendingBar extends StatelessWidget {
     final req = controller.pending.values.first;
     final scheme = Theme.of(context).colorScheme;
     final toolKind = req.toolCall['kind'] as String?;
+    final companion = controller.agentId == 'companion';
     final accent = req.isPermission ? scheme.warning : scheme.tertiary;
-    final detail = req.isPermission ? _detail(req) : null;
+    final detail = req.isPermission ? (companion ? companionPermissionSummary(req.toolCall) : null) ?? _detail(req) : null;
+    final title = !req.isPermission ? req.title : companion
+        ? '需要批准：${companionPermissionTitle(req.toolCall)}'
+        : '需要批准：${toolTitle(title: req.title, name: req.toolCall['name'] as String?, kind: toolKind, rawInput: req.toolCall['rawInput'], metadata: req.toolCall['_meta'])}';
     return Material(
       color: Color.alphaBlend(accent.withValues(alpha: .08), scheme.surfaceContainerLow),
       shape: Border(top: BorderSide(color: accent.withValues(alpha: .4))),
@@ -467,7 +474,7 @@ class _PendingBar extends StatelessWidget {
                   const SizedBox(width: 10),
                   Expanded(
                     child: Text(
-                      req.isPermission ? '需要批准：${toolTitle(title: req.title, name: req.toolCall['name'] as String?, kind: toolKind, rawInput: req.toolCall['rawInput'], metadata: req.toolCall['_meta'])}' : req.title,
+                      title,
                       maxLines: 3,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(fontWeight: FontWeight.w600, fontSize: 14, height: 1.35, color: scheme.onSurface),

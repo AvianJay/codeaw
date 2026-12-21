@@ -59,6 +59,12 @@ export class PathGuard {
     return this.privateRoots.some(root => isInside(root, real));
   }
 
+  gitExclusions(root: string): string[] {
+    this.resolve(root);
+    return this.privateRoots.filter(dir => isInside(root, dir))
+      .map(dir => ":(top,exclude,literal)" + path.relative(root, dir).replace(/\\/g, "/"));
+  }
+
   get allowsAllPaths(): boolean { return this.allowAllPaths(); }
 
   roots(): { path: string; source: "config" | "session" | "filesystem" }[] {
@@ -312,7 +318,7 @@ async function git(cwd: string, args: string[]): Promise<string> {
   return stdout;
 }
 
-export async function gitStatus(guard: PathGuard, cwdParam: unknown) {
+export async function gitStatus(guard: PathGuard, cwdParam: unknown, workspaceOnly = false) {
   const cwd = guard.resolve(cwdParam);
   let root: string;
   try {
@@ -321,7 +327,8 @@ export async function gitStatus(guard: PathGuard, cwdParam: unknown) {
     return { files: [] as unknown[] };
   }
   const branch = (await git(cwd, ["rev-parse", "--abbrev-ref", "HEAD"]).catch(() => "")).trim() || undefined;
-  const raw = await git(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
+  const excluded = workspaceOnly ? guard.gitExclusions(root) : [];
+  const raw = await git(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all", ...(excluded.length ? ["--", ...excluded] : [])]);
   const parts = raw.split("\0");
   const files: { path: string; index: string; worktree: string; origPath?: string }[] = [];
   for (let i = 0; i < parts.length; i++) {
@@ -337,12 +344,14 @@ export async function gitStatus(guard: PathGuard, cwdParam: unknown) {
   return { root: path.normalize(root), branch, files };
 }
 
-export async function gitDiff(guard: PathGuard, cwdParam: unknown, fileParam: unknown, staged: unknown) {
+export async function gitDiff(guard: PathGuard, cwdParam: unknown, fileParam: unknown, staged: unknown, workspaceOnly = false) {
   const cwd = guard.resolve(cwdParam);
   const file = fileParam === undefined || fileParam === null ? undefined : guard.resolve(fileParam);
   const args = ["diff", "--no-color", "--no-ext-diff"];
+  const excluded = workspaceOnly ? guard.gitExclusions((await git(cwd, ["rev-parse", "--show-toplevel"])).trim()) : [];
+  if (workspaceOnly) args.push("--no-textconv");
   if (staged === true) args.push("--cached");
-  if (file) args.push("--", file);
+  if (file || excluded.length) args.push("--", ...(file ? [file] : []), ...excluded);
   let diff = await git(cwd, args).catch((err: Error) => {
     throw acp.RequestError.invalidParams(undefined, `git diff failed: ${err.message}`);
   });
