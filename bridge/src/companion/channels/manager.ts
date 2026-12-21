@@ -58,13 +58,15 @@ export class ChannelManager {
     if (this.seen.size > 1024) this.seen.delete(this.seen.values().next().value!);
     const thread = channelThread(message);
     this.queued++;
+    let stage = "reply";
     const done = (this.pending.get(thread) ?? Promise.resolve()).then(async () => {
       if (adapter !== this.adapters.get(message.kind)) return;
       const reply = await this.reply({ ...message, text: message.text.slice(0, 8000) });
       if (reply?.trim() && adapter === this.adapters.get(message.kind)) {
+        stage = "send";
         await adapter.send({ chatId: message.chatId, text: reply, replyTo: message.messageId });
       }
-    }).catch(() => undefined).finally(() => {
+    }).catch(() => { log.warn(`Channel ${message.kind} ${stage} failed`); }).finally(() => {
       this.queued--;
       if (this.pending.get(thread) === done) this.pending.delete(thread);
     });

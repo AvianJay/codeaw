@@ -485,7 +485,7 @@ describe("companion agent", () => {
     expect(service.memory.read("new-fact")?.body).toBe("extracted");
   });
 
-  it.each(["fetch_url", "web_search", "neither"])("only auto-saves memory in a turn without web content (%s)", async source => {
+  it.each(["fetch_url", "parallel_fetch", "web_search", "neither"])("only auto-saves memory in a turn without web content (%s)", async source => {
     const gateway = new FakeGateway();
     const modelFetch = gateway.fetch;
     gateway.fetch = (url, init) => String(url) === "https://fixture.test/web"
@@ -500,6 +500,12 @@ describe("companion agent", () => {
       type: "response.completed", response: { status: "completed", output: [
         { type: "web_search_call", id: "web", status: "completed" },
         { type: "function_call", name: "memory_write", call_id: "remember_web", arguments: JSON.stringify(memory) },
+      ] },
+    }]));
+    else if (source === "parallel_fetch") gateway.steps.push(() => sseResponse([{
+      type: "response.completed", response: { status: "completed", output: [
+        { type: "function_call", name: "memory_write", call_id: "remember_web", arguments: JSON.stringify(memory) },
+        { type: "function_call", name: "fetch_url", call_id: "read_web", arguments: '{"url":"https://fixture.test/web"}' },
       ] },
     }]));
     else gateway.steps.push(call("memory_write", memory));

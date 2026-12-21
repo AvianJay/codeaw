@@ -124,6 +124,45 @@ describe("workflow records and tools", () => {
 });
 
 describe("worker lifecycles", () => {
+  it.each([{ paused: true }, { enabled: false }, { orchestratorMode: false }])(
+    "cancels a running native worker when configuring %j", async patch => {
+      const fetchImpl = vi.fn<typeof fetch>(async (_url, init) => {
+        const signal = init?.signal!;
+        return new Promise((_resolve, reject) => {
+          signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+        });
+      });
+      const bridge = await startTestBridge({ companion: { apiKey: "fixture-key", baseUrl: "http://gateway.test", model: "test" }, fetchImpl });
+      try {
+        fs.writeFileSync(bridge.loaded.file, JSON.stringify(bridge.loaded.config));
+        const service = bridge.bridge.companion;
+        const host = service.orchestratorHost;
+        const spawn = await host.spawn({ agentId: "companion", prompt: "Think" }, ctx);
+        await vi.waitFor(() => expect(fetchImpl).toHaveBeenCalledTimes(1));
+        service.configure(patch);
+        expect(fetchImpl.mock.calls[0][1]?.signal?.aborted).toBe(true);
+        expect(await host.status(spawn, 1000, ctx)).toMatchObject({ status: "cancelled" });
+      } finally { await bridge.stop(); }
+    },
+  );
+
+  it("cancels an ACP turn whose dispatch finishes after stop", async () => {
+    let dispatch!: (run: { runId: string; done: Promise<{ status: "cancelled" }> }) => void;
+    const manager = {
+      mcpCreateConversation: vi.fn().mockResolvedValue({ sessionId: "codex:child", cwd: root }),
+      startDelegatedConversation: vi.fn().mockImplementation(() => new Promise(resolve => { dispatch = resolve; })),
+      cancelRun: vi.fn().mockResolvedValue(undefined),
+    };
+    const host = new CompanionOrchestratorHost(store, { client: () => ({ stream: vi.fn() }), model: () => "default", manager: () => manager });
+    const spawning = host.spawn({ agentId: "codex", prompt: "Work" }, ctx);
+    await vi.waitFor(() => expect(manager.startDelegatedConversation).toHaveBeenCalledTimes(1));
+    await host.stop();
+    dispatch({ runId: "bridge-run", done: Promise.resolve({ status: "cancelled" }) });
+    await expect(spawning).rejects.toThrow("Worker launch cancelled");
+    expect(manager.cancelRun).toHaveBeenCalledExactlyOnceWith({ sessionId: "codex:child", runId: "bridge-run" });
+    expect(store.listSubAgents()).toEqual([]);
+  });
+
   it("charges the caller's meter for native model requests and blocks dispatch when exhausted", async () => {
     let calls = 0;
     const afterModel = vi.fn();

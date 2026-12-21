@@ -45,7 +45,7 @@ export class IMessageAdapter implements ChannelAdapter {
     return result?.data;
   }
 
-  start(onMessage: (message: InboundMessage) => void): void {
+  start(onMessage: (message: InboundMessage) => void | false): void {
     if (this.control || !this.config.allowedChatIds.length) return;
     this.control = new AbortController();
     if (this.config.mode !== "bluebubbles") return;
@@ -56,14 +56,15 @@ export class IMessageAdapter implements ChannelAdapter {
       let next = this.after;
       for (const row of rows) {
         if (!Number.isSafeInteger(row?.dateCreated) || row.dateCreated < this.after) continue;
-        next = Math.max(next, row.dateCreated);
         const chatId = row.chats?.find((chat: { guid?: string }) => typeof chat?.guid === "string" &&
           chat.guid.startsWith("iMessage;-;") && this.config.allowedChatIds.includes(chat.guid))?.guid;
-        if (!chatId || row.isFromMe !== false || typeof row.guid !== "string" || this.seen.has(row.guid) ||
-            typeof row.text !== "string" || !row.text.trim() || typeof row.handle?.address !== "string") continue;
-        this.seen.add(row.guid);
-        if (this.seen.size > 512) this.seen.delete(this.seen.values().next().value!);
-        onMessage({ kind: this.kind, chatId, senderId: row.handle.address, messageId: row.guid, text: row.text });
+        if (chatId && row.isFromMe === false && typeof row.guid === "string" && !this.seen.has(row.guid) &&
+            typeof row.text === "string" && row.text.trim() && typeof row.handle?.address === "string") {
+          if (onMessage({ kind: this.kind, chatId, senderId: row.handle.address, messageId: row.guid, text: row.text }) === false) break;
+          this.seen.add(row.guid);
+          if (this.seen.size > 512) this.seen.delete(this.seen.values().next().value!);
+        }
+        next = Math.max(next, row.dateCreated);
       }
       this.after = next;
     }, 2000);
