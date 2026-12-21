@@ -98,6 +98,7 @@ interface QueuedPrompt {
   blocks: acp.ContentBlock[];
   /** Extra `_meta.codeaw` for the agent, e.g. a companion wake-up. */
   meta?: Record<string, unknown>;
+  done: Promise<acp.PromptResponse>;
   resolve: (r: acp.PromptResponse) => void;
   reject: (e: unknown) => void;
 }
@@ -258,6 +259,7 @@ export class SessionManager implements AgentHandlers, McpHost {
   private sweepTimer?: NodeJS.Timeout;
   private followTimer?: NodeJS.Timeout;
   private following = false;
+  private readonly followingSessions = new Map<string, Promise<void>>();
   /** Chats whose catch-up failed, and when to try again. */
   private readonly followRetry = new Map<string, number>();
   /** Chats whose turn here just ended, while the desktop app's own process for them is being closed. */
@@ -529,11 +531,7 @@ export class SessionManager implements AgentHandlers, McpHost {
     if (busy) {
       this.logUserMessage(s, blocks, promptId, { ...logged, queued: true });
       this.receipt(s, promptId, "received");
-      const done = new Promise<acp.PromptResponse>((resolve, reject) => {
-        s.queue.push({ runId, promptId, blocks, meta, resolve, reject });
-        this.emitState(s);
-        this.startNext(s);
-      });
+      const done = this.enqueuePrompt(s, runId, promptId, blocks, meta);
       done.catch(() => undefined);
       return { outcome: "queued", promptId, done };
     }
@@ -859,19 +857,29 @@ export class SessionManager implements AgentHandlers, McpHost {
     this.following = true;
     try {
       for (const s of [...this.sessions.values()]) {
-        if (!s.subscribers.size || s.turn || s.activating || s.pending.size || s.queue.length) continue;
-        if (this.importing.has(s.id) || this.rebuilding.has(s.id) || (this.followRetry.get(s.id) ?? 0) > now) continue;
-        // A chat the desktop app opened after codeaw's last turn in it: the app's turns are followed from here on.
-        if (!this.passive(s) && !(await this.yieldToDesktop(s))) continue;
-        if (s.turn || s.activating || s.pending.size || s.queue.length || this.rebuilding.has(s.id)) continue;
-        const moved = this.movedElsewhere(s);
-        if (!moved || !this.turnOver(s, moved, now)) continue;
-        if (!(await this.catchUp(s))) continue;
-        if (!s.turn && !s.activating && !s.queue.length && !s.pending.size) await this.releaseBackend(s);
+        if (s.subscribers.size) await this.followSession(s, now);
       }
     } finally {
       this.following = false;
     }
+  }
+
+  private followSession(s: BridgeSession, now = Date.now()): Promise<void> {
+    const running = this.followingSessions.get(s.id);
+    if (running) return running;
+    const follow = (async () => {
+      if (this.shuttingDown || s.turn || s.activating || s.pending.size || s.queue.length) return;
+      if (this.importing.has(s.id) || this.rebuilding.has(s.id) || (this.followRetry.get(s.id) ?? 0) > now) return;
+      // A chat the desktop app opened after codeaw's last turn in it: the app's turns are followed from here on.
+      if (!this.passive(s) && !(await this.yieldToDesktop(s))) return;
+      if (s.turn || s.activating || s.pending.size || s.queue.length || this.rebuilding.has(s.id)) return;
+      const moved = this.movedElsewhere(s);
+      if (!moved || !this.turnOver(s, moved, now)) return;
+      if (!(await this.catchUp(s))) return;
+      if (!s.turn && !s.activating && !s.queue.length && !s.pending.size) await this.releaseBackend(s);
+    })().finally(() => this.followingSessions.delete(s.id));
+    this.followingSessions.set(s.id, follow);
+    return follow;
   }
 
   /**
@@ -2332,7 +2340,9 @@ export class SessionManager implements AgentHandlers, McpHost {
   }
 
   async externalTranscript(sessionId: string, cursor?: string) {
-    const s = await this.externalSession(sessionId);
+    const initial = await this.externalSession(sessionId);
+    await this.followSession(initial);
+    const s = this.requireLoaded(sessionId);
     return {
       ...this.externalSessionInfo(sessionId),
       permissions: this.externalInbox().pending.filter(p => p.sessionId === sessionId && p.kind === "permission"),
@@ -2545,8 +2555,12 @@ export class SessionManager implements AgentHandlers, McpHost {
     };
   }
 
-  private duplicatePrompt(s: BridgeSession, promptId: string): acp.PromptResponse | Promise<acp.PromptResponse> | undefined {
+  private duplicatePrompt(s: BridgeSession, promptId: string, waitForQueued: boolean): acp.PromptResponse | Promise<acp.PromptResponse> | undefined {
     const cancelled = this.dequeueStates(s).get(promptId)?.cancelled;
+    if (!cancelled && waitForQueued) {
+      const queued = s.queue.find(q => q.promptId === promptId);
+      if (queued) return queued.done;
+    }
     if (!cancelled && !this.receiptStates(s).has(promptId) && !this.runs.find(s.id, promptId)) return;
     if (!cancelled && s.turn?.promptId === promptId) return s.turn.done;
     return { stopReason: cancelled ? "cancelled" : "end_turn", _meta: { codeaw: { duplicate: true, promptId } } };
@@ -2561,7 +2575,7 @@ export class SessionManager implements AgentHandlers, McpHost {
       throw acp.RequestError.invalidParams(undefined, "Invalid clientPromptId");
     }
     const promptId = clientPromptId ?? crypto.randomUUID();
-    const duplicate = this.duplicatePrompt(s, promptId);
+    const duplicate = this.duplicatePrompt(s, promptId, !!externalAccepted);
     if (duplicate) { externalAccepted?.(); return duplicate; }
     this.requireRuntime();
     if (!s.turn && s.queue.length === 0 && this.desktopHolder(s)?.busy) {
@@ -2570,7 +2584,7 @@ export class SessionManager implements AgentHandlers, McpHost {
     await this.catchUpForSend(s);
     const agent = await this.activeForSend(s);
     // A removal request can race the asynchronous owner/agent connection.
-    const raced = this.duplicatePrompt(s, promptId);
+    const raced = this.duplicatePrompt(s, promptId, !!externalAccepted);
     if (raced) { externalAccepted?.(); return raced; }
     if (s.mcpSettingInProgress) throw acp.RequestError.invalidRequest(undefined, "A chat setting is being applied; try sending again in a moment");
     const blocks = params.prompt;
@@ -2619,13 +2633,8 @@ export class SessionManager implements AgentHandlers, McpHost {
     }
     const runId = initialRun ?? create();
     if (busy) {
-      return new Promise<acp.PromptResponse>((resolve, reject) => {
-        s.queue.push({ runId, promptId, blocks, resolve, reject,
-          ...(!externalAccepted && agent.config.transport === "companion" && { meta: { queuedDevicePrompt: true } }) });
-        this.emitState(s);
-        // Steering can decline after the previous turn has already finished.
-        this.startNext(s);
-      });
+      return this.enqueuePrompt(s, runId, promptId, blocks,
+        !externalAccepted && agent.config.transport === "companion" ? { queuedDevicePrompt: true } : undefined);
     }
     // Only a live, device-authored prompt can authorize an immediate image
     // command. A queue, retry or fork must not inherit this authority.
@@ -2727,6 +2736,17 @@ export class SessionManager implements AgentHandlers, McpHost {
       // A turn that failed may still have written the message it was given.
       if (!s.turn) void this.handBack(s);
     })();
+    return done;
+  }
+
+  private enqueuePrompt(s: BridgeSession, runId: string, promptId: string, blocks: acp.ContentBlock[], meta?: Record<string, unknown>) {
+    let resolve!: QueuedPrompt["resolve"];
+    let reject!: QueuedPrompt["reject"];
+    const done = new Promise<acp.PromptResponse>((res, rej) => { resolve = res; reject = rej; });
+    s.queue.push({ runId, promptId, blocks, meta, done, resolve, reject });
+    this.emitState(s);
+    // Steering can decline after the previous turn has already finished.
+    this.startNext(s);
     return done;
   }
 

@@ -7,6 +7,7 @@ import { PassThrough, Readable, Writable } from "node:stream";
 import { afterEach, expect, it, vi } from "vitest";
 import { McpConnection } from "../src/companion/mcp-client.js";
 import { runExternalMcpStdio } from "../src/mcp/stdio.js";
+import { claudeProjectSlug } from "../src/session/native-activity.js";
 import { spawnShell } from "../src/terminal/pty.js";
 import { startTestBridge, TestClient, type TestBridge } from "./helpers.js";
 
@@ -202,6 +203,73 @@ it("reports live permission options, resolves an exact decision, and cancels a b
   await pending();
   expect(await value("cancel_session", { sessionId })).toEqual({ cancelled: true });
   expect(await value("list_inbox")).toMatchObject({ pending: [] });
+});
+
+it("waits on the original queued prompt when an external client retries", async () => {
+  await start();
+  const { sessionId } = await value("create_session", { agentId: "fake", cwd: tb.home });
+  await value("send_message", { sessionId, message: "perm" });
+  const permission = await vi.waitFor(async () => {
+    const { pending } = await value("list_inbox");
+    expect(pending).toHaveLength(1);
+    return pending[0];
+  });
+  const promptId = randomUUID();
+  const args = { sessionId, promptId, message: "echo queued once" };
+  expect(await value("send_message", args)).toMatchObject({ promptId, status: "accepted" });
+  expect(await value("send_message", { ...args, waitMs: 20 })).toMatchObject({ promptId, status: "accepted" });
+  expect(await value("get_session", { sessionId })).toMatchObject({ state: "requires_action", queued: 1 });
+  const retry = value("send_message", { ...args, waitMs: 2500 });
+  const { requestId, runId, revision } = permission;
+  await value("respond_permission", { sessionId, requestId, runId, revision, optionId: "allow" });
+  expect(await retry).toMatchObject({ promptId, status: "completed", stopReason: "end_turn" });
+  const { chunks } = await value("read_session", { sessionId });
+  expect(chunks.filter((chunk: any) => chunk.role === "user" && chunk.promptId === promptId)).toHaveLength(1);
+  expect(chunks.filter((chunk: any) => chunk.role === "assistant").map((chunk: any) => chunk.text).join("")).toContain("queued once");
+});
+
+it("refreshes a finished Claude Desktop turn without any attached Codeaw client", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "codeaw-mcp-follow-"));
+  scratch.push(home);
+  const claudeDir = path.join(home, "claude");
+  const stateFile = path.join(home, "fake-state.json");
+  await start({
+    home, agentId: "claude-fake", claudeProcessAlive: pid => pid === 4242,
+    agent: { env: { FAKE_AGENT_STATE: stateFile, FAKE_AGENT_RELOAD: "1", CLAUDE_CONFIG_DIR: claudeDir } },
+  });
+  const { sessionId } = await value("create_session", { agentId: "claude-fake", cwd: home });
+  await value("send_message", { sessionId, message: "echo from MCP", waitMs: 2500 });
+  const before = await value("read_session", { sessionId });
+  const backendId = sessionId.slice("claude-fake:".length);
+  const transcript = path.join(claudeDir, "projects", claudeProjectSlug(home), `${backendId}.jsonl`);
+  const registry = path.join(claudeDir, "sessions", "4242.json");
+  fs.mkdirSync(path.dirname(transcript), { recursive: true });
+  fs.mkdirSync(path.dirname(registry), { recursive: true });
+  const desktop = (status: string) => fs.writeFileSync(registry, JSON.stringify({
+    pid: 4242, kind: "interactive", sessionId: backendId, entrypoint: "claude-desktop-3p",
+    hostSessionId: "local_y", status, startedAt: Date.now(), updatedAt: Date.now(),
+  }));
+  const at = Date.now() + 5000;
+  const line = (type: string, timestamp: number, content: unknown, stop_reason?: string) =>
+    JSON.stringify({ type, timestamp: new Date(timestamp).toISOString(), message: { role: type, content, stop_reason } }) + "\n";
+  const state = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+  state[backendId].history.push(
+    { sessionUpdate: "user_message_chunk", content: { type: "text", text: "from Desktop" } },
+    { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Desktop answer" } },
+  );
+  fs.writeFileSync(stateFile, JSON.stringify(state));
+  fs.writeFileSync(transcript, line("user", at, "from Desktop"));
+  desktop("busy");
+  expect(await value("read_session", { sessionId, cursor: before.nextCursor })).toMatchObject({ chunks: [] });
+
+  fs.appendFileSync(transcript, line("assistant", at + 1, [{ type: "text", text: "Desktop answer" }], "end_turn"));
+  desktop("idle");
+  expect((await call("read_session", { sessionId, cursor: before.nextCursor })).result.content[0].text).toContain("Invalid or expired cursor");
+  expect((await value("read_session", { sessionId })).chunks).toEqual(expect.arrayContaining([
+    expect.objectContaining({ role: "user", text: "echo from MCP" }),
+    expect.objectContaining({ role: "user", text: "from Desktop" }),
+    expect.objectContaining({ role: "assistant", text: "Desktop answer" }),
+  ]));
 });
 
 it("uses workspace guards for file and git operations", async () => {
