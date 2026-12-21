@@ -394,6 +394,8 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text('拒絕'));
       expect(await answer, {'outcome': {'outcome': 'selected', 'optionId': 'reject_once'}});
+      await tester.pumpWidget(const SizedBox());
+      await controller.persist();
     });
   }
 }
