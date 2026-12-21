@@ -17,6 +17,8 @@ import path from "node:path";
 import { pipeline } from "node:stream/promises";
 import { attachmentHeader, DownloadError, sendArchive } from "./downloads.js";
 import type { DesktopManager } from "../remote-desktop/manager.js";
+import { handleExternalMcp } from "../mcp/external.js";
+import { createExternalMcpMethods } from "../mcp/external-tools.js";
 
 const log = logger("http");
 const HEARTBEAT_MS = 20_000;
@@ -79,6 +81,7 @@ export interface HttpHandlers {
 
 export function createHttpHandlers(deps: HttpDeps): HttpHandlers {
   const webRoot = deps.webRoot ?? findWebRoot();
+  const mcp = createExternalMcpMethods(deps);
   const acpServer = new AcpServer({
     // Every connection supplies its own agent in prepareWebSocketUpgrade(); this is never used.
     createAgent: () => acp.agent({ name: "codeaw-unbound" }),
@@ -95,9 +98,13 @@ export function createHttpHandlers(deps: HttpDeps): HttpHandlers {
   const onRequest: http.RequestListener = async (req, res) => {
     const url = new URL(req.url ?? "/", "http://localhost");
     try {
+      if (url.pathname === "/mcp") {
+        const device = deps.devices.authenticate(req.headers.authorization?.startsWith("Bearer ") ? bearer(req, url) : undefined);
+        return await handleExternalMcp(req, res, device && mcp(device));
+      }
       if (await deps.desktop?.onRequest(req, res, url)) return;
       if (serveWeb(req, res, url.pathname, webRoot)) return;
-      if (["GET", "HEAD"].includes(req.method ?? "") && !/^\/(api|acp)(\/|$)/.test(url.pathname)) {
+      if (["GET", "HEAD"].includes(req.method ?? "") && !/^\/(api|acp|mcp)(\/|$)/.test(url.pathname)) {
         return sendJson(res, 404, { error: "Web app not found. Run npm run build:web in bridge, or install a release with its web folder." });
       }
       if (req.method === "GET" && url.pathname === "/api/health") {

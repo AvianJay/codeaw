@@ -334,6 +334,16 @@ export class SessionManager implements AgentHandlers, McpHost {
 
   inbox() { return this.recorded(this.runs.controls.inbox()); }
 
+  externalInbox() {
+    const inbox = this.inbox();
+    const pending = inbox.pending.map<Record<string, unknown>>(item => {
+      const s = typeof item.sessionId === "string" ? this.sessions.get(item.sessionId) : undefined;
+      const p = typeof item.requestId === "string" ? s?.pending.get(item.requestId) : undefined;
+      return p?.kind === "permission" ? { ...item, toolCall: p.params.toolCall, options: p.params.options } : item;
+    });
+    return { ...inbox, pending };
+  }
+
   respond(c: ClientHandle, params: Record<string, unknown>) {
     return this.permissions.respond(this.requireLoaded(params.sessionId), c, params);
   }
@@ -2299,6 +2309,48 @@ export class SessionManager implements AgentHandlers, McpHost {
 
   uploadCwd(id: unknown): string { return this.requireLoaded(id).meta.cwd; }
 
+  externalSessionInfo(sessionId: string) {
+    if (this.store.isDeleted(sessionId) || this.deleting.has(sessionId)) {
+      throw acp.RequestError.invalidRequest(undefined, "This chat has been deleted from Codeaw");
+    }
+    const s = this.sessions.get(sessionId);
+    const meta = s?.meta ?? this.store.readMeta(sessionId);
+    const native = this.nativeInfo.get(sessionId);
+    if (!meta && !native) throw acp.RequestError.invalidParams(undefined, "Unknown session");
+    return {
+      sessionId, agentId: meta?.agentId ?? parseExtId(sessionId).agentId, cwd: meta?.cwd ?? native?.cwd,
+      title: meta?.title ?? native?.title ?? null, updatedAt: meta?.updatedAt ?? native?.updatedAt,
+      state: s?.state ?? "idle", stopReason: s?.stopReason, activePromptId: s?.turn?.promptId,
+      queued: s?.queue.length ?? 0, projectless: meta?.projectless === true,
+    };
+  }
+
+  private async externalSession(sessionId: string): Promise<BridgeSession> {
+    this.externalSessionInfo(sessionId);
+    if (this.sessions.has(sessionId) || this.store.readMeta(sessionId)) return this.requireLoaded(sessionId);
+    return this.sessionForAttach(sessionId);
+  }
+
+  async externalTranscript(sessionId: string, cursor?: string) {
+    const s = await this.externalSession(sessionId);
+    return {
+      ...this.externalSessionInfo(sessionId),
+      permissions: this.externalInbox().pending.filter(p => p.sessionId === sessionId && p.kind === "permission"),
+      ...transcriptPage(this.ensureEntries(s), s.meta.epoch, cursor),
+    };
+  }
+
+  async externalSettings(sessionId: string) {
+    const { meta } = await this.externalSession(sessionId);
+    return { sessionId, configOptions: meta.configOptions ?? [], modes: meta.modes };
+  }
+
+  async externalPrompt(c: ClientHandle, sessionId: string, message: string, promptId: string, accepted: () => void) {
+    await this.externalSession(sessionId);
+    return this.prompt(c, { sessionId, prompt: [{ type: "text", text: message }],
+      _meta: { codeaw: { clientPromptId: promptId, delivery: "queue" } } }, accepted);
+  }
+
   // ───────────────────────────── client → bridge ─────────────────────────────
 
   async newSession(c: ClientHandle | undefined, params: acp.NewSessionRequest, inheritProjectless = false): Promise<acp.NewSessionResponse> {
@@ -2500,9 +2552,9 @@ export class SessionManager implements AgentHandlers, McpHost {
     return { stopReason: cancelled ? "cancelled" : "end_turn", _meta: { codeaw: { duplicate: true, promptId } } };
   }
 
-  async prompt(c: ClientHandle, params: acp.PromptRequest): Promise<acp.PromptResponse> {
+  async prompt(c: ClientHandle, params: acp.PromptRequest, externalAccepted?: () => void): Promise<acp.PromptResponse> {
     const s = this.requireLoaded(params.sessionId);
-    if (!s.subscribers.has(c)) await this.attach(c, s);
+    if (!externalAccepted && !s.subscribers.has(c)) await this.attach(c, s);
     const delivery: string = codeawMeta(params as any).delivery ?? "auto";
     const clientPromptId = codeawMeta(params as any).clientPromptId;
     if (clientPromptId !== undefined && (typeof clientPromptId !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(clientPromptId))) {
@@ -2510,7 +2562,7 @@ export class SessionManager implements AgentHandlers, McpHost {
     }
     const promptId = clientPromptId ?? crypto.randomUUID();
     const duplicate = this.duplicatePrompt(s, promptId);
-    if (duplicate) return duplicate;
+    if (duplicate) { externalAccepted?.(); return duplicate; }
     this.requireRuntime();
     if (!s.turn && s.queue.length === 0 && this.desktopHolder(s)?.busy) {
       throw acp.RequestError.invalidRequest(undefined, "Claude Desktop is working on this chat right now. Send this after its turn there ends, or stop that turn first.");
@@ -2519,7 +2571,7 @@ export class SessionManager implements AgentHandlers, McpHost {
     const agent = await this.activeForSend(s);
     // A removal request can race the asynchronous owner/agent connection.
     const raced = this.duplicatePrompt(s, promptId);
-    if (raced) return raced;
+    if (raced) { externalAccepted?.(); return raced; }
     if (s.mcpSettingInProgress) throw acp.RequestError.invalidRequest(undefined, "A chat setting is being applied; try sending again in a moment");
     const blocks = params.prompt;
     // A deliberate user prompt replaces a pending automatic continuation.
@@ -2535,6 +2587,7 @@ export class SessionManager implements AgentHandlers, McpHost {
     const initialRun = steering ? undefined : create();
     this.logUserMessage(s, blocks, promptId, { queued: busy, steered: !!steering && agent.config.transport !== "companion" });
     this.receipt(s, promptId, "received");
+    externalAccepted?.();
     if (steering) {
       const targetTurn = s.turn;
       s.steering.add(promptId);
@@ -2568,7 +2621,7 @@ export class SessionManager implements AgentHandlers, McpHost {
     if (busy) {
       return new Promise<acp.PromptResponse>((resolve, reject) => {
         s.queue.push({ runId, promptId, blocks, resolve, reject,
-          ...(agent.config.transport === "companion" && { meta: { queuedDevicePrompt: true } }) });
+          ...(!externalAccepted && agent.config.transport === "companion" && { meta: { queuedDevicePrompt: true } }) });
         this.emitState(s);
         // Steering can decline after the previous turn has already finished.
         this.startNext(s);
@@ -2577,7 +2630,7 @@ export class SessionManager implements AgentHandlers, McpHost {
     // Only a live, device-authored prompt can authorize an immediate image
     // command. A queue, retry or fork must not inherit this authority.
     return this.runTurn(s, runId, promptId, blocks, undefined,
-      agent.config.transport === "companion" ? { pairedPrompt: true } : undefined);
+      !externalAccepted && agent.config.transport === "companion" ? { pairedPrompt: true } : undefined);
   }
 
   private runTurn(s: BridgeSession, runId: string, promptId: string, blocks: acp.ContentBlock[], delegation?: Turn["delegation"], promptMeta?: Record<string, unknown>, retryOf?: string, task?: Turn["task"]): Promise<acp.PromptResponse> {

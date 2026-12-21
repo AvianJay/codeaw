@@ -21,7 +21,7 @@ import YAML from "yaml";
 import { writeFileAtomic } from "./util/paths.js";
 import { manageDesktopService } from "./remote-desktop/service.js";
 import { gatewayRegistration } from "./remote-desktop/gateway-config.js";
-import { MCP_STDIO_COMMAND, runMcpStdio } from "./mcp/stdio.js";
+import { MCP_EXTERNAL_COMMAND, MCP_STDIO_COMMAND, runExternalMcpStdio, runMcpStdio } from "./mcp/stdio.js";
 import { leaveClaudeSession } from "./util/environment.js";
 
 const log = logger("main");
@@ -43,6 +43,7 @@ Commands:
   pair             Print a QR / one-time code (valid 5 minutes)
   den <action>     Optional Tako read-only: pair [https-url] / runs / share <run-id> / unshare <run-id> / status / doctor / disconnect
   devices          List paired devices
+  mcp              Relay MCP over stdio (--url <endpoint>, --token <paired device token>)
   revoke <id|name> Remove a paired device
   service <action> install / uninstall / start / stop / restart / status
                    Windows SCM, Linux systemd --user, macOS LaunchAgent
@@ -74,6 +75,7 @@ async function printPairing(pair: Awaited<ReturnType<typeof createPairing>>): Pr
 async function main(): Promise<void> {
   // Started by agents, never by hand: stdout carries MCP messages and nothing else.
   if (process.argv[2] === MCP_STDIO_COMMAND) return runMcpStdio();
+  if (process.argv[2] === MCP_EXTERNAL_COMMAND) return runExternalMcpStdio(process.argv.slice(3));
   const { values, positionals } = parseArgs({ allowPositionals: true, options: {
     config: { type: "string", short: "c" }, port: { type: "string", short: "p" },
     background: { type: "boolean" }, tray: { type: "boolean" }, window: { type: "boolean" },

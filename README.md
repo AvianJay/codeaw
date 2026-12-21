@@ -217,6 +217,10 @@ cd bridge
 npx tsx scripts/live-agents-smoke.ts --claude-command <claude-agent-acp> --desktop-transcript <桌面對話.jsonl> --claude-model haiku --agy-command agy --agy-model "Gemini 3.8 Flash Low (CPA)"
 ```
 
+### 讓外部 App 連接 codeaw（MCP）
+
+Claude Desktop、Cursor、Codex 等 MCP 客戶端可以透過 bridge 的 `/mcp` 或 `codeaw-bridge mcp` 使用 codeaw。請見[外部 MCP 設定與配對](docs/external-mcp.md)。
+
 ### 夥伴（喵喵）
 
 夥伴是 bridge 內建的 agent，直接呼叫 OpenAI Responses 或 Chat Completions 相容的 API（OpenAI、CLIProxyAPI 等；CPA 也會替 Claude、Gemini 模型轉換格式），不需要另外安裝 ACP adapter。在 App 的「設定 → 夥伴」或首頁夥伴卡片選擇[自訂端點、Den 或 CPA](docs/companion-providers.md)，可自動讀取模型清單、搜尋完整 ID，或手動輸入。Den 使用獨立 API key，不使用裝置配對憑證。CPA 經你確認後可建立並套用專用金鑰。新版 App 新增的模型 key 只存在電腦的私人憑證目錄，`config.yaml` 只記錄參照，不會把金鑰傳回 App。仍可自行寫入舊格式設定（此時請保護含明文 key 的設定檔）：
