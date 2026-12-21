@@ -36,6 +36,7 @@ class _DesktopHarness {
   final store = _MemoryStore();
   final requests = <Map<String, dynamic>>[];
   final messages = <Map<String, dynamic>>[];
+  final _received = StreamController<void>.broadcast();
   final sockets = <WebSocket>[];
   final info = <String, dynamic>{
     'enabled': true,
@@ -63,6 +64,7 @@ class _DesktopHarness {
       socket.listen((value) {
         final message = jsonDecode(value as String) as Map<String, dynamic>;
         harness.messages.add(message);
+        harness._received.add(null);
         if (message['type'] == 'auth' || message['type'] == 'configure') {
           final options = message['type'] == 'auth'
               ? harness.requests.last
@@ -126,10 +128,12 @@ class _DesktopHarness {
     }
 
     controller.addListener(listener);
+    final subscription = _received.stream.listen((_) => listener());
     try {
       await done.future.timeout(const Duration(seconds: 3));
     } finally {
       controller.removeListener(listener);
+      await subscription.cancel();
     }
   }
 
@@ -140,6 +144,7 @@ class _DesktopHarness {
       await socket.close();
     }
     await server.close(force: true);
+    await _received.close();
   }
 }
 
@@ -587,6 +592,73 @@ void main() {
   );
 
   test(
+    'HTTP clipboard support survives a missing socket flag, reconnects, and waits for a successful write',
+    () async {
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        (call) async => {'text': '手機文字'},
+      );
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+      );
+      harness.info.addAll({'clipboard': true, 'clipboardAck': true});
+      final c = harness.controller;
+      await c.setClipboardSync(true);
+      await harness.connect();
+      expect(c.clipboardAvailable, isTrue);
+      final socket = harness.sockets.single;
+      socket.add(jsonEncode({'type': 'info', 'clipboard': true}));
+      final responses = <bool>[];
+      for (final ok in [false, true]) {
+        final pending = c.pushClipboard().then((paste) => responses.add(paste));
+        await harness.waitFor(
+          () =>
+              harness.messages
+                  .where((m) => m['type'] == 'clipboardSet')
+                  .length ==
+              responses.length + 1,
+        );
+        final write = harness.messages.last;
+        expect(write['type'], 'clipboardSet');
+        expect(write['text'], '手機文字');
+        socket.add(
+          jsonEncode({
+            'type': 'clipboardAck',
+            'writeId': write['writeId'],
+            'epoch': c.epoch,
+            'ok': ok,
+          }),
+        );
+        await pending;
+      }
+      expect(responses, [false, true]);
+      expect(
+        harness.messages.where((m) => m['type'] == 'clipboard'),
+        hasLength(1),
+      );
+      await c.disconnect();
+      expect(c.clipboardAvailable, isFalse);
+      await harness.connect();
+      await harness.waitFor(
+        () =>
+            harness.messages.where((m) => m['type'] == 'clipboard').length == 2,
+      );
+      harness.sockets.last.add(
+        jsonEncode({'type': 'notice', 'code': 'clipboard_unavailable'}),
+      );
+      await harness.waitFor(() => !c.clipboardAvailable);
+      expect(await c.pushClipboard(), isFalse);
+      await harness.waitFor(
+        () => harness.messages.any(
+          (m) => m['type'] == 'input' && m['input']['text'] == '手機文字',
+        ),
+      );
+    },
+  );
+
+  test(
     'remote copy is off until switched on, then carries text both ways once',
     () async {
       // The device clipboard, as the platform channel sees it.
@@ -620,8 +692,12 @@ void main() {
 
       // A bridge that cannot share is never sent a message it would reject.
       await controller.setClipboardSync(true);
-      await controller.pushClipboard();
+      device = '${'x' * 4095}😀中文';
+      expect(await controller.pushClipboard(), isFalse);
       await settle();
+      final input = sent('input').map((m) => m['input']['text']).toList();
+      expect(input, ['x' * 4095, '😀中文']);
+      device = 'typed on the phone';
       expect(sent('clipboard'), isEmpty);
       expect(sent('clipboardSet'), isEmpty);
       await controller.setClipboardSync(false);
@@ -651,6 +727,10 @@ void main() {
       await settle();
       expect(sent('clipboardSet'), isEmpty);
 
+      device = 'other local text';
+      fromPc({'type': 'clipboard', 'text': '電腦上複製的 😀\nline 2'});
+      await harness.waitFor(() => controller.clipboardRevision == 2);
+      expect(device, '電腦上複製的 😀\nline 2');
       device = 'copied in another app';
       await controller.pushClipboard();
       await controller.pushClipboard();
@@ -675,7 +755,7 @@ void main() {
         'code': 'clipboard_busy',
         'message': '電腦剪貼簿暫時無法寫入',
       });
-      await harness.waitFor(() => controller.clipboardRevision == 3);
+      await harness.waitFor(() => controller.clipboardRevision == 4);
       expect(controller.notice, isNull);
 
       await controller.setClipboardSync(false);

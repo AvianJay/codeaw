@@ -114,9 +114,10 @@ class FakeDesktop extends RemoteDesktopController {
 
   /// Remote copy hand-offs, recorded in order with the keys that follow.
   @override
-  Future<void> pushClipboard() async {
+  Future<bool> pushClipboard() async {
     await Future<void>.delayed(const Duration(milliseconds: 20));
     if (clipboardSync) inputs.add({'kind': 'clipboard'});
+    return true;
   }
 
   @override
@@ -287,6 +288,11 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text('顯示鍵盤'));
       await tester.pumpAndSettle();
+      expect(tester.testTextInput.setClientArgs!['enableSuggestions'], isTrue);
+      expect(
+        tester.testTextInput.setClientArgs!['inputType']['name'],
+        'TextInputType.text',
+      );
       await tester.enterText(find.byType(TextField), '中文😀');
       await tester.pump();
       expect(
@@ -367,6 +373,64 @@ void main() {
       await tester.pump();
       expect(c.inputs.last, {'kind': 'text', 'text': '你'});
       expect(find.text('Del'), findsOneWidget);
+      await tester.tap(find.byType(RawImage));
+      await tester.pump();
+      expect(tester.testTextInput.isVisible, isTrue);
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await tester.pump();
+      expect(keys(), ['13↓', '13↑']);
+      expect(tester.testTextInput.isVisible, isTrue);
+      c.inputs.clear();
+      tester.testTextInput.updateEditingValue(
+        const TextEditingValue(
+          text: '測試',
+          selection: TextSelection.collapsed(offset: 2),
+          composing: TextRange(start: 0, end: 2),
+        ),
+      );
+      await tester.pump();
+      expect(c.inputs, isEmpty);
+      await tester.tap(find.text('Enter'));
+      await tester.pump();
+      expect(c.inputs.first, {'kind': 'text', 'text': '測試'});
+      expect(keys(), ['13↓', '13↑']);
+      expect(field.value, idle);
+      await tester.tap(find.byIcon(Icons.backspace_outlined));
+      await tester.pump();
+      expect(keys(), ['13↓', '13↑', '8↓', '8↑']);
+      await tester.tap(find.text('完整鍵盤'));
+      await tester.pumpAndSettle();
+      expect(tester.testTextInput.isVisible, isFalse);
+      c.inputs.clear();
+      await tester.tap(find.text('Ctrl'));
+      await tester.pump();
+      await tester.tap(find.text('a'));
+      await tester.pump();
+      await tester.tap(find.text('b'));
+      await tester.pump();
+      expect(keys(), ['17↓', '65↓', '65↑', '17↑', '66↓', '66↑']);
+      await tester.tap(find.text('Fn / 符號'));
+      await tester.pump();
+      c.inputs.clear();
+      await tester.tap(find.text('F12'));
+      await tester.tap(find.text('Home'));
+      await tester.tap(find.text('Shift'));
+      await tester.pump();
+      await tester.tap(find.text('?'));
+      await tester.pump();
+      expect(keys(), [
+        '123↓',
+        '123↑',
+        '36↓',
+        '36↑',
+        '16↓',
+        '191↓',
+        '191↑',
+        '16↑',
+      ]);
+      await tester.tap(find.text('輸入法'));
+      await tester.pumpAndSettle();
+      expect(tester.testTextInput.isVisible, isTrue);
       await tester.pumpWidget(const SizedBox());
       c.image?.dispose();
       c.image = null;
@@ -477,8 +541,8 @@ void main() {
         find.widgetWithText(CheckedPopupMenuItem<String>, '遠端複製'),
       );
       await tester.pumpAndSettle();
-      expect(c.clipboardSync, isFalse);
-      expect(find.text('請更新電腦端 bridge 以使用遠端複製'), findsOneWidget);
+      expect(c.clipboardSync, isTrue);
+      expect(find.textContaining('Ctrl+V 可貼到電腦'), findsOneWidget);
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox());
       c.dispose();

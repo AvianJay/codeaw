@@ -1,7 +1,6 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:xterm/xterm.dart' as xterm;
 
 import '../../app_state.dart';
@@ -10,6 +9,7 @@ import '../../data/models.dart';
 import '../../data/terminal_controller.dart';
 import '../common/adaptive.dart';
 import '../common/widgets.dart';
+import 'terminal_surface.dart';
 
 class TerminalPage extends StatefulWidget {
   const TerminalPage({super.key, this.cwd = ''});
@@ -26,8 +26,6 @@ class _TerminalPageState extends State<TerminalPage> {
   xterm.Terminal? _lastScreen;
   final _activeTabKey = GlobalKey();
   double? _tabsWidth;
-  final _focus = FocusNode();
-  final _selection = xterm.TerminalController();
   List<Map<String, dynamic>> _roots = [];
   bool _loadingRoots = false;
   String? _error;
@@ -51,8 +49,6 @@ class _TerminalPageState extends State<TerminalPage> {
   void _onHubChanged() {
     if (_lastScreen != _shell?.terminal) {
       _lastScreen = _shell?.terminal;
-      _focus.unfocus();
-      _selection.clearSelection();
       _revealActiveTab();
     }
   }
@@ -67,8 +63,6 @@ class _TerminalPageState extends State<TerminalPage> {
   }
 
   void _open(String cwd) {
-    _focus.unfocus();
-    _selection.clearSelection();
     if (_hub.create(cwd) != null) setState(() => _choosingFolder = false);
   }
 
@@ -79,8 +73,6 @@ class _TerminalPageState extends State<TerminalPage> {
 
   void _chooseFolder() {
     _hub.hide();
-    _focus.unfocus();
-    _selection.clearSelection();
     setState(() => _choosingFolder = true);
     unawaited(_loadRoots());
   }
@@ -109,46 +101,28 @@ class _TerminalPageState extends State<TerminalPage> {
     }
   }
 
-  Future<void> _paste() async {
-    final data = await Clipboard.getData(Clipboard.kTextPlain);
-    if (!mounted || _shell?.canInput != true || data?.text == null) return;
-    _shell!.terminal.paste(data!.text!);
-    _focus.requestFocus();
-  }
-
-  void _copy() {
-    final range = _selection.selection;
-    if (range == null || _shell == null) return;
-    unawaited(
-      Clipboard.setData(
-        ClipboardData(text: _shell!.terminal.buffer.getText(range)),
-      ),
-    );
-    _selection.clearSelection();
-  }
-
   @override
   void dispose() {
     _hub.removeListener(_onHubChanged);
     _hub.hide();
     _connection?.cancel();
-    _focus.dispose();
-    _selection.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
-      listenable: Listenable.merge([_client, _hub, _selection]),
+      listenable: Listenable.merge([_client, _hub]),
       builder: (context, _) => _buildPage(context),
     );
   }
 
   Widget _buildPage(BuildContext context) {
     final c = _shell;
+    final compact = c != null &&
+        MediaQuery.sizeOf(context).height - MediaQuery.viewInsetsOf(context).bottom < 260;
     return Scaffold(
-      appBar: AppBar(
+      appBar: compact ? null : AppBar(
         title: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -170,11 +144,6 @@ class _TerminalPageState extends State<TerminalPage> {
                 : null,
           ),
           if (c != null) ...[
-            IconButton(
-              tooltip: '複製選取文字',
-              icon: const Icon(Icons.copy_outlined),
-              onPressed: _selection.selection == null ? null : _copy,
-            ),
             PopupMenuButton<String>(
               tooltip: '更多',
               onSelected: (v) {
@@ -209,8 +178,9 @@ class _TerminalPageState extends State<TerminalPage> {
       ),
       body: Column(
         children: [
+          if (compact) SizedBox(height: MediaQuery.paddingOf(context).top),
           const ConnectionBanner(),
-          if (_hub.controllers.isNotEmpty) _tabs(context),
+          if (!compact && _hub.controllers.isNotEmpty) _tabs(context),
           if (_hub.error != null)
             MaterialBanner(
               content: Text(_hub.error!),
@@ -240,77 +210,12 @@ class _TerminalPageState extends State<TerminalPage> {
           Expanded(
             child: c == null
                 ? _workspaceList()
-                : ColoredBox(
-                    color: xterm.TerminalThemes.defaultTheme.background,
-                    child: xterm.TerminalView(
-                      c.terminal,
-                      key: ObjectKey(c.terminal),
-                      controller: _selection,
-                      focusNode: _focus,
-                      autofocus: false,
-                      readOnly: !c.canInput,
-                      keyboardType: TextInputType.visiblePassword,
-                      // Bundle the font: browser canvas rendering cannot rely on
-                      // the host's CSS monospace family for accurate cell widths.
-                      textStyle: const xterm.TerminalStyle(
-                        fontSize: 13,
-                        fontFamily: 'JetBrainsMono',
-                      ),
-                      padding: const EdgeInsets.all(8),
-                    ),
+                : TerminalSurface(
+                    key: ObjectKey(c.terminal),
+                    terminal: c.terminal,
+                    canInput: c.canInput,
                   ),
           ),
-          if (c != null)
-            SafeArea(
-              top: false,
-              child: SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
-                child: Row(
-                  children: [
-                    for (final key in [
-                      ('Ctrl+C', '\x03'),
-                      ('Tab', '\t'),
-                      ('Esc', '\x1b'),
-                    ])
-                      TextButton(
-                        onPressed: c.canInput
-                            ? () => unawaited(c.write(key.$2))
-                            : null,
-                        child: Text(key.$1),
-                      ),
-                    for (final key in [
-                      ('↑', xterm.TerminalKey.arrowUp),
-                      ('↓', xterm.TerminalKey.arrowDown),
-                      ('←', xterm.TerminalKey.arrowLeft),
-                      ('→', xterm.TerminalKey.arrowRight),
-                    ])
-                      TextButton(
-                        onPressed: c.canInput
-                            ? () {
-                                c.terminal.keyInput(key.$2);
-                              }
-                            : null,
-                        child: Text(key.$1),
-                      ),
-                    IconButton(
-                      tooltip: '貼上',
-                      onPressed: c.canInput ? _paste : null,
-                      icon: const Icon(Icons.content_paste_rounded),
-                    ),
-                    IconButton(
-                      tooltip: _focus.hasFocus ? '收起鍵盤' : '鍵盤',
-                      onPressed: c.canInput
-                          ? () => _focus.hasFocus
-                                ? _focus.unfocus()
-                                : _focus.requestFocus()
-                          : null,
-                      icon: const Icon(Icons.keyboard_outlined),
-                    ),
-                  ],
-                ),
-              ),
-            ),
         ],
       ),
     );

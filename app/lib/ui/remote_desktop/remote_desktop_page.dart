@@ -10,6 +10,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../../app_state.dart';
 import '../../data/remote_desktop_controller.dart';
 import '../common/adaptive.dart';
+import 'desktop_keyboard.dart';
 import 'desktop_trackpad_gestures.dart';
 import 'desktop_stream_settings.dart';
 import 'remote_desktop_gesture_guide.dart';
@@ -29,7 +30,8 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage> {
   int _clipboardSeen = 0;
   double _zoom = 1;
   final _canvas = GlobalKey<_DesktopCanvasState>();
-  final _text = TextEditingController.fromValue(_idle);
+  bool _fullKeyboard = false;
+  bool get _usingIme => _keyboard && !_fullKeyboard;
   final _focus = FocusNode();
   final _sentKeys = <PhysicalKeyboardKey, int>{};
 
@@ -50,7 +52,6 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage> {
         }
       },
     );
-    _text.addListener(_commitText);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       _controller = AppScope.read(context).desktop;
@@ -80,37 +81,6 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage> {
       }
     }
     setState(() {});
-  }
-
-  /// A soft keyboard reports nothing for a delete in an empty field, so the
-  /// field always holds an invisible character on each side of the cursor:
-  /// losing the one before it is Backspace, the one after it Delete.
-  static const _guard = '​';
-  static const _idle = TextEditingValue(
-    text: '$_guard$_guard',
-    selection: TextSelection.collapsed(offset: 1),
-  );
-
-  void _commitText() {
-    final value = _text.value;
-    if (value == _idle ||
-        (value.composing.isValid && !value.composing.isCollapsed)) {
-      return;
-    }
-    final typed = value.text.replaceAll(_guard, '');
-    if (_controller?.canInput == true) {
-      if (typed.isNotEmpty) {
-        // Text that replaced a guard (select all, then type) is still only text.
-        _controller!.input({'kind': 'text', 'text': typed});
-      } else if (value.text.length < _idle.text.length) {
-        // The guards look alike; the cursor stays where it was only for Delete.
-        _shortcut([
-          value.text.isNotEmpty && value.selection.baseOffset == 1 ? 46 : 8,
-        ]);
-      }
-    }
-    // Also puts the cursor back between the guards after a tap or arrow key.
-    _text.value = _idle;
   }
 
   int? _virtualKey(LogicalKeyboardKey key) {
@@ -165,7 +135,7 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage> {
 
   KeyEventResult _key(FocusNode node, KeyEvent event) {
     final c = _controller;
-    if (c?.canInput != true || _keyboard) return KeyEventResult.ignored;
+    if (c?.canInput != true || _usingIme) return KeyEventResult.ignored;
     if (event is KeyUpEvent) {
       final code = _sentKeys.remove(event.physicalKey);
       if (code != null) c!.input({'kind': 'key', 'code': code, 'down': false});
@@ -186,7 +156,6 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage> {
     if (code == null) return KeyEventResult.ignored;
     if (code == 86 &&
         c!.clipboardSync &&
-        c.clipboardAvailable &&
         HardwareKeyboard.instance.isControlPressed &&
         !HardwareKeyboard.instance.isAltPressed &&
         !HardwareKeyboard.instance.isMetaPressed) {
@@ -200,7 +169,7 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage> {
 
   Future<void> _paste(RemoteDesktopController c) async {
     final connection = c.connectionRevision, epoch = c.epoch;
-    await c.pushClipboard();
+    if (!await c.pushClipboard()) return;
     if (!mounted ||
         _controller != c ||
         c.connectionRevision != connection ||
@@ -230,8 +199,6 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage> {
     _lifecycle.dispose();
     _controller?.removeListener(_changed);
     unawaited(_controller?.disconnect());
-    _text.removeListener(_commitText);
-    _text.dispose();
     _focus.dispose();
     super.dispose();
   }
@@ -261,7 +228,7 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage> {
       builder: (_) => const RemoteDesktopGestureGuide(),
     );
     _showingGuide = false;
-    if (mounted && !_keyboard) _focus.requestFocus();
+    if (mounted && !_usingIme) _focus.requestFocus();
   }
 
   Future<void> _chooseMonitor() async {
@@ -369,7 +336,7 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage> {
         }
       }
     }
-    if (mounted && !_keyboard) _focus.requestFocus();
+    if (mounted && !_usingIme) _focus.requestFocus();
   }
 
   Future<void> _connectionInfo() async {
@@ -397,6 +364,11 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage> {
                 '目標幀率': '${c.targetFps} FPS',
                 '接收幀率': '${c.fps.toStringAsFixed(0)} FPS',
                 '已接收': '${(c.bytesReceived / 1048576).toStringAsFixed(2)} MiB',
+                '遠端複製': !c.clipboardSync
+                    ? '關閉'
+                    : c.clipboardAvailable
+                    ? '雙向文字'
+                    : '裝置貼至電腦',
                 '控制權限': c.privilege == 'system' ? '進階' : '一般',
               }.entries)
                 Padding(
@@ -426,25 +398,27 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage> {
     final c = _controller;
     switch (value) {
       case 'keyboard':
-        _releaseInput();
-        setState(() => _keyboard = !_keyboard);
-        if (!_keyboard) _focus.requestFocus();
+        _showKeyboard(!_keyboard);
       case 'guide':
         await _showGuide();
       case 'clipboard':
         if (c == null) return;
         final enable = !c.clipboardSync;
-        if (enable && c.active && !c.clipboardAvailable) {
-          _say('請更新電腦端 bridge 以使用遠端複製');
-          return;
-        }
         try {
           await c.setClipboardSync(enable);
-          _say(
-            enable
-                ? '遠端複製已開啟：電腦複製的文字會傳到這台裝置。用 Ctrl+V 將這台裝置的文字貼到電腦。'
-                : '遠端複製已關閉',
-          );
+          if (!enable) {
+            _say('遠端複製已關閉');
+          } else if (c.clipboardAvailable) {
+            _say('遠端複製已開啟。用 Ctrl+V 將這台裝置的文字貼到電腦。');
+          } else if (!c.active) {
+            _say('已儲存遠端複製設定，連線後會自動啟用');
+          } else {
+            _say(
+              c.privilege == 'system'
+                  ? 'Ctrl+V 可貼到電腦。要接收電腦複製的文字，請在電腦的 Bridge 設定按「更新進階桌面服務」。'
+                  : 'Ctrl+V 可貼到電腦。目前連線只支援單向貼上。',
+            );
+          }
         } catch (_) {
           _say('遠端複製設定未儲存，請再試一次');
         }
@@ -485,71 +459,14 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage> {
     ),
   );
 
-  Widget _keyboardPanel(RemoteDesktopController c) => Material(
-    color: Theme.of(context).colorScheme.surfaceContainerLow,
-    child: Column(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        SingleChildScrollView(
-          scrollDirection: Axis.horizontal,
-          padding: const EdgeInsets.symmetric(horizontal: 8),
-          child: Row(
-            children: [
-              for (final shortcut in <String, List<int>>{
-                'Esc': [27],
-                'Tab': [9],
-                'Ctrl+C': [17, 67],
-                'Ctrl+V': [17, 86],
-                'Alt+Tab': [18, 9],
-                'Win': [91],
-                '⌫': [8],
-                'Del': [46],
-                '←': [37],
-                '↑': [38],
-                '↓': [40],
-                '→': [39],
-              }.entries)
-                TextButton(
-                  onPressed: c.canInput
-                      ? () => shortcut.key == 'Ctrl+V'
-                            ? unawaited(_paste(c))
-                            : _shortcut(shortcut.value)
-                      : null,
-                  child: Text(shortcut.key),
-                ),
-              if (c.privilege == 'system')
-                TextButton(
-                  onPressed: c.canInput ? () => c.input({'kind': 'sas'}) : null,
-                  child: const Text('Ctrl+Alt+Del'),
-                ),
-            ],
-          ),
-        ),
-        Padding(
-          padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
-          child: TextField(
-            controller: _text,
-            autofocus: true,
-            autocorrect: false,
-            enableSuggestions: false,
-            enableIMEPersonalizedLearning: false,
-            decoration: InputDecoration(
-              // Never empty (see _guard), so a hint would not show.
-              labelText: '輸入文字',
-              helperText: '中文組字完成後送出，刪除鍵會傳到電腦',
-              border: const OutlineInputBorder(),
-              suffixIcon: IconButton(
-                tooltip: '收起鍵盤',
-                icon: const Icon(Icons.keyboard_hide_rounded),
-                onPressed: () => unawaited(_menu('keyboard')),
-              ),
-            ),
-            onSubmitted: (_) => _shortcut([13]),
-          ),
-        ),
-      ],
-    ),
-  );
+  void _showKeyboard(bool show, {bool full = false}) {
+    _releaseInput();
+    setState(() {
+      _keyboard = show;
+      _fullKeyboard = show && full;
+    });
+    if (!_usingIme) _focus.requestFocus();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -573,6 +490,13 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage> {
           ],
         ),
         actions: [
+          IconButton(
+            tooltip: _keyboard ? '收起鍵盤' : '顯示鍵盤',
+            icon: Icon(
+              _keyboard ? Icons.keyboard_hide_rounded : Icons.keyboard_outlined,
+            ),
+            onPressed: c == null ? null : () => _showKeyboard(!_keyboard),
+          ),
           PopupMenuButton<String>(
             tooltip: '桌面選項',
             icon: const Icon(Icons.more_vert_rounded),
@@ -635,102 +559,127 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage> {
           ? const Center(child: CircularProgressIndicator())
           : SafeArea(
               top: false,
-              child: Column(
-                children: [
-                  Expanded(
-                    child: Focus(
-                      focusNode: _focus,
-                      onKeyEvent: _key,
-                      onFocusChange: (focused) {
-                        if (!focused) _releaseInput();
-                      },
-                      child: Stack(
-                        fit: StackFit.expand,
-                        children: [
-                          if (c.width > 0 &&
-                              (c.image != null || c.video != null))
-                            _DesktopCanvas(
-                              key: _canvas,
-                              controller: c,
-                              focus: _focus,
-                              zoom: _zoom,
-                              onZoomChanged: (zoom) =>
-                                  setState(() => _zoom = zoom),
-                            )
-                          else
-                            Center(
-                              child: SingleChildScrollView(
-                                padding: const EdgeInsets.all(28),
-                                child: Column(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    if (c.loading || c.state == 'connecting')
-                                      const CircularProgressIndicator()
-                                    else
-                                      Icon(
-                                        Icons.desktop_access_disabled_outlined,
-                                        size: 48,
-                                        color: colors.onSurfaceVariant,
+              child: LayoutBuilder(
+                builder: (context, constraints) => Column(
+                  children: [
+                    Expanded(
+                      child: Focus(
+                        focusNode: _focus,
+                        onKeyEvent: _key,
+                        onFocusChange: (focused) {
+                          if (!focused) _releaseInput();
+                        },
+                        child: Stack(
+                          fit: StackFit.expand,
+                          children: [
+                            if (c.width > 0 &&
+                                (c.image != null || c.video != null))
+                              _DesktopCanvas(
+                                key: _canvas,
+                                controller: c,
+                                focus: _usingIme ? null : _focus,
+                                zoom: _zoom,
+                                onZoomChanged: (zoom) =>
+                                    setState(() => _zoom = zoom),
+                              )
+                            else
+                              Center(
+                                child: SingleChildScrollView(
+                                  padding: const EdgeInsets.all(28),
+                                  child: Column(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      if (c.loading || c.state == 'connecting')
+                                        const CircularProgressIndicator()
+                                      else
+                                        Icon(
+                                          Icons
+                                              .desktop_access_disabled_outlined,
+                                          size: 48,
+                                          color: colors.onSurfaceVariant,
+                                        ),
+                                      const SizedBox(height: 20),
+                                      Text(
+                                        c.error ?? c.notice ?? '正在取得桌面畫面…',
+                                        textAlign: TextAlign.center,
                                       ),
-                                    const SizedBox(height: 20),
-                                    Text(
-                                      c.error ?? c.notice ?? '正在取得桌面畫面…',
-                                      textAlign: TextAlign.center,
-                                    ),
-                                    const SizedBox(height: 20),
-                                    FilledButton.tonalIcon(
-                                      onPressed: c.loading
-                                          ? null
-                                          : () => unawaited(_menu('reconnect')),
-                                      icon: const Icon(Icons.refresh_rounded),
-                                      label: const Text('重新連線'),
-                                    ),
-                                    const SizedBox(height: 12),
-                                    TextButton.icon(
-                                      onPressed: () => unawaited(_showGuide()),
-                                      icon: const Icon(
-                                        Icons.touch_app_outlined,
-                                        size: 18,
+                                      const SizedBox(height: 20),
+                                      FilledButton.tonalIcon(
+                                        onPressed: c.loading
+                                            ? null
+                                            : () =>
+                                                  unawaited(_menu('reconnect')),
+                                        icon: const Icon(Icons.refresh_rounded),
+                                        label: const Text('重新連線'),
                                       ),
-                                      label: const Text('查看手勢教學'),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            ),
-                          if (c.width > 0 && (!c.active || c.notice != null))
-                            Positioned(
-                              left: 16,
-                              right: 16,
-                              top: 12,
-                              child: IgnorePointer(
-                                child: Material(
-                                  color: colors.surfaceContainerHigh.withValues(
-                                    alpha: .94,
-                                  ),
-                                  borderRadius: BorderRadius.circular(12),
-                                  child: Padding(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 14,
-                                      vertical: 10,
-                                    ),
-                                    child: Text(
-                                      c.error ?? c.notice ?? '等待桌面更新…',
-                                      style: Theme.of(
-                                        context,
-                                      ).textTheme.bodySmall,
-                                      textAlign: TextAlign.center,
-                                    ),
+                                      const SizedBox(height: 12),
+                                      TextButton.icon(
+                                        onPressed: () =>
+                                            unawaited(_showGuide()),
+                                        icon: const Icon(
+                                          Icons.touch_app_outlined,
+                                          size: 18,
+                                        ),
+                                        label: const Text('查看手勢教學'),
+                                      ),
+                                    ],
                                   ),
                                 ),
                               ),
-                            ),
-                        ],
+                            if (c.width > 0 && (!c.active || c.notice != null))
+                              Positioned(
+                                left: 16,
+                                right: 16,
+                                top: 12,
+                                child: IgnorePointer(
+                                  child: Material(
+                                    color: colors.surfaceContainerHigh
+                                        .withValues(alpha: .94),
+                                    borderRadius: BorderRadius.circular(12),
+                                    child: Padding(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 14,
+                                        vertical: 10,
+                                      ),
+                                      child: Text(
+                                        c.error ?? c.notice ?? '等待桌面更新…',
+                                        style: Theme.of(
+                                          context,
+                                        ).textTheme.bodySmall,
+                                        textAlign: TextAlign.center,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
                       ),
                     ),
-                  ),
-                  if (_keyboard) _keyboardPanel(c),
-                ],
+                    if (_keyboard)
+                      ConstrainedBox(
+                        constraints: BoxConstraints(
+                          maxHeight: constraints.maxHeight * .72,
+                        ),
+                        child: DesktopKeyboard(
+                          key: ValueKey((
+                            c.connectionRevision,
+                            c.epoch,
+                            c.canInput,
+                          )),
+                          enabled: c.canInput,
+                          system: c.privilege == 'system',
+                          full: _fullKeyboard,
+                          onSwitch: () =>
+                              _showKeyboard(true, full: !_fullKeyboard),
+                          onText: c.inputText,
+                          onKeys: _shortcut,
+                          onPaste: () => unawaited(_paste(c)),
+                          onSecureAttention: () => c.input({'kind': 'sas'}),
+                        ),
+                      ),
+                  ],
+                ),
               ),
             ),
     );
@@ -746,7 +695,7 @@ class _DesktopCanvas extends StatefulWidget {
     required this.onZoomChanged,
   });
   final RemoteDesktopController controller;
-  final FocusNode focus;
+  final FocusNode? focus;
   final double zoom;
   final ValueChanged<double> onZoomChanged;
   @override
@@ -873,7 +822,7 @@ class _DesktopCanvasState extends State<_DesktopCanvas> {
   }
 
   void _down(PointerDownEvent event) {
-    widget.focus.requestFocus();
+    widget.focus?.requestFocus();
     if (!c.canInput) return;
     if (event.kind != ui.PointerDeviceKind.mouse) {
       if (!_gestures.hasContacts) {

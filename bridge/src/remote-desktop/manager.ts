@@ -64,6 +64,7 @@ export class DesktopManager {
     }
     return { version: 1, enabled: true, available: true, state: native.state, modes,
       smooth: native.smooth, hardware: native.hardware, privilegeModes: this.opts.systemAvailable ? ["user", "system"] : ["user"],
+      clipboard: native.clipboard === true, clipboardAck: native.clipboard === true,
       monitors: native.monitors, busy: !!this.session };
   }
   async create(owner: string, token: string, value: unknown) {
@@ -154,7 +155,7 @@ export class DesktopManager {
     if (!info.monitors.some((m) => m.id === s.options.monitorId)) s.options.monitorId = info.monitors.find((m) => m.primary)?.id ?? info.monitors[0]?.id;
     if (!s.options.monitorId) throw new DesktopError(409, "display_unavailable", "目前沒有可擷取的螢幕");
     s.clipboardAvailable = info.clipboard === true;
-    this.send(s, { type: "info", ...info, privilege: s.options.privilege });
+    this.send(s, { type: "info", ...info, clipboard: s.clipboardAvailable, clipboardAck: s.clipboardAvailable, privilege: s.options.privilege });
     await this.configure(s);
   }
   private async configure(s: Session) {
@@ -163,7 +164,7 @@ export class DesktopManager {
     s.budget = new FrameBudget(profiles[s.actualMode].bytesPerSecond);
     await s.backend!.request("configure", { monitorId: s.options.monitorId });
     if (s.closed) return;
-    this.send(s, { type: "status", state: "connecting", mode: s.actualMode, requestedMode: s.options.mode, epoch: s.epoch });
+    this.send(s, { type: "status", state: "connecting", clipboard: s.clipboardAvailable, clipboardAck: s.clipboardAvailable, mode: s.actualMode, requestedMode: s.options.mode, epoch: s.epoch });
     if (s.actualMode === "smooth") {
       s.videoTimer = setTimeout(() => { void this.fallback(s); }, 8000); s.videoTimer.unref();
       try { await s.backend!.request("video", { fps: s.options.fps, bitrate: 4_000_000, longEdge: 1920, bindAddress: tailscaleIPv4() ?? "127.0.0.1", epoch: s.epoch }); }
@@ -265,7 +266,8 @@ export class DesktopManager {
         try {
           // Remember the change counter without fetching pre-existing clipboard text.
           const { result } = await s.backend.request("clipboard", { sequenceOnly: true });
-          if (s.closed || typeof result.seq !== "number") return;
+          if (s.closed) return;
+          if (typeof result.seq !== "number") throw new Error("Missing clipboard sequence");
           const clip: NonNullable<Session["clipboard"]> = { seq: result.seq, busy: false };
           s.clipboard = clip;
           clip.timer = setInterval(() => this.pollClipboard(s, clip), 700); clip.timer.unref();
@@ -275,15 +277,25 @@ export class DesktopManager {
         break;
       }
       case "clipboardSet": {
-        if (!s.clipboard || !s.ready || msg.epoch !== s.epoch) break;
+        // Only clients that negotiate acknowledgements wait for this reply.
+        // A failed write must not cause them to paste stale clipboard contents.
+        const acknowledge = (ok: boolean) => {
+          if (Number.isSafeInteger(msg.writeId)) this.send(s, { type: "clipboardAck", epoch: msg.epoch, writeId: msg.writeId, ok });
+        };
+        if (!s.clipboard || !s.ready || msg.epoch !== s.epoch) { acknowledge(false); break; }
         const text = clipboardText.safeParse(msg.text);
         if (!text.success) {
+          acknowledge(false);
           this.send(s, { type: "notice", code: "clipboard_invalid", message: "剪貼簿內容過大或無效" }); break;
         }
-        const reply = await s.backend.request("clipboardSet", { text: text.data });
-        if (reply.result.ok !== true) { this.send(s, { type: "notice", code: "clipboard_busy", message: "電腦剪貼簿暫時無法寫入" }); break; }
+        const reply = await s.backend.request("clipboardSet", { text: text.data }).catch(() => null);
+        if (reply?.result.ok !== true) {
+          acknowledge(false);
+          this.send(s, { type: "notice", code: "clipboard_busy", message: "電腦剪貼簿暫時無法寫入" }); break;
+        }
         // Our own write is not a change to report back.
         if (s.clipboard && typeof reply.result.seq === "number") s.clipboard.seq = reply.result.seq;
+        acknowledge(true);
         break;
       }
       case "refresh": s.activeUntil = this.now() + 2000; if (s.actualMode !== "smooth") this.schedule(s, 0); break;

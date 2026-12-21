@@ -212,11 +212,69 @@ void main() {
       expect(find.byType(TerminalView), findsOneWidget);
       expect(
         tester.widget<TerminalView>(find.byType(TerminalView)).keyboardType,
-        TextInputType.visiblePassword,
+        TextInputType.text,
       );
       await tester.tap(find.text('Ctrl+C'));
       await tester.pump();
       expect(client.writes, contains('\x03'));
+      await tester.tap(find.byType(TerminalView));
+      await tester.pumpAndSettle();
+      expect(tester.testTextInput.isVisible, isTrue);
+      expect(tester.testTextInput.setClientArgs!['enableSuggestions'], isTrue);
+      expect(
+        tester.testTextInput.setClientArgs!['inputType']['name'],
+        'TextInputType.text',
+      );
+      const composing = TextEditingValue(
+        text: '中文',
+        selection: TextSelection.collapsed(offset: 2),
+        composing: TextRange(start: 0, end: 2),
+      );
+      tester.testTextInput.updateEditingValue(composing);
+      await tester.pump();
+      expect(client.writes, isNot(contains('中文')));
+      tester.testTextInput.updateEditingValue(
+        composing.copyWith(composing: TextRange.empty),
+      );
+      await tester.pump();
+      expect(client.writes.last, '中文');
+      await tester.tap(find.text('Ctrl'));
+      await tester.pump();
+      tester.testTextInput.enterText('a');
+      await tester.pump();
+      expect(client.writes.last, '\x01');
+      tester.testTextInput.enterText('a');
+      await tester.pump();
+      expect(client.writes.last, 'a');
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+      await tester.pump();
+      expect(client.writes.last, '\x1b[D');
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyC);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      await tester.pump();
+      expect(client.writes.last, '\x03');
+      final held = await tester.startGesture(tester.getCenter(find.text('↑')));
+      await tester.pump(const Duration(milliseconds: 780));
+      await held.up();
+      await tester.pump();
+      final count = client.writes.length;
+      expect(
+        client.writes.where((data) => data == '\x1b[A').length,
+        greaterThan(1),
+      );
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(client.writes, hasLength(count));
+      tester.view.physicalSize = const Size(800, 360);
+      tester.view.viewInsets = const FakeViewPadding(bottom: 230);
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.byType(TerminalView), findsOneWidget);
+      await tester.tap(find.byTooltip('收起鍵盤'));
+      tester.view.resetViewInsets();
+      tester.view.physicalSize = const Size(360, 800);
+      await tester.pumpAndSettle();
+      expect(tester.testTextInput.isVisible, isFalse);
       client.goOffline();
       await tester.pumpAndSettle();
       expect(
@@ -230,6 +288,90 @@ void main() {
         isNull,
       );
       expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+      state.terminals!.dispose();
+      client.dispose();
+    },
+  );
+
+  testWidgets(
+    'touch selection keeps paths together, adjusts by cell and copies the selected line',
+    (tester) async {
+      tester.view.physicalSize = const Size(360, 800);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final client = _TerminalClient();
+      final state = _state(client);
+      await tester.pumpWidget(_wrap(state, const TerminalPage(cwd: _cwd)));
+      await tester.pumpAndSettle();
+      final view = tester.state<TerminalViewState>(find.byType(TerminalView));
+      final render = view.renderTerminal;
+      final terminal = view.widget.terminal;
+      final line = terminal.buffer.lines.toList().indexWhere(
+        (line) => line.getText().contains('app/lib'),
+      );
+      final column = terminal.buffer.lines[line].getText().indexOf('app/lib');
+      final target = render.localToGlobal(
+        render.getOffset(CellOffset(column, line)) +
+            render.cellSize.center(Offset.zero),
+      );
+      await tester.longPressAt(target);
+      await tester.pumpAndSettle();
+      expect(tester.testTextInput.isVisible, isFalse);
+      String selected() =>
+          terminal.buffer.getText(view.widget.controller!.selection!);
+      expect(selected(), 'app/lib/main.dart');
+      await tester.drag(
+        find.byKey(const ValueKey('selection-start')),
+        Offset(render.cellSize.width * 4, 0),
+      );
+      await tester.pumpAndSettle();
+      expect(selected(), 'lib/main.dart');
+      await tester.tap(find.text('整行'));
+      await tester.pump();
+      expect(selected(), contains('modified:'));
+      String? copied;
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        (call) async {
+          if (call.method == 'Clipboard.setData') {
+            copied = (call.arguments as Map)['text'] as String;
+          }
+          if (call.method == 'Clipboard.getData') return {'text': copied};
+          return null;
+        },
+      );
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          SystemChannels.platform,
+          null,
+        ),
+      );
+      await tester.tap(find.text('複製'));
+      await tester.pump();
+      expect(copied, contains('modified:   app/lib/main.dart'));
+      expect(view.widget.controller!.selection, isNull);
+      await tester.tap(find.text('貼上'));
+      await tester.pump();
+      expect(client.writes.last, copied);
+      final url = 'https://example.org/${'a' * terminal.viewWidth}/中文?q=1';
+      terminal.write('\r\n網址 $url end');
+      await tester.pumpAndSettle();
+      final wrapped = terminal.buffer.lines.toList().indexWhere(
+        (line) => line.isWrapped && line.getText().contains('aaaa'),
+      );
+      expect(wrapped, greaterThan(0));
+      await tester.longPressAt(
+        render.localToGlobal(
+          render.getOffset(CellOffset(2, wrapped)) +
+              render.cellSize.center(Offset.zero),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(selected(), url);
+      await tester.tap(find.text('複製'));
+      await tester.pump();
+      expect(copied, url);
       await tester.pumpWidget(const SizedBox());
       state.terminals!.dispose();
       client.dispose();

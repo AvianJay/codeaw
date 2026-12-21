@@ -1,3 +1,4 @@
+import { chmod } from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
 import type { AddressInfo } from "node:net";
@@ -207,7 +208,9 @@ export async function startBridge(loaded: LoadedConfig, opts: BridgeOptions = {}
 
   const listenPipe = async (pipe: string, registration?: GatewayManifest) => {
     return listenPrivateHttp(pipe, handlers.onRequest, handlers.onUpgrade, async () => {
-      if (registration) {
+      if (process.platform !== "win32") {
+        await chmod(pipe, 0o600);
+      } else if (registration) {
         const helper = desktopHelper(); if (!helper) throw new Error("Desktop helper is required to protect the backend pipe");
         await promisify(execFile)(helper, ["--protect-pipe", pipe, registration.ownerSid], { windowsHide: true, timeout: 10_000 });
       }

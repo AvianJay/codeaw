@@ -115,6 +115,9 @@ describe("remote desktop", () => {
     const h = await harness(); const c = await h.open(await h.create());
     await until(() => c.frames.length === 1); c.send({ type: "ack", epoch: 1, seq: 1 });
     await until(() => c.messages.some((m) => m.state === "active"));
+    const info = await (await h.request("GET", "/api/desktop/info")).json();
+    expect(info).toMatchObject({ clipboard: true, clipboardAck: true });
+    expect(c.messages.find((m) => m.state === "connecting")).toMatchObject({ clipboard: true, clipboardAck: true });
     const pc = h.backends[0], received = () => c.messages.filter((m) => m.type === "clipboard").map((m) => m.text);
     pc.copy("copied before sharing");
     await new Promise((resolve) => setTimeout(resolve, 900));
@@ -127,10 +130,14 @@ describe("remote desktop", () => {
     pc.copy("第二段 😀\nline 2"); await until(() => received().length === 2, 4000);
     expect(received()[1]).toBe("第二段 😀\nline 2");
     c.send({ type: "clipboardSet", epoch: 0, text: "stale" });
-    c.send({ type: "clipboardSet", epoch: 1, text: "from the phone 中文" });
+    c.send({ type: "clipboardSet", epoch: 1, writeId: 1, text: "from the phone 中文" });
     await until(() => pc.clip.text === "from the phone 中文");
-    c.send({ type: "clipboardSet", epoch: 1, text: "x".repeat(70_000) });
+    c.send({ type: "clipboardSet", epoch: 1, writeId: 2, text: "x".repeat(70_000) });
     await until(() => c.messages.some((m) => m.code === "clipboard_invalid"));
+    expect(c.messages.filter((m) => m.type === "clipboardAck")).toEqual([
+      { type: "clipboardAck", epoch: 1, writeId: 1, ok: true },
+      { type: "clipboardAck", epoch: 1, writeId: 2, ok: false },
+    ]);
     expect(c.ws.readyState).toBe(WebSocket.OPEN);
     await new Promise((resolve) => setTimeout(resolve, 850));
     expect(received()).toHaveLength(2);

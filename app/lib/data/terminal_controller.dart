@@ -240,7 +240,9 @@ class ShellController extends ChangeNotifier {
   bool get canInput => attached && client.isOnline && !loading && !exited;
 
   void _resetScreen() {
-    terminal = Terminal(maxLines: 5000)
+    // Keep paths, URLs and wide characters together on a long press. A
+    // zero cell can be the trailing half of a double-width character.
+    terminal = Terminal(maxLines: 5000, wordSeparators: const {9, 32})
       ..onOutput = (data) {
         unawaited(write(data));
       }

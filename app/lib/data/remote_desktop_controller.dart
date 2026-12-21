@@ -57,6 +57,10 @@ class RemoteDesktopController extends ChangeNotifier {
 
   /// The last text that crossed in either direction, so it is not sent back.
   String? _clipboardText;
+  bool _clipboardAck = false;
+  bool _clipboardSubscribed = false;
+  int _writeId = 0;
+  Completer<bool>? _pendingWrite;
   int _clipboardPreferenceRevision = 0;
   static const _clipboardLimit = 65536;
 
@@ -174,8 +178,8 @@ class RemoteDesktopController extends ChangeNotifier {
     loading = true;
     active = false;
     error = null;
-    clipboardAvailable = false;
-    _clipboardText = null;
+    _resetClipboard();
+    epoch = 0;
     state = 'connecting';
     _notify();
     try {
@@ -200,6 +204,7 @@ class RemoteDesktopController extends ChangeNotifier {
       systemAvailable = (info['privilegeModes'] as List? ?? []).contains(
         'system',
       );
+      _clipboardCapabilities(info);
       hardware = info['hardware'] == true;
       smoothAvailable = info['smooth'] == true;
       _selectOptions();
@@ -267,6 +272,7 @@ class RemoteDesktopController extends ChangeNotifier {
         jsonEncode({'type': 'auth', 'ticket': session['ticket']}),
       );
       _socketAuthenticated = true;
+      _subscribeClipboard();
       _selectOptions();
       await _applyOptions();
       if (generation != _generation || disposed) return;
@@ -308,6 +314,19 @@ class RemoteDesktopController extends ChangeNotifier {
     }
   }
 
+  void inputText(String text) {
+    // The protocol limits each text input to 4096 UTF-16 units. A keyboard
+    // clipboard suggestion can insert a long string in one edit.
+    for (int start = 0; start < text.length;) {
+      int end = (start + 4096).clamp(0, text.length);
+      if (end < text.length && (text.codeUnitAt(end - 1) & 0xfc00) == 0xd800) {
+        end--;
+      }
+      input({'kind': 'text', 'text': text.substring(start, end)});
+      start = end;
+    }
+  }
+
   void release() => input({'kind': 'release'});
 
   void _clipboardSay(String message) {
@@ -316,53 +335,115 @@ class RemoteDesktopController extends ChangeNotifier {
     _notify();
   }
 
-  /// Turns remote copy on or off and remembers it for this computer.
-  Future<void> setClipboardSync(bool enabled) => _serializePreferenceChange(
-    () async {
-      if (clipboardSync == enabled) return;
-      await store.saveDesktopPreferences(
-        host,
-        _savedPreferences(
-          monitorId: monitorId,
-          mode: preferredMode,
-          fps: preferredFps,
-          sharing: enabled,
-        ),
-      );
-      if (disposed) return;
-      clipboardSync = enabled;
-      _clipboardPreferenceRevision++;
-      _clipboardText = null;
-      if (clipboardAvailable) _send({'type': 'clipboard', 'enabled': enabled});
-      _notify();
-    },
-  );
+  void _resetClipboard() {
+    clipboardAvailable = false;
+    _clipboardAck = false;
+    _clipboardSubscribed = false;
+    _clipboardText = null;
+    _finishWrite(false);
+  }
 
-  /// Hands this device's clipboard text to the PC, when it has something new.
-  /// Returns once the PC has been told, so a paste sent next sees it.
-  Future<void> pushClipboard() async {
-    if (!clipboardSync || !clipboardAvailable || !canInput) return;
+  void _finishWrite(bool ok) {
+    _pendingWrite?.complete(ok);
+    _pendingWrite = null;
+  }
+
+  void _clipboardCapabilities(Map<String, dynamic> message) {
+    if (message['clipboard'] == false) {
+      _resetClipboard();
+    } else if (message['clipboard'] == true) {
+      clipboardAvailable = true;
+      _clipboardAck = message['clipboardAck'] == true || _clipboardAck;
+      _subscribeClipboard();
+    }
+  }
+
+  void _subscribeClipboard() {
+    if (!_socketAuthenticated ||
+        !clipboardAvailable ||
+        _clipboardSubscribed == clipboardSync) {
+      return;
+    }
+    _send({'type': 'clipboard', 'enabled': clipboardSync});
+    _clipboardSubscribed = clipboardSync;
+  }
+
+  /// Turns remote copy on or off and remembers it for this computer.
+  Future<void> setClipboardSync(bool enabled) =>
+      _serializePreferenceChange(() async {
+        if (clipboardSync == enabled) return;
+        await store.saveDesktopPreferences(
+          host,
+          _savedPreferences(
+            monitorId: monitorId,
+            mode: preferredMode,
+            fps: preferredFps,
+            sharing: enabled,
+          ),
+        );
+        if (disposed) return;
+        clipboardSync = enabled;
+        _clipboardPreferenceRevision++;
+        _clipboardText = null;
+        _finishWrite(false);
+        _subscribeClipboard();
+        _notify();
+      });
+
+  /// True when the caller should issue a native Ctrl+V. A legacy desktop
+  /// accepts Unicode input directly and must not receive clipboard messages.
+  Future<bool> pushClipboard() async {
+    if (!canInput) return false;
+    if (!clipboardSync) return true;
     final generation = _generation, streamEpoch = epoch;
     final preference = _clipboardPreferenceRevision;
+    bool current() =>
+        canInput &&
+        generation == _generation &&
+        streamEpoch == epoch &&
+        preference == _clipboardPreferenceRevision;
     String? text;
     try {
       text = (await Clipboard.getData(Clipboard.kTextPlain))?.text;
     } catch (_) {
-      return; // The system refused; pasting still uses the PC's own clipboard.
+      if (current()) _clipboardSay('無法讀取這台裝置的剪貼簿');
+      return false;
     }
-    if (!canInput ||
-        generation != _generation ||
-        streamEpoch != epoch ||
-        preference != _clipboardPreferenceRevision) {
-      return;
-    }
-    if (text == null || text.isEmpty || text == _clipboardText) return;
+    if (!current()) return false;
+    if (text == null || text.isEmpty) return true;
     if (text.length > _clipboardLimit || text.contains('\u0000')) {
       _clipboardSay('剪貼簿內容過大或無效，沒有傳到電腦');
-      return;
+      return false;
+    }
+    if (!clipboardAvailable) {
+      inputText(text);
+      return false;
+    }
+    if (_pendingWrite != null) return false;
+    if (text == _clipboardText) return true;
+    final pending = _clipboardAck ? Completer<bool>() : null;
+    _pendingWrite = pending;
+    _send({
+      'type': 'clipboardSet',
+      'epoch': streamEpoch,
+      'text': text,
+      if (pending != null) 'writeId': ++_writeId,
+    });
+    if (pending != null) {
+      final ok = await pending.future.timeout(
+        const Duration(seconds: 5),
+        onTimeout: () {
+          if (_pendingWrite == pending) {
+            _finishWrite(false);
+            _clipboardSay('電腦剪貼簿回應逾時，請再試一次');
+          }
+          return false;
+        },
+      );
+      if (!ok || !current()) return false;
     }
     _clipboardText = text;
-    _send({'type': 'clipboardSet', 'epoch': streamEpoch, 'text': text});
+    return true;
   }
 
   void refresh() => _send({'type': 'refresh'});
@@ -467,6 +548,7 @@ class RemoteDesktopController extends ChangeNotifier {
     }
     final msg = jsonDecode(data) as Map<String, dynamic>;
     if (msg['type'] != 'status' &&
+        !(msg['type'] == 'info' && epoch == 0) &&
         msg['epoch'] != null &&
         msg['epoch'] != epoch) {
       return;
@@ -475,11 +557,13 @@ class RemoteDesktopController extends ChangeNotifier {
       case 'status':
         final nextEpoch = (msg['epoch'] as num?)?.toInt() ?? epoch;
         if (nextEpoch != epoch) {
+          _finishWrite(false);
           epoch = nextEpoch;
           _lastSeq = 0;
           image?.dispose();
           image = null;
         }
+        _clipboardCapabilities(msg);
         state = msg['state'] as String? ?? state;
         actualMode =
             DesktopMode.values
@@ -496,6 +580,9 @@ class RemoteDesktopController extends ChangeNotifier {
           error = msg['message'] as String;
         }
         if (actualMode != DesktopMode.smooth) await _closeVideo();
+      case 'clipboardAck':
+        if (msg['writeId'] == _writeId) _finishWrite(msg['ok'] == true);
+        return;
       case 'clipboard':
         final text = msg['text'];
         if (!clipboardSync ||
@@ -505,20 +592,19 @@ class RemoteDesktopController extends ChangeNotifier {
             text.length > 256 * 1024) {
           return;
         }
-        if (text == _clipboardText) return;
+        // The host already filters its own writes by sequence. Copying the
+        // same text again can be intentional after a local clipboard change.
         _clipboardText = text;
         try {
           await Clipboard.setData(ClipboardData(text: text));
+          if (generation != _generation || !clipboardSync) return;
           _clipboardSay('已複製電腦上的文字');
         } catch (_) {
           _clipboardSay('無法寫入這台裝置的剪貼簿');
         }
         return;
       case 'info':
-        if (msg['clipboard'] == true && !clipboardAvailable) {
-          clipboardAvailable = true;
-          if (clipboardSync) _send({'type': 'clipboard', 'enabled': true});
-        }
+        _clipboardCapabilities(msg);
         if (msg['monitorId'] != null) monitorId = msg['monitorId'] as String;
         monitors = (msg['monitors'] as List? ?? [])
             .whereType<Map<String, dynamic>>()
@@ -526,7 +612,10 @@ class RemoteDesktopController extends ChangeNotifier {
       case 'notice':
         if ('${msg['code']}'.startsWith('clipboard')) {
           // Allow retrying the same text after a failed write.
-          if (msg['code'] == 'clipboard_busy') _clipboardText = null;
+          _clipboardText = null;
+          if (msg['code'] == 'clipboard_unavailable') {
+            _resetClipboard();
+          }
           // Not a stream problem: it must not cover the desktop.
           _clipboardSay(msg['message'] as String? ?? '遠端複製暫時無法使用');
           return;
@@ -772,6 +861,7 @@ class RemoteDesktopController extends ChangeNotifier {
     final socket = _socket;
     _socket = null;
     _socketAuthenticated = false;
+    _resetClipboard();
     _sessionOptions = null;
     unawaited(_subscription?.cancel());
     _subscription = null;
@@ -806,6 +896,7 @@ class RemoteDesktopController extends ChangeNotifier {
     final socket = _socket, id = _sessionId;
     _socket = null;
     _socketAuthenticated = false;
+    _resetClipboard();
     _sessionOptions = null;
     _sessionId = null;
     active = false;

@@ -194,6 +194,15 @@ function Show-Settings {
             Show-Settings
         } catch { Show-Error $_ }
     } | Out-Null
+    if ($script:settings.advancedDesktopInstalled) {
+        Add-Button $form '更新進階桌面服務…' 264 706 220 {
+            try {
+                Invoke-Control 'installDesktopService' | Out-Null
+                $script:window.Close()
+                Show-Settings
+            } catch { Show-Error $_ }
+        } | Out-Null
+    }
     Add-Label $form '進階服務可在登入前連線，並操作解鎖與 UAC；需 Windows 管理員授權。' 24 746 460 32 | Out-Null
     Add-Button $form '安裝 ACP agent…' 24 790 160 { Show-AgentInstaller } | Out-Null
     Add-Label $form '儲存會重新啟動 bridge，正在執行的回合將中止。' 24 632 460 28 | Out-Null

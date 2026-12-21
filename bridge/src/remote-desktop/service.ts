@@ -29,8 +29,12 @@ export async function manageDesktopService(file: string, action: string): Promis
   if (action === "status") { process.stdout.write(registered ? "Advanced desktop service registered\n" : "Advanced desktop service not installed\n"); return; }
   const loaded = loadConfig(file);
   if (action === "install" && loaded.config.listen.port === 0) throw new Error("進階服務需要固定連接埠，請先在電腦設定連接埠");
-  const helper = desktopHelper() ?? registered?.helper;
-  const gateway = [path.join(path.dirname(process.execPath), "codeaw-desktop-gateway.exe"), fileURLToPath(new URL("../../dist/bin/codeaw-desktop-gateway.exe", import.meta.url)), registered?.gateway].filter((p): p is string => !!p).find((p) => fs.existsSync(p));
+  // An update must stage both binaries from the release being installed.
+  const fallback = action === "install" ? undefined : registered;
+  const helper = desktopHelper() ?? fallback?.helper;
+  const gateway = [path.join(path.dirname(process.execPath), "codeaw-desktop-gateway.exe"),
+    fileURLToPath(new URL("../../dist/bin/codeaw-desktop-gateway.exe", import.meta.url)), fallback?.gateway]
+    .find((p) => p && fs.existsSync(p));
   if (!helper || !gateway) throw new Error("請安裝含原生桌面元件的 Windows bridge release，或先執行 build:bin");
   const sid = (await execute("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", "[Security.Principal.WindowsIdentity]::GetCurrent().User.Value"], { windowsHide: true })).stdout.trim();
   if (!/^S-1-\d+(?:-\d+)+$/.test(sid)) throw new Error("Cannot determine the Windows owner");
@@ -40,7 +44,7 @@ export async function manageDesktopService(file: string, action: string): Promis
   const manifest: GatewayManifest = (action === "enable" || action === "disable") && registered ? { ...registered, enabled: action === "enable" } : { name, configFile: path.resolve(file), home: loaded.home, ownerSid: sid,
     backendPipe: registered?.backendPipe ?? `\\\\.\\pipe\\codeaw-backend-${crypto.randomBytes(16).toString("hex")}`,
     port: loaded.config.listen.port, hosts: loaded.config.listen.hosts, gateway: path.join(root, "codeaw-desktop-gateway.exe"),
-    helper: path.join(root, "codeaw-desktop.exe"), webRoot: path.join(root, "web"), enabled: true };
+    helper: path.join(root, "codeaw-desktop.exe"), webRoot: path.join(root, "web"), enabled: registered?.enabled ?? true };
   const runtime = path.join(loaded.home, "runtime"); fs.mkdirSync(runtime, { recursive: true });
   const nonce = crypto.randomBytes(8).toString("hex");
   const request = path.join(runtime, `desktop-install-${nonce}.json`), script = path.join(runtime, `desktop-install-${nonce}.ps1`);
@@ -70,7 +74,7 @@ export async function manageDesktopService(file: string, action: string): Promis
         reject(new Error(desktopServiceFailure(result)));
       });
     });
-    if (action === "install") await setLoginStartup(file, true);
+    if (action === "install" && !registered) await setLoginStartup(file, true);
   } finally { for (const p of [request, script, launch, resultFile]) fs.rmSync(p, { force: true }); }
 }
 
