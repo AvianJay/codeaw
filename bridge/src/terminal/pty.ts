@@ -19,7 +19,7 @@ interface BunRuntime {
     env: NodeJS.ProcessEnv;
     windowsHide: boolean;
     terminal: { cols: number; rows: number; data(terminal: BunTerminal, data: Uint8Array): void };
-  }): { terminal: BunTerminal; exited: Promise<number>; kill(): void };
+  }): { terminal: BunTerminal; exited: Promise<number>; kill(signal?: NodeJS.Signals): void };
 }
 
 /** Bun releases use its built-in PTY; Node uses the prebuilt node-pty adapter. */
@@ -47,7 +47,15 @@ export function spawnShell(cwd: string, cols: number, rows: number, onData: (dat
     pty = {
       write: (data) => { proc.terminal.write(data); },
       resize: (c, r) => proc.terminal.resize(c, r),
-      kill: () => proc.kill(),
+      kill: () => {
+        if (process.platform === "win32") return proc.kill();
+        // Interactive POSIX shells can ignore SIGTERM, leaving explicit close
+        // or service shutdown waiting forever. Detach never calls kill().
+        proc.kill("SIGHUP");
+        const fallback = setTimeout(() => proc.kill("SIGKILL"), 1500);
+        fallback.unref();
+        void closed.then(() => clearTimeout(fallback));
+      },
     };
   } else {
     const native = createRequire(import.meta.url)("@lydell/node-pty");

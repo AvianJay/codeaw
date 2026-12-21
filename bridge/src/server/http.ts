@@ -19,12 +19,18 @@ import { attachmentHeader, DownloadError, sendArchive } from "./downloads.js";
 import type { DesktopManager } from "../remote-desktop/manager.js";
 import { handleExternalMcp } from "../mcp/external.js";
 import { createExternalMcpMethods } from "../mcp/external-tools.js";
+import type { Subbridges } from "../subbridge/network.js";
+import { MAX_BOX, RPC_PATH } from "../subbridge/transport.js";
+import { AdminError, manage, type Advertise } from "../subbridge/admin.js";
+import { isTailscaleIPv4 } from "../util/tailscale.js";
 
 const log = logger("http");
 const HEARTBEAT_MS = 20_000;
 const MAX_PAIR_BODY = 4096;
 
 export interface HttpDeps extends FrontendDeps {
+  subbridges?: Subbridges;
+  advertise?: Advertise;
   devices: DeviceStore;
   store: SessionStore;
   uploads: UploadStore;
@@ -93,11 +99,49 @@ export function createHttpHandlers(deps: HttpDeps): HttpHandlers {
       zlibDeflateOptions: { level: 3, memLevel: 7 },
     },
   });
-  const sockets = new Set<WebSocket>();
+  const sockets = new Map<WebSocket, string>();
+  // Revocation may arrive from the CLI, a local device or a peer heartbeat.
+  // Drop existing authenticated connections too, including active PTY streams.
+  const checkDevices = setInterval(() => {
+    if (!sockets.size) return;
+    const allowed = new Set(deps.devices.list().map(d => d.id));
+    for (const [ws, id] of sockets) if (!allowed.has(id)) ws.terminate();
+  }, 2000);
+  checkDevices.unref();
 
   const onRequest: http.RequestListener = async (req, res) => {
     const url = new URL(req.url ?? "/", "http://localhost");
     try {
+      if (deps.subbridges && url.pathname === RPC_PATH && req.method === "POST") {
+        // Peer authentication lives in the encrypted box, never a device token.
+        try {
+          const reply = await deps.subbridges.receive(JSON.parse(await readBody(req, MAX_BOX)));
+          return sendJson(res, 200, reply);
+        } catch { return sendJson(res, 401, { error: "Unauthorized" }); }
+      }
+      if (deps.subbridges && deps.advertise && /^\/api\/subbridges(\/|$)/.test(url.pathname)) {
+        const token = req.headers.authorization?.startsWith("Bearer ") ? bearer(req, url) : undefined;
+        const device = deps.devices.authenticate(token);
+        if (!token || !device) return sendJson(res, 401, { error: "Unauthorized" });
+        if (req.method === "GET" && url.pathname === "/api/subbridges") {
+          return sendJson(res, 200, deps.subbridges.management(device));
+        }
+        if (req.method !== "POST") return sendJson(res, 405, { error: "POST required" });
+        const address = req.socket.localAddress?.replace(/^::ffff:/, "");
+        if (address && !["127.0.0.1", "::1"].includes(address) && !isTailscaleIPv4(address)) {
+          return sendJson(res, 403, { error: "Use loopback, Tailscale or a local TLS proxy" });
+        }
+        try {
+          const input = JSON.parse(await readBody(req, 64 * 1024));
+          if (!deps.devices.authenticate(token)) return sendJson(res, 401, { error: "Unauthorized" });
+          return sendJson(res, 200, await manage(deps.subbridges, deps.devices, deps.advertise, device, token,
+            url.pathname.slice("/api/subbridges/".length), input));
+        } catch (err) {
+          // In particular never log validation errors, request bodies or SSH diagnostics.
+          if (err instanceof AdminError) return sendJson(res, err.status, { error: err.message });
+          return sendJson(res, 400, { error: "Invalid Subbridge request or trust record" });
+        }
+      }
       if (url.pathname === "/mcp") {
         const device = deps.devices.authenticate(req.headers.authorization?.startsWith("Bearer ") ? bearer(req, url) : undefined);
         return await handleExternalMcp(req, res, device && mcp(device));
@@ -123,7 +167,7 @@ export function createHttpHandlers(deps: HttpDeps): HttpHandlers {
         return sendJson(res, 200, {
           deviceId: result.device.id,
           token: result.token,
-          bridge: { name: deps.hostName, version: VERSION },
+          bridge: { name: deps.hostName, version: VERSION, bridgeId: deps.subbridges?.bridgeId },
         });
       }
       const device = deps.devices.authenticate(bearer(req, url));
@@ -242,7 +286,7 @@ export function createHttpHandlers(deps: HttpDeps): HttpHandlers {
       wss.handleUpgrade(req, socket, head, (ws) => {
         wss.off("headers", onHeaders);
         socket.off("error", failed);
-        sockets.add(ws);
+        sockets.set(ws, device.id);
         if (url.searchParams.get("codeawCompression") === "gzip") enableGzipFrames(ws);
         heartbeat(ws);
         ws.once("close", () => {
@@ -259,7 +303,8 @@ export function createHttpHandlers(deps: HttpDeps): HttpHandlers {
   };
 
   const close = async () => {
-    for (const ws of sockets) ws.terminate();
+    clearInterval(checkDevices);
+    for (const ws of sockets.keys()) ws.terminate();
     await acpServer.close();
   };
   return { onRequest, onUpgrade, close };
