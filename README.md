@@ -70,7 +70,7 @@ curl -fsSL https://raw.githubusercontent.com/AvianJay/codeaw/master/install.sh |
 sh install.sh --install-dir "$HOME/apps/codeaw-bridge" --bin-dir "$HOME/.local/bin"
 ```
 
-重跑同一指令即可更新，保留 `~/.codeaw` 的設定、配對與歷史；更新後需停止並重新啟動 bridge 程序，服務模式則執行 `codeaw-bridge service restart`。一般 `codeaw-bridge restart` 只重新載入設定，不會載入新的執行檔。要登入自動啟動，可在安裝後執行 `codeaw-bridge service install && codeaw-bridge service start`（需要可用的 systemd user session；詳見下方服務模式）。
+重跑同一指令即可更新，保留 `~/.codeaw` 的設定、配對與歷史；更新後需停止並重新啟動 bridge 程序，服務模式則執行 `codeaw-bridge service restart`。一般 `codeaw-bridge restart` 只重新載入設定，不會載入新的執行檔。Linux 若要在登入時自動啟動，需有可用的 systemd 使用者工作階段，安裝與切換步驟請參閱[服務模式](#服務模式)。
 
 Windows 可從 [nightly release](https://github.com/AvianJay/codeaw/releases/tag/nightly) 下載 `codeaw-bridge-windows-x64-setup.exe` 或 `codeaw-bridge-windows-arm64-setup.exe`。NSIS 安裝程式以目前使用者安裝到 `%LOCALAPPDATA%\Programs\codeaw-bridge`，提供開始選單的系統匣、配對、設定與移除捷徑；可選擇登入自動啟動及桌面捷徑。安裝完成後可直接啟動系統匣。安裝包包含 runtime，Tailscale 與 ACP agents 需另外安裝。
 
@@ -514,12 +514,35 @@ codeaw-bridge service uninstall
 ```
 
 - **Windows**：使用真正的 Windows SCM 服務，延遲自動啟動、異常退出時重啟；安裝前先停止既有 bridge。安裝／管理需管理員終端機，安裝時會在本機要求目前 Windows 帳號的密碼（非 Windows Hello PIN），讓服務沿用該帳號的 agent 設定與權限。密碼由 Windows 服務管理保存，bridge 不會寫入檔案或日誌。若帳號密碼變更，需更新服務登入設定。服務 host 使用 Windows 內建 .NET Framework 編譯；更新 host 時先移除再安裝。
-- **Linux**：使用 `systemd --user`。安裝後再執行 `service start`；若需要尚未登入或登出後持續運行，啟用該使用者的 lingering（`loginctl enable-linger <使用者>`）。日誌使用 user journal：`journalctl --user -u 'codeaw-bridge-*'`。
+- **Linux** 使用 `systemd --user`。安裝後，確認沒有其他 bridge 使用同一份設定檔，再執行 `service start`。若已手動啟動 bridge，請參閱下方的切換步驟。若需在登入前或登出後持續運行，可用 `loginctl enable-linger <使用者>` 啟用 lingering。用 `journalctl --user -u 'codeaw-bridge-*'` 查看日誌。
 - **macOS**：使用使用者的 LaunchAgent，登入時啟動；安裝後可執行 `service start` 立即啟動。
 
 Windows 服務在沒有登入桌面時也能運行。登入後執行 `codeaw-bridge tray` 或啟用登入系統匣，就能管理同一個服務中的 bridge；系統匣從登入桌面啟動，符合 Windows 的[服務與互動桌面分離機制](https://learn.microsoft.com/en-us/windows/win32/services/interactive-services)。
 
 背景程序、Windows 服務與 macOS LaunchAgent 的紀錄寫在設定檔旁的 `bridge.log`（預設 `~/.codeaw/bridge.log`）；系統匣錯誤寫在 `desktop.log`，登入啟動錯誤寫在 `desktop-launch.log`。`bridge.log` 超過 5 MiB 時在下次背景／Windows 服務啟動前保留一份 `.1` 備份。各 agent 的 stderr 寫在 `~/.codeaw/data/logs/`。
+
+#### 修復 Linux 的 `WorkingDirectory` 錯誤
+
+若 systemd 回報 `WorkingDirectory= path is not absolute`，請先更新到含修正的 bridge，再以原使用者執行下列指令。若使用自訂設定檔，以下每個指令都要加上相同的 `--config "/完整路徑/config.yaml"`。
+
+```sh
+codeaw-bridge service install
+codeaw-bridge status
+codeaw-bridge service status
+```
+
+`service install` 會重寫這份設定檔對應的 `~/.config/systemd/user/codeaw-bridge-*.service`，自動執行 `systemctl --user daemon-reload` 並啟用服務。這一步不會停止或啟動 bridge。單獨執行 `service restart` 不會重寫舊檔。
+
+- 若 bridge 已停止，執行 `codeaw-bridge service start`，再用 `codeaw-bridge service status` 確認服務正在運行。
+- 若 `status` 的 PID 與服務的 `Main PID` 相同，表示 systemd 已接管，無需切換。
+- 若 `status` 顯示 bridge 正在運行，但服務未運行，請確認是否已手動啟動前景或背景程序。同一份設定檔只能由一個 bridge 使用，同時啟動服務會出現 `Bridge is already running for this config`。
+
+**停止手動啟動的 bridge 可能中斷執行中或排隊中的回合。** 若要改由 systemd 管理，請等所有回合完成，確認可以中斷連線後，再從主機終端機執行以下指令。
+
+```sh
+codeaw-bridge stop && codeaw-bridge service start
+codeaw-bridge service status
+```
 
 ### （選用）HTTPS／wss
 

@@ -28,8 +28,14 @@ function run(command: string, args: string[]): Promise<void> {
 export function systemdUnit(file: string, invocation = bridgeInvocation()): string {
   const quote = (value: string, expandDollar = false) => '"' + value.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/%/g, "%%")
     .replace(/\$/g, () => expandDollar ? "$$" : "$").replace(/\n/g, "\\n") + '"';
-  const args = [invocation.executable, ...invocation.args, "start", "--headless", "--config", file];
-  return `[Unit]\nDescription=codeaw bridge\nAfter=network-online.target\n\n[Service]\nType=simple\nExecStart=${args.map((arg) => quote(arg, true)).join(" ")}\nWorkingDirectory=${quote(path.dirname(file))}\nEnvironment=${quote(`PATH=${process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin"}`)}\nRestart=on-failure\nRestartSec=10\nTimeoutStopSec=15\nUMask=0077\n\n[Install]\nWantedBy=default.target\n`;
+  const config = path.posix.resolve(file);
+  const args = [invocation.executable, ...invocation.args, "start", "--headless", "--config", config];
+  const directory = path.posix.dirname(config);
+  if (/[\r\n]/.test(directory)) throw new Error("The systemd working directory cannot contain a line break");
+  // WorkingDirectory expands % specifiers but treats quotes and $ literally.
+  // A final slash protects trailing whitespace or a line-continuation backslash.
+  const workingDirectory = directory.replace(/%/g, "%%").replace(/[\s\\]$/, "$&/");
+  return `[Unit]\nDescription=codeaw bridge\nAfter=network-online.target\n\n[Service]\nType=simple\nExecStart=${args.map((arg) => quote(arg, true)).join(" ")}\nWorkingDirectory=${workingDirectory}\nEnvironment=${quote(`PATH=${process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin"}`)}\nRestart=on-failure\nRestartSec=10\nTimeoutStopSec=15\nUMask=0077\n\n[Install]\nWantedBy=default.target\n`;
 }
 
 export function launchdPlist(file: string, name: string, invocation = bridgeInvocation(), tray = false): string {

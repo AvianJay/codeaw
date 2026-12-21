@@ -427,14 +427,32 @@ describe("background CLI", () => {
 });
 
 describe("service launch arguments", () => {
+  it("writes a literal systemd working directory and quotes each ExecStart argument", () => {
+    const invocation = { executable: "/tools/node space", args: ["/source/index.js"] };
+    const unit = systemdUnit("/config/a % $/config.yaml", invocation);
+    expect(unit).toContain("\nWorkingDirectory=/config/a %% $\n");
+    expect(unit).toContain('\nExecStart="/tools/node space" "/source/index.js" "start" "--headless" "--config" "/config/a %% $$/config.yaml"\n');
+    expect(unit).toContain("Restart=on-failure");
+  });
+
+  it("resolves relative config paths before changing the working directory", () => {
+    const invocation = { executable: "/tools/codeaw-bridge", args: [] };
+    const relative = "settings/config.yaml";
+    expect(systemdUnit(relative, invocation)).toBe(systemdUnit(path.posix.resolve(relative), invocation));
+    expect(systemdUnit("/config.yaml", invocation)).toContain("\nWorkingDirectory=/\n");
+  });
+
+  it("protects trailing whitespace and backslashes and rejects line breaks in WorkingDirectory", () => {
+    const invocation = { executable: "/tools/codeaw-bridge", args: [] };
+    expect(systemdUnit("/config/space /config.yaml", invocation)).toContain("\nWorkingDirectory=/config/space /\n");
+    expect(systemdUnit("/config/end\\/config.yaml", invocation)).toContain("\nWorkingDirectory=/config/end\\/\n");
+    expect(() => systemdUnit("/config/a\nb/config.yaml", invocation)).toThrow(/line break/);
+  });
+
   it("escapes spaces, quotes and trailing backslashes without a shell", () => {
     expect(quoteWindowsArgument('C:\\with space\\')).toBe('"C:\\with space\\\\"');
     expect(quoteWindowsArgument('a"b')).toBe('"a\\"b"');
     const invocation = { executable: "/tools/node space", args: ["/source/index.js"] };
-    const unit = systemdUnit("/config/a % $/config.yaml", invocation);
-    expect(unit).toContain('"/tools/node space" "/source/index.js"');
-    expect(unit).toContain("%% $$");
-    expect(unit).toContain("Restart=on-failure");
     const plist = launchdPlist("/config/a & b/config.yaml", "tw.codeaw.test", invocation);
     expect(plist).toContain("a &amp; b");
     expect(plist).toContain("<key>SuccessfulExit</key><false/>");
