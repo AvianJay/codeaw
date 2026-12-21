@@ -5,7 +5,7 @@ import path from "node:path";
 import YAML from "yaml";
 import { z } from "zod";
 import { codeawHome, expandHome } from "./util/paths.js";
-import { DEFAULT_COMPANION_PERSONA, personaLimits } from "./companion/persona.js";
+import { DEFAULT_COMPANION_PERSONA, hasLegacyCompanionIdentity, LEGACY_COMPANION_PERSONALITY, personaLimits, PERSONA_PRESETS } from "./companion/persona.js";
 import { ChannelsSchema } from "./companion/channels/config.js";
 import { resolveCommand } from "./util/environment.js";
 import { AutoAcceptModeSchema } from "./session/auto-accept.js";
@@ -137,6 +137,20 @@ export const CompanionSchema = z.object({
   /** MCP servers (by name) the companion must not use. */
   disabledMcpServers: z.array(z.string()).default([]),
   maxSteps: z.number().int().min(1).max(1000).default(150),
+}).transform(config => {
+  const { persona } = config;
+  if (hasLegacyCompanionIdentity(persona)) {
+    return { ...config, personaPreset: "orchestrator" as const, persona: {
+      ...persona, name: DEFAULT_COMPANION_PERSONA.name, petId: undefined,
+      personality: persona.personality === LEGACY_COMPANION_PERSONALITY ? DEFAULT_COMPANION_PERSONA.personality : persona.personality,
+      style: persona.style ?? PERSONA_PRESETS.orchestrator.style,
+    } };
+  }
+  if (!config.personaPreset && persona.name === DEFAULT_COMPANION_PERSONA.name &&
+      persona.personality === DEFAULT_COMPANION_PERSONA.personality) {
+    config.personaPreset = "orchestrator";
+  }
+  return config;
 });
 export type CompanionConfig = z.infer<typeof CompanionSchema>;
 

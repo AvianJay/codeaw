@@ -854,6 +854,9 @@ class _CompanionSettingsFormState extends State<CompanionSettingsForm> {
   CompanionProviderDraft? _provider;
   String _effort = 'medium';
   bool _fast = false;
+  bool _orchestratorMode = false;
+  bool _autoApproveMemory = false;
+  String? _personaPreset;
   String _mode = 'ask';
   String? _pet;
   String? _savedPet;
@@ -890,6 +893,9 @@ class _CompanionSettingsFormState extends State<CompanionSettingsForm> {
     _provider ??= CompanionProviderDraft(info);
     _effort = info.effort;
     _fast = info.fast;
+    _orchestratorMode = info.orchestratorMode;
+    _autoApproveMemory = info.autoApproveMemory;
+    _personaPreset = info.personaPreset;
     _mode = info.mode;
     _savedPet = info.petId;
     if (_portrait == null) _pet = info.petId;
@@ -965,6 +971,11 @@ class _CompanionSettingsFormState extends State<CompanionSettingsForm> {
           ..._provider!.settings(),
           'effort': _effort,
           'fast': _fast,
+          if (_personaBase?.supportsWorkflowSettings == true) ...{
+            'orchestratorMode': _orchestratorMode,
+            'autoApproveMemory': _autoApproveMemory,
+            if (_personaPreset != _personaBase?.personaPreset) 'personaPreset': _personaPreset,
+          },
           'mode': _mode,
           'briefing': {'enabled': _briefing, 'time': _briefingTime},
           'checkins': {'enabled': _checkins, 'everyHours': _every.round()},
@@ -981,6 +992,9 @@ class _CompanionSettingsFormState extends State<CompanionSettingsForm> {
         _portrait = null;
         _savedPet = _pet = ok.petId;
         _personaBase = ok;
+        _orchestratorMode = ok.orchestratorMode;
+        _autoApproveMemory = ok.autoApproveMemory;
+        _personaPreset = ok.personaPreset;
       });
       ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('已儲存')));
     }
@@ -999,6 +1013,23 @@ class _CompanionSettingsFormState extends State<CompanionSettingsForm> {
       padding: const EdgeInsets.fromLTRB(16, 8, 16, 32),
       children: [
         SwitchListTile(contentPadding: EdgeInsets.zero, title: const Text('啟用夥伴'), value: _enabled, onChanged: (v) => setState(() => _enabled = v)),
+        if (_personaBase?.supportsWorkflowSettings == true) ...[
+          section('Orchestrator 工作流程'),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('Orchestrator 模式'),
+            subtitle: const Text('使用任務、收件匣、協作者與 Pull Request 工具。'),
+            value: _orchestratorMode,
+            onChanged: _saving ? null : (v) => setState(() => _orchestratorMode = v),
+          ),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('自動儲存記憶'),
+            subtitle: const Text('允許符合條件的對話直接儲存記憶；其他變更仍需審核。'),
+            value: _autoApproveMemory,
+            onChanged: _saving ? null : (v) => setState(() => _autoApproveMemory = v),
+          ),
+        ],
         section('角色'),
         if (_personaBase?.personaRevision != null)
           ListenableBuilder(
@@ -1016,6 +1047,7 @@ class _CompanionSettingsFormState extends State<CompanionSettingsForm> {
                       _name.text = latest.name;
                       _personality.text = latest.personality;
                       _language.text = latest.language;
+                      _personaPreset = latest.personaPreset;
                     }),
                     child: const Text('重新載入'),
                   ),
@@ -1035,6 +1067,8 @@ class _CompanionSettingsFormState extends State<CompanionSettingsForm> {
           ignoring: _saving,
           child: PortraitEditor(
             api: widget.api, name: _name, personality: _personality, petId: _pet, draft: _portrait,
+            personaPreset: _personaPreset,
+            onPresetChanged: (preset) => setState(() => _personaPreset = preset),
             onChanged: (id, image) => setState(() { _pet = id; _portrait = image; }),
           ),
         ),

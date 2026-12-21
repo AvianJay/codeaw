@@ -5,6 +5,9 @@ import 'package:flutter/foundation.dart';
 import 'bridge_client.dart';
 
 const defaultCompanionName = 'Orchestrator';
+const orchestratorPreset = 'orchestrator';
+const orchestratorPersonality =
+    'A practical assistant with a dry sense of humor: curious enough to check, direct about what did not work, and willing to do the follow-through.';
 
 String? _companionName(Object? value) => value is String && value.trim().isNotEmpty ? value : null;
 
@@ -64,6 +67,10 @@ class CompanionInfo {
   String get model => json['model'] as String? ?? '';
   String get effort => json['effort'] as String? ?? 'medium';
   bool get fast => json['fast'] == true;
+  bool get supportsWorkflowSettings => json['orchestratorMode'] is bool && json['autoApproveMemory'] is bool;
+  bool get orchestratorMode => json['orchestratorMode'] == true;
+  bool get autoApproveMemory => json['autoApproveMemory'] == true;
+  String? get personaPreset => json['personaPreset'] as String?;
   String get mode => json['mode'] as String? ?? 'ask';
   String? get utilityModel => json['utilityModel'] as String?;
   String? get imageModel => json['imageModel'] as String?;
