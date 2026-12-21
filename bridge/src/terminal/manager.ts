@@ -100,11 +100,19 @@ export class TerminalManager {
         this.sessions.set(s.id, s);
       }
     }
-    const after = typeof params.afterSeq === "number" && Number.isSafeInteger(params.afterSeq) && params.afterSeq >= 0 ? params.afterSeq : 0;
-    const full = after === 0 || after > session.seq || after < (session.history[0]?.seq ?? 1) - 1;
     this.active.set(owner, session.id);
     session.clients.set(client.id, client);
     if (!session.exited) session.pty!.resize(cols, rows);
+    return this.snapshot(session, params.afterSeq);
+  }
+
+  read(owner: string, id: unknown, afterSeq?: number) {
+    return this.snapshot(this.get(owner, id), afterSeq);
+  }
+
+  private snapshot(session: TerminalSession, afterSeq: unknown) {
+    const after = typeof afterSeq === "number" && Number.isSafeInteger(afterSeq) && afterSeq >= 0 ? afterSeq : 0;
+    const full = after === 0 || after > session.seq || after < (session.history[0]?.seq ?? 1) - 1;
     return {
       terminalId: session.id, cwd: session.cwd, shell: session.shell,
       exited: session.exited, exitCode: session.exitCode, lastSeq: session.seq, full,
