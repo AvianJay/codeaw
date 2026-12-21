@@ -287,4 +287,42 @@ describe("companion steering", () => {
       } finally { release(); client.close(); }
     } finally { await bridge.stop(); }
   });
+
+  it("finishes answering with tool results before running deferred steering", async () => {
+    let release!: () => void;
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    const fetched = vi.fn(async () => { await blocked; return new Response("fixture contents"); });
+    const turns: any[] = [];
+    const bridge = await startTestBridge({ companion: { ...companion, contextWindowTokens: 32768 }, fetchImpl: async (url, init) => {
+      if (String(url).endsWith("/models")) return Response.json({ data: [] });
+      if (String(url) === "https://fixture.test/sample") return fetched();
+      turns.push(body(init));
+      if (turns.length === 1) return Response.json({ status: "completed", output: [{
+        type: "function_call", name: "fetch_url", call_id: "fixture_fetch", arguments: '{"url":"https://fixture.test/sample"}',
+      }] });
+      return gatewayText(turns.length === 2 ? "original answer" : "follow-up answer");
+    } });
+    try {
+      const client = await TestClient.connect(bridge.url, bridge.tokenFor("phone"));
+      client.permissionAnswer = () => ({ outcome: { outcome: "selected", optionId: "allow_once" } });
+      try {
+        const { sessionId } = await client.request("_codeaw/companion/home", {});
+        await client.request("session/load", { sessionId, cwd: "", mcpServers: [] });
+        const send = (text: string, clientPromptId = randomUUID()) =>
+          client.request("session/prompt", { sessionId, prompt: [{ type: "text", text }], _meta: { codeaw: { clientPromptId } } });
+        const first = send("original ".concat("茶".repeat(5000)));
+        await vi.waitFor(() => expect(fetched).toHaveBeenCalledTimes(1));
+        const id = randomUUID();
+        const followUp = "follow-up ".concat("茶".repeat(7000));
+        const steering = send(followUp, id);
+        await client.waitFor(() => client.updates(sessionId).some(row => row.update?._meta?.codeaw?.promptId === id && row.update._meta.codeaw.queued));
+        release();
+        expect(await Promise.all([first, steering])).toMatchObject([{ stopReason: "end_turn" }, { stopReason: "end_turn" }]);
+        expect(turns).toHaveLength(3);
+        expect(turns[1].input.at(-1)).toMatchObject({ type: "function_call_output", call_id: "fixture_fetch", output: expect.stringContaining("fixture contents") });
+        expect(turns[2].input.at(-1)).toMatchObject({ role: "user", content: [{ type: "input_text", text: followUp }] });
+        expect(client.text(sessionId)).toBe("original answerfollow-up answer");
+      } finally { release(); client.close(); }
+    } finally { await bridge.stop(); }
+  });
 });

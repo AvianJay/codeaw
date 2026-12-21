@@ -152,6 +152,23 @@ void main() {
     expect(find.textContaining('companion.channels'), findsOneWidget);
   });
 
+  testWidgets('scrolls to the Channels tab on a narrow screen', (tester) async {
+    tester.view.physicalSize = const Size(402, 874);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await _manage(tester, 'memory');
+    final tabBar = find.byType(TabBar);
+    final channels = find.descendant(of: tabBar, matching: find.text('訊息平台'));
+    expect(channels.hitTestable(), findsNothing);
+    await tester.drag(tabBar, const Offset(-320, 0));
+    await tester.pumpAndSettle();
+    expect(channels.hitTestable(), findsOneWidget);
+    expect(tester.getRect(tabBar).contains(tester.getTopRight(channels)), isTrue);
+    await tester.tap(channels);
+    await tester.pumpAndSettle();
+    expect(find.text('Telegram'), findsOneWidget);
+  });
+
   for (final agent in ['companion', 'claude']) {
     testWidgets('$agent chat renders its own tool activity and timing', (tester) async {
       final bot = agent == 'companion';

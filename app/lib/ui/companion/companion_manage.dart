@@ -35,7 +35,7 @@ class CompanionManagePage extends StatelessWidget {
       child: Scaffold(
         appBar: AppBar(
           title: const Text('夥伴'),
-          bottom: const TabBar(labelPadding: EdgeInsets.symmetric(horizontal: 4), tabs: [
+          bottom: const TabBar(isScrollable: true, tabAlignment: TabAlignment.start, tabs: [
             Tab(text: '記憶'),
             Tab(text: '排程'),
             Tab(text: '任務'),

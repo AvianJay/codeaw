@@ -704,17 +704,22 @@ export class CompanionBackend implements AgentBackend {
           instructions = systemPrompt({ ...context, summary: chat.summary });
         }
       }
+      let awaitingToolAnswer = false;
+      let deferSteering = false;
       for (let step = 0; step < maxSteps; step++) {
         if (signal.aborted) break;
         const steering = chat.turn?.steering;
         let steeredItems: InputItem[] | undefined;
-        if (step && steering?.size) {
+        if (step && !deferSteering && steering?.size) {
           const items: InputItem[] = [...chat.items, ...[...steering.values()].map(({ text }): InputItem =>
             ({ type: "message", role: "user", content: text }))];
           const before = chat.items.findLastIndex(item => item.type === "message" && item.role === "user");
           const candidate = tryFitContext(items, instructions, list, window, scale());
-          if (!candidate || candidate.start > before) break;
-          steeredItems = items;
+          if (candidate && candidate.start <= before) steeredItems = items;
+          else {
+            if (!awaitingToolAnswer) break;
+            deferSteering = true;
+          }
         }
         const fitted = fitContext(steeredItems ?? chat.items, instructions, list, window, scale());
         const meter = steeredItems ? {
@@ -766,6 +771,7 @@ export class CompanionBackend implements AgentBackend {
           chat.calibration = { model: chat.model, scale: Math.max(scale(), measured / fitted.estimated) };
         }
         chat.items.push(...result.items);
+        awaitingToolAnswer = result.calls.length > 0;
         if (stepText) finalText = stepText;
         this.save(chat);
         if (channel) {
@@ -776,7 +782,7 @@ export class CompanionBackend implements AgentBackend {
         if (!result.calls.length) {
           if (result.incomplete && wakeup) blocked = true;
           if (result.incomplete) this.emit(chat, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `\n\n（回答被截斷：${result.incomplete}）` } });
-          if (!result.incomplete && step + 1 < maxSteps && steering?.size) continue;
+          if (!result.incomplete && step + 1 < maxSteps && !deferSteering && steering?.size) continue;
           break;
         }
         // A partial "[silent]" before tool calls is not an answer; the next step decides.

@@ -549,7 +549,7 @@ describe("companion agent", () => {
     const events = textEvents("ok");
     delete events.at(-1).response.usage;
     gateway.fallback = () => sseResponse(events);
-    for (let n = 0; n < 4; n++) await prompt(c, sessionId, `TURN${n} ` + "茶".repeat(5000));
+    for (let n = 0; n < 4; n++) await prompt(c, sessionId, `TURN${n} ` + "茶".repeat(n === 0 ? 5500 : 5000));
     expect(gateway.requests).toHaveLength(4);
     expect(gateway.turns()[0].tools).toEqual(expect.arrayContaining([expect.objectContaining({ name: "now" })]));
     expect(gateway.turns()[0].tools).not.toEqual(expect.arrayContaining([expect.objectContaining({ name: "board_ticket" })]));
