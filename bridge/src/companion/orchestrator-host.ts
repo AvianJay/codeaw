@@ -14,6 +14,7 @@ const log = logger("orchestrator");
 
 export class CompanionOrchestratorHost implements OrchestratorHost {
   private active = new Map<string, { done: Promise<void>; stop(): void | Promise<unknown> }>();
+  private generation = 0;
 
   constructor(private store: OrchestratorStore, private dependencies: {
     client(): Pick<ResponsesClient, "stream">;
@@ -73,13 +74,16 @@ export class CompanionOrchestratorHost implements OrchestratorHost {
     if (input.model || input.effort) throw new Error("Set model and effort on the ACP conversation; spawn overrides are for native workers");
     const manager = this.dependencies.manager();
     if (!manager) throw new Error("ACP agents are unavailable");
+    const generation = this.generation;
     const target = sessionId ? { sessionId, cwd: input.cwd ?? ctx.cwd }
       : await manager.mcpCreateConversation(ctx.sessionId, input.agentId, input.cwd);
     ctx.signal.throwIfAborted();
+    if (generation !== this.generation) throw new Error("Worker launch cancelled");
     const active = await manager.startDelegatedConversation(ctx.sessionId, target.sessionId, input.prompt);
     const stop = () => manager.cancelRun({ sessionId: target.sessionId, runId: active.runId });
     let run: SubAgentRun;
     try {
+      if (generation !== this.generation) throw new Error("Worker launch cancelled");
       run = this.store.registerSubAgent({ ...input, cwd: target.cwd, sessionId: target.sessionId,
         runId: active.runId, sourceSessionId: ctx.sessionId });
     } catch (error) {
@@ -128,6 +132,7 @@ export class CompanionOrchestratorHost implements OrchestratorHost {
   }
 
   async stop(): Promise<void> {
+    this.generation++;
     await Promise.allSettled([...this.active.values()].map(run => run.stop()));
   }
 }

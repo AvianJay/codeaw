@@ -548,7 +548,6 @@ export class CompanionBackend implements AgentBackend {
           progress: (text) => this.emit(chat, { sessionUpdate: "tool_call_update", toolCallId, content: [{ type: "content", content: { type: "text", text: "```\n" + clip(text.trim(), 8000) + "\n```" } }] }),
         };
         const out = await entry.tool.run(args, ctx);
-        if (entry.tool.name === "fetch_url" && out.source && chat.turn) chat.turn.readWeb = true;
         if (entry.tool.name === "memory_write" && !out.isError && typeof args.name === "string") written.add(args.name);
         if (entry.tool.name.startsWith("schedule_") && !out.isError) this.service.schedulesChanged();
         return finish(out);
@@ -800,6 +799,10 @@ export class CompanionBackend implements AgentBackend {
           blocked = true;
           silentGate = false;
           break;
+        }
+        // Gate memory writes before launching any sibling of a potential web read.
+        if (chat.turn && result.calls.some(call => call.name === "fetch_url" || call.name === "web_search")) {
+          chat.turn.readWeb = true;
         }
         const outputs = await Promise.allSettled(result.calls.map(call => this.runTool(chat, call, entries, signal, written)));
         chat.items.push(...outputs.map(output => {

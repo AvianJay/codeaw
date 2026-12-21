@@ -546,9 +546,8 @@ export class CompanionService {
     if (`${this.config.baseUrl}${this.config.apiKey}` !== previousModelKey) this.modelCache = undefined;
     if (this.loaded.config.companion?.enabled) {
       this.registry?.ensure(COMPANION_AGENT_ID, (handlers) => this.createBackend(COMPANION_AGENT_ID, handlers));
-      this.start();
-    } else { this.scheduler.stop(); this.tasks.stop(); this.channels.stop(); }
-    this.syncBuiltins();
+    }
+    this.start();
     return this.info();
   }
 
@@ -586,10 +585,14 @@ export class CompanionService {
 
   start(): void {
     fs.mkdirSync(this.root, { recursive: true });
-    if (this.config.orchestratorMode) void this.orchestratorHost;
+    const config = this.config;
+    const running = this.enabled && !config.paused;
+    if (running && config.orchestratorMode) void this.orchestratorHost;
+    else void this.workerHost?.stop();
     this.syncBuiltins();
-    if (this.config.paused) { this.scheduler.stop(); this.tasks.stop(); this.channels.stop(); return; }
-    this.channels.start(this.config.channels);
+    if (running && config.apiKey && this.manager) this.channels.start(config.channels);
+    else this.channels.stop();
+    if (!running) { this.scheduler.stop(); this.tasks.stop(); return; }
     this.scheduler.start();
     this.tasks.start();
   }

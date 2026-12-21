@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
+import fs from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type WebSocket from "ws";
 import { ChannelsSchema } from "../src/companion/channels/config.js";
@@ -8,6 +9,7 @@ import { IMessageAdapter } from "../src/companion/channels/imessage.js";
 import { ChannelManager } from "../src/companion/channels/manager.js";
 import { TelegramAdapter } from "../src/companion/channels/telegram.js";
 import type { ChannelAdapter, InboundMessage } from "../src/companion/channels/types.js";
+import { setLogSilent } from "../src/util/log.js";
 import { startTestBridge, TestClient } from "./helpers.js";
 
 const ok = (result: unknown) => Response.json({ ok: true, result });
@@ -152,9 +154,90 @@ describe("channel adapters", () => {
     await expect(windows.send({ text, chatId: "+1234567" })).rejects.toThrow("only available on macOS");
     expect(execute).toHaveBeenCalledTimes(1);
   });
+
+  it("retries rejected BlueBubbles messages without skipping the rest of the page", async () => {
+    const allowed = "iMessage;-;+1234567";
+    const start = Date.now();
+    const rows = ["first", "retry", "next"].map((guid, i) => ({
+      guid, isFromMe: false, dateCreated: start + i, handle: { address: "+1234567" },
+      chats: [{ guid: allowed }], text: "hello",
+    }));
+    const offsets: number[] = [];
+    const request: typeof fetch = async (_url, init) => {
+      const { after } = body(init);
+      offsets.push(after);
+      return Response.json({ status: 200, data: rows.filter(row => row.dateCreated > after) });
+    };
+    const adapter = new IMessageAdapter({ mode: "bluebubbles", baseUrl: "https://blue.test", password: "fixture", allowedChatIds: [allowed] }, request);
+    const attempted: string[] = [];
+    adapter.start(message => {
+      attempted.push(message.messageId);
+      if (message.messageId === "retry" && offsets.length === 1) return false;
+    });
+    try {
+      await vi.waitFor(() => expect(attempted).toEqual(["first", "retry"]));
+      await vi.waitFor(() => expect(attempted).toEqual(["first", "retry", "retry", "next"]), { timeout: 3000 });
+      expect(offsets[1]).toBe(start - 1);
+    } finally { adapter.stop(); }
+  });
 });
 
 describe("channel routing", () => {
+  it("logs reply and send failures without logging their payloads or stalling the thread", async () => {
+    let receive!: (message: InboundMessage) => void;
+    const adapter: ChannelAdapter = {
+      kind: "telegram", start: handler => { receive = handler; }, stop: vi.fn(),
+      send: vi.fn<ChannelAdapter["send"]>().mockRejectedValueOnce(new Error("private transport detail")).mockResolvedValue(undefined),
+      status: () => ({ kind: "telegram", state: "ready", inbound: true, reactions: false }),
+    };
+    const reply = vi.fn<ConstructorParameters<typeof ChannelManager>[0]>().mockRejectedValueOnce(new Error("private reply detail")).mockResolvedValue("hello");
+    const manager = new ChannelManager(reply, () => [adapter]);
+    const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    setLogSilent(false);
+    try {
+      manager.start({});
+      for (const messageId of ["1", "2", "3"]) receive({ ...incoming, messageId });
+      await vi.waitFor(() => expect(adapter.send).toHaveBeenCalledTimes(2));
+      const output = stderr.mock.calls.map(([line]) => String(line)).join("");
+      expect(output).toContain("Channel telegram reply failed");
+      expect(output).toContain("Channel telegram send failed");
+      expect(output).not.toContain("private");
+    } finally {
+      manager.stop();
+      setLogSilent(process.env.CODEAW_TEST_LOG !== "1");
+      stderr.mockRestore();
+    }
+  });
+
+  it("starts channels only with credentials and a live manager, and stops when unconfigured", async () => {
+    const poll = vi.fn(async () => ok([]));
+    vi.stubGlobal("fetch", poll);
+    const bridge = await startTestBridge({ companion: { ...companion, apiKey: undefined,
+      channels: { telegram: { token: "42:fixture", allowedChatIds: ["42"] } },
+    } });
+    try {
+      fs.writeFileSync(bridge.loaded.file, JSON.stringify(bridge.loaded.config));
+      const service = bridge.bridge.companion;
+      expect(service.channels.statuses()).toEqual([]);
+      expect(poll).not.toHaveBeenCalled();
+      service.configure({ apiKey: "fixture-key" });
+      await vi.waitFor(() => expect(service.channels.statuses()).toMatchObject([{ kind: "telegram", state: "ready" }]));
+      service.configure({ paused: true });
+      expect(service.channels.statuses()).toEqual([]);
+      service.configure({ paused: false });
+      expect(service.channels.statuses()).toMatchObject([{ kind: "telegram" }]);
+      const manager = service.manager;
+      service.manager = undefined;
+      try {
+        service.start();
+        expect(service.channels.statuses()).toEqual([]);
+      } finally { service.manager = manager; }
+      service.start();
+      service.configure({ apiKey: null });
+      expect(service.channels.statuses()).toEqual([]);
+    } finally { await bridge.stop(); }
+  });
+
   it("routes one deduplicated response back to its originating destination and stops queued dispatch", async () => {
     let receive!: (message: InboundMessage) => void;
     const adapter: ChannelAdapter = {
@@ -179,9 +262,9 @@ describe("channel routing", () => {
     const poll = vi.fn(async (url, init) => {
       if (String(url).endsWith("/sendMessage")) return ok(true);
       const input = body(init);
-      return ok(input.offset ? [] : [{ update_id: 1, message: {
-        chat: { id: 42, type: "private" }, from: { id: 42 }, message_id: 1, text: "hello from Telegram",
-      } }]);
+      return ok(input.offset ? [] : [42, 42, 43].map((id, i) => ({ update_id: i + 1, message: {
+        chat: { id, type: "private" }, from: { id }, message_id: i + 1, text: `hello from Telegram ${i + 1}`,
+      } })));
     });
     vi.stubGlobal("fetch", poll);
     const provider = vi.fn(async (url, init) => String(url).endsWith("/models") ? Response.json({ data: [] }) :
@@ -191,19 +274,28 @@ describe("channel routing", () => {
         ] },
       })}\n\n`, { headers: { "content-type": "text/event-stream" } }));
     const bridge = await startTestBridge({ fetchImpl: provider, companion: { ...companion,
-      channels: { telegram: { token: "42:fixture-channel-token", allowedChatIds: ["42"] } },
+      channels: { telegram: { token: "42:fixture-channel-token", allowedChatIds: ["42", "43"] } },
     } });
     try {
-      await vi.waitFor(() => expect(poll.mock.calls.some(([url]) => String(url).endsWith("/sendMessage"))).toBe(true), { timeout: 5000 });
-      const sent = poll.mock.calls.find(([url]) => String(url).endsWith("/sendMessage"))!;
+      const replies = () => poll.mock.calls.filter(([url]) => String(url).endsWith("/sendMessage"));
+      await vi.waitFor(() => expect(replies()).toHaveLength(3), { timeout: 5000 });
+      const thread42 = replies().filter(([, init]) => body(init).chat_id === "42");
+      expect(thread42.map(([, init]) => body(init).reply_parameters.message_id)).toEqual([1, 2]);
+      const sent = thread42[0];
       expect(body(sent[1])).toMatchObject({ chat_id: "42", text: "bridge reply", reply_parameters: { message_id: 1 } });
-      const model = body(provider.mock.calls.find(([url]) => String(url).endsWith("/responses"))![1]);
+      const models = provider.mock.calls.filter(([url]) => String(url).endsWith("/responses")).map(([, init]) => body(init));
+      const model = models.find(request => JSON.stringify(request.input.at(-1)).includes("hello from Telegram 2"));
+      expect(model).toBeDefined();
       expect(model.tools).toBeUndefined();
       expect(JSON.stringify(model.input)).toContain("[telegram from 42]");
+      expect(JSON.stringify(model.input)).toContain("hello from Telegram 1");
+      expect(JSON.stringify(model.input)).not.toContain("hello from Telegram 3");
       expect(model.instructions).not.toContain("Core profile");
       const info = bridge.bridge.companion.info();
       expect(info.channels).toMatchObject([{ kind: "telegram", inbound: true }]);
       expect(JSON.stringify(info)).not.toContain("fixture-channel-token");
+      const mappings = JSON.parse(fs.readFileSync(`${bridge.bridge.companion.root}/channel-sessions.json`, "utf8"));
+      expect(new Set(Object.values(mappings)).size).toBe(2);
     } finally { await bridge.stop(); }
   });
 });
