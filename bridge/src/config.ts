@@ -5,7 +5,8 @@ import path from "node:path";
 import YAML from "yaml";
 import { z } from "zod";
 import { codeawHome, expandHome } from "./util/paths.js";
-import { personaLimits } from "./companion/persona.js";
+import { DEFAULT_COMPANION_PERSONA, personaLimits } from "./companion/persona.js";
+import { ChannelsSchema } from "./companion/channels/config.js";
 import { resolveCommand } from "./util/environment.js";
 import { AutoAcceptModeSchema } from "./session/auto-accept.js";
 
@@ -101,17 +102,21 @@ export const CompanionSchema = z.object({
   imageModel: z.string().trim().regex(/^[a-zA-Z0-9][a-zA-Z0-9._:+/-]{0,199}$/).optional(),
   /** Interactive permissions. Wake-ups always use a restricted tool set. */
   mode: z.enum(["full", "ask"]).default("ask"),
+  orchestratorMode: z.boolean().default(true),
+  autoApproveMemory: z.boolean().default(true),
+  personaPreset: z.enum(["orchestrator"]).optional(),
+  channels: ChannelsSchema,
   persona: z.object({
-    name: z.string().min(1).max(personaLimits.name).default("喵喵"),
+    name: z.string().min(1).max(personaLimits.name).default(DEFAULT_COMPANION_PERSONA.name),
     character: z.string().max(personaLimits.character).optional(),
     vibe: z.string().max(personaLimits.vibe).optional(),
     emoji: z.string().max(personaLimits.emoji).optional(),
     style: z.string().max(personaLimits.style).optional(),
-    personality: z.string().max(personaLimits.personality).default("一隻溫暖、貼心又有點愛撒嬌的貓咪助理。說話簡短自然，像朋友傳訊息，偶爾用「喵」結尾，但做事認真可靠。"),
-    language: z.string().max(personaLimits.language).default("繁體中文"),
+    personality: z.string().max(personaLimits.personality).default(DEFAULT_COMPANION_PERSONA.personality),
+    language: z.string().max(personaLimits.language).default(DEFAULT_COMPANION_PERSONA.language),
     /** A Codex pet under ~/.codex/pets (or CODEX_HOME) used as the animated avatar. */
     petId: z.string().max(200).optional(),
-  }).default({ name: "喵喵", personality: "一隻溫暖、貼心又有點愛撒嬌的貓咪助理。說話簡短自然，像朋友傳訊息，偶爾用「喵」結尾，但做事認真可靠。", language: "繁體中文" }),
+  }).default(DEFAULT_COMPANION_PERSONA),
   /** Set only by a v3 atlas save; not a writable top-level settings field. */
   animationFrameMs: z.number().int().min(80).max(300).optional(),
   animationPlayOnIdle: z.boolean().optional(),

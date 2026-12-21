@@ -149,14 +149,14 @@ void main() {
       expect(find.byType(PetSprite), findsNothing);
     },
   );
-  for (final saver in [false, true]) {
+  for (final (agent, saver) in [('claude', false), ('claude', true), ('companion', false), ('companion', true)]) {
     test(
-      'all views preserve warnings, side effects and approval with data saver $saver',
+      '$agent views preserve warnings, side effects and requests with data saver $saver',
       () {
         final c = _Client();
         final s = SessionController(
           c,
-          'companion:home',
+          '$agent:home',
           dataSaver: () => saver,
         );
         addTearDown(() {
@@ -184,6 +184,9 @@ void main() {
           'event': {'type': 'permission_request', 'requestId': 'p'},
         });
         s.timeline.apply('_codeaw/event', {
+          'event': {'type': 'elicitation_request', 'requestId': 'q'},
+        });
+        s.timeline.apply('_codeaw/event', {
           'event': {'type': 'error', 'message': 'failed'},
         });
         s.timeline.apply('session/update', {
@@ -196,16 +199,18 @@ void main() {
         for (final mode in ExecutionView.values) {
           final items = chatTimelineLayout(s, mode: mode).items;
           expect(
-            items.whereType<ToolItem>().map((t) => t.title),
+            (agent == 'companion' ? items.whereType<CompanionToolActivity>().single.tools : items.whereType<ToolItem>()).map((t) => t.title),
             containsAll(['write', 'failed', 'diff']),
           );
           expect(items.whereType<PermissionItem>(), hasLength(1));
+          expect(items.whereType<ElicitationItem>(), hasLength(1));
           expect(items.whereType<NoticeItem>(), hasLength(1));
           expect(items.whereType<ErrorItem>(), hasLength(1));
-          expect(items.length, switch (mode) {
-            ExecutionView.minimal => 6,
-            ExecutionView.summary => 7,
-            ExecutionView.detailed => 8,
+          expect(items.length, switch ((agent, mode)) {
+            ('companion', _) => 5,
+            (_, ExecutionView.minimal) => 7,
+            (_, ExecutionView.summary) => 8,
+            (_, ExecutionView.detailed) => 9,
           });
         }
         final copy = Timeline.fromSnapshot(s.timeline.toSnapshot());

@@ -375,6 +375,9 @@ class _TimelineList extends StatelessWidget {
         itemCount: items.length + extra + (older ? 1 : 0),
         itemBuilder: (context, index) {
           if (extra == 1 && index == 0) {
+            if (controller.agentId == 'companion') {
+              return CompanionWorkingStatus(timeline: controller.timeline);
+            }
             return WorkingIndicator(
               key: ValueKey('working:${controller.sessionId}'),
               timeline: controller.timeline,

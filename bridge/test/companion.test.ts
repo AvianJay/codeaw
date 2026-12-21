@@ -367,16 +367,16 @@ describe("Responses client", () => {
 describe("companion agent", () => {
   it("chats, keeps history, runs tools and remembers across chats", async () => {
     const gateway = new FakeGateway();
-    const { c, sessionId } = await setup(gateway);
-    expect(c.init._meta.codeaw.companion).toMatchObject({ supported: true, enabled: true, configured: true, agentId: "companion", name: "喵喵" });
+    const { c, sessionId } = await setup(gateway, { autoApproveMemory: false });
+    expect(c.init._meta.codeaw.companion).toMatchObject({ supported: true, enabled: true, configured: true, agentId: "companion", name: "Orchestrator" });
     expect(c.init._meta.codeaw.agents.some((a: any) => a.id === "companion")).toBe(true);
 
-    gateway.steps.push(say("嗨！我是喵喵。"));
+    gateway.steps.push(say("嗨！我是 Orchestrator。"));
     const first = await prompt(c, sessionId, "你好");
     expect(first.stopReason).toBe("end_turn");
-    expect(c.text(sessionId)).toBe("嗨！我是喵喵。");
+    expect(c.text(sessionId)).toBe("嗨！我是 Orchestrator。");
     expect(gateway.turns()[0]).toMatchObject({ model: "test-model", stream: true, store: false });
-    expect(gateway.turns()[0].instructions).toContain("You are 喵喵");
+    expect(gateway.turns()[0].instructions).toContain("You are Orchestrator");
     expect(JSON.stringify(gateway.turns()[0])).not.toContain("sk-test-secret");
 
     gateway.steps.push(
@@ -448,7 +448,7 @@ describe("companion agent", () => {
 
   it("uses a separate capped utility budget, no tools, and records accepted provenance", async () => {
     const gateway = new FakeGateway();
-    const { c, sessionId } = await setup(gateway, { utilityModel: "cheap", dailyMemoryCalls: 1 }, "off", { modelCalls: 1 });
+    const { c, sessionId } = await setup(gateway, { utilityModel: "cheap", dailyMemoryCalls: 1, autoApproveMemory: false }, "off", { modelCalls: 1 });
     gateway.extraction = say(JSON.stringify({ ops: [{ op: "write", name: "tea", body: "green" }] }));
     gateway.steps.push(say("ok"), say("ok"));
     await prompt(c, sessionId, "tea");
@@ -494,6 +494,8 @@ describe("companion agent", () => {
     gateway.fallback = () => sseResponse(events);
     for (let n = 0; n < 4; n++) await prompt(c, sessionId, `TURN${n} ` + "茶".repeat(5000));
     expect(gateway.requests).toHaveLength(4);
+    expect(gateway.turns()[0].tools).toEqual(expect.arrayContaining([expect.objectContaining({ name: "now" })]));
+    expect(gateway.turns()[0].tools).not.toEqual(expect.arrayContaining([expect.objectContaining({ name: "board_ticket" })]));
     expect(JSON.stringify(gateway.requests[3].input)).not.toContain("TURN0");
     expect(JSON.stringify(gateway.requests[3].input)).toContain("TURN3");
     await expect(prompt(c, sessionId, "茶".repeat(30000))).rejects.toThrow();
@@ -502,7 +504,7 @@ describe("companion agent", () => {
 
   it("makes automatic extraction opt-in and write-suggestions only", async () => {
     const gateway = new FakeGateway();
-    const { c, sessionId } = await setup(gateway, { utilityModel: "cheap" });
+    const { c, sessionId } = await setup(gateway, { utilityModel: "cheap", autoApproveMemory: false });
     await c.request("_codeaw/companion/memory/write", { name: "safe", description: "safe", body: "keep this" });
     gateway.extraction = say(JSON.stringify({ ops: [
       { op: "delete", name: "safe" }, { op: "write", name: "other", body: "suggestion" },
@@ -1016,7 +1018,7 @@ describe("companion agent", () => {
       { name: "sensitive key" }, { "../file": "test" }, { constructor: "oops" }, JSON.parse('{"__proto__":"oops"}')]) {
       expect(() => preparePersonaPatch(patch, p, "sensitive key")).toThrow();
     }
-    expect(preparePersonaPatch({ name: "喵喵", emoji: " 🌼 ", style: "A\r\nB" }, p)).toEqual({ emoji: "🌼", style: "A\nB" });
+    expect(preparePersonaPatch({ name: p.name, emoji: " 🌼 ", style: "A\r\nB" }, p)).toEqual({ emoji: "🌼", style: "A\nB" });
   });
 
   it("applies edited persona to the next turn in the same chat without sending portrait data", async () => {

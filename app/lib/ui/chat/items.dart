@@ -36,7 +36,8 @@ typedef ChatTimelineLayout = ({List<TimelineItem> items, Map<MessageItem, List<C
 /// Place scoped file cards without rewriting the persisted timeline. Codex/GPT
 /// thoughts are shown by their turn summary, except in histories without one.
 ChatTimelineLayout chatTimelineLayout(SessionController controller, {ExecutionView? mode}) {
-  mode ??= controller.agentId == 'companion' ? ExecutionView.summary : ExecutionView.detailed;
+  mode ??= ExecutionView.detailed;
+  final companion = controller.agentId == 'companion';
   final timeline = controller.timeline;
   final roots = timeline.rootItems;
   final hidden = <TimelineItem>{};
@@ -75,16 +76,13 @@ ChatTimelineLayout chatTimelineLayout(SessionController controller, {ExecutionVi
       if (cards.isNotEmpty) files[entry.value.last] = cards.values.toList();
     }
   }
-  final minimal = mode == ExecutionView.minimal;
-  if (controller.agentId == 'companion') {
-    // Older snapshots kept the footer after removing the silent wake-up.
-    hidden.addAll(roots.whereType<TurnSummaryItem>().where((t) => t.messages.isEmpty));
-  }
+  final minimal = companion || mode == ExecutionView.minimal;
   if (minimal) {
     hidden.addAll(roots.whereType<MessageItem>().where((m) => m.role == MessageRole.thought));
     hidden.addAll(roots.whereType<TurnSummaryItem>());
   }
   final visible = roots.where((i) => !hidden.contains(i) && !(i is MessageItem && i.removed)).toList();
+  if (companion) return (items: _companionTimeline(roots, visible.toSet()), files: files);
   if (mode == ExecutionView.detailed) return (items: visible, files: files);
   final folded = <TimelineItem>[];
   for (var i = 0; i < visible.length;) {
@@ -103,6 +101,92 @@ ChatTimelineLayout chatTimelineLayout(SessionController controller, {ExecutionVi
     }
   }
   return (items: folded, files: files);
+}
+
+List<TimelineItem> _companionTimeline(List<TimelineItem> roots, Set<TimelineItem> visible) {
+  final items = <TimelineItem>[];
+  CompanionToolActivity? activity;
+  for (final item in roots) {
+    if (item is TurnSummaryItem || (item is MessageItem && item.role == MessageRole.user && !item.removed && !item.queued)) {
+      activity = null;
+    }
+    if (!visible.contains(item)) continue;
+    if (item is ToolItem) {
+      if (activity == null) {
+        activity = CompanionToolActivity(item);
+        items.add(activity);
+      } else {
+        activity.tools.add(item);
+      }
+    } else {
+      items.add(item);
+    }
+  }
+  return items;
+}
+
+class CompanionToolActivity extends TimelineItem {
+  CompanionToolActivity(ToolItem first) : tools = [first], super('companion-tools:${first.key}');
+  final List<ToolItem> tools;
+}
+
+class _CompanionToolPill extends StatefulWidget {
+  const _CompanionToolPill(this.activity, {required this.controller});
+  final CompanionToolActivity activity;
+  final SessionController controller;
+
+  @override
+  State<_CompanionToolPill> createState() => _CompanionToolPillState();
+}
+
+class _CompanionToolPillState extends State<_CompanionToolPill> {
+  bool _expanded = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final tools = widget.activity.tools;
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    return ListenableBuilder(
+      listenable: Listenable.merge(tools),
+      builder: (context, _) {
+        final failures = tools.where((tool) => tool.status == 'failed').length;
+        final running = widget.controller.running && tools.contains(widget.controller.timeline.activeTool);
+        final label = running ? '使用工具中' : '已執行 ${tools.length} 項工具';
+        return Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 2),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              ActionChip(
+                label: Text(failures == 0 ? label : '$label · $failures 項失敗'),
+                labelStyle: theme.textTheme.labelSmall?.copyWith(color: scheme.onSurfaceVariant),
+                avatar: Icon(_expanded ? Icons.expand_less : Icons.expand_more, size: 16, color: scheme.onSurfaceVariant),
+                onPressed: () => setState(() => _expanded = !_expanded),
+              ),
+              if (_expanded)
+                for (final tool in tools) ...[
+                  Padding(
+                    padding: const EdgeInsets.only(left: 8, bottom: 4),
+                    child: Text(
+                      tool.status == 'failed' ? '${tool.displayTitle} · 失敗' : tool.displayTitle,
+                      style: theme.textTheme.bodySmall,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  if (tool.detailsDeferred) _DeferredDetails(tool, controller: widget.controller),
+                ],
+              for (final tool in tools)
+                for (final part in tool.content ?? const <Map<String, dynamic>>[])
+                  if (part case {'type': 'content', 'content': final Map<String, dynamic> block} when block['type'] == 'image')
+                    Padding(padding: const EdgeInsets.only(top: 4), child: BlockImage(block)),
+            ],
+          ),
+        );
+      },
+    );
+  }
 }
 
 /// Do not collapse ambiguous actions, failed commands, diffs, or policy warnings.
@@ -154,6 +238,7 @@ class TimelineItemView extends StatelessWidget {
             : m.role == MessageRole.thought
                 ? ThoughtView(m, markdown: controller.thoughtSummary)
                 : AgentMessageView(m, streaming: isLast && controller.running, controller: controller, files: files),
+        CompanionToolActivity g => _CompanionToolPill(g, controller: controller),
         _ReadGroup g => ExpansionTile(
           key: PageStorageKey(g.key),
           dense: true,

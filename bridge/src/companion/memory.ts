@@ -7,6 +7,9 @@ import { writeFileAtomic } from "../util/paths.js";
 
 export const MEMORY_TYPES = ["user", "feedback", "project", "reference", "event"] as const;
 export type MemoryType = typeof MEMORY_TYPES[number];
+export const MEMORY_CONFIDENCE = ["low", "medium", "high"] as const;
+type Confidence = typeof MEMORY_CONFIDENCE[number];
+const isConfidence = (value: unknown): value is Confidence => MEMORY_CONFIDENCE.includes(value as Confidence);
 
 export interface MemoryEntry {
   memoryId: string;
@@ -23,6 +26,9 @@ export interface MemoryEntry {
   source?: string;
   /** For events: when it happens (ISO date or date-time), so briefings can find what is due. */
   when?: string;
+  confidence?: Confidence;
+  lastUsed?: string;
+  topic?: string;
 }
 
 export interface MemoryWrite {
@@ -33,6 +39,9 @@ export interface MemoryWrite {
   body: string;
   source?: string;
   when?: string;
+  confidence?: Confidence;
+  lastUsed?: string;
+  topic?: string;
 }
 
 type MemoryChange =
@@ -133,6 +142,9 @@ export class MemoryStore {
       updated: String(front.updated ?? front.created ?? ""),
       ...(front.source ? { source: String(front.source) } : {}),
       ...(front.when ? { when: String(front.when) } : {}),
+      ...(isConfidence(front.confidence) ? { confidence: front.confidence } : {}),
+      ...(typeof front.lastUsed === "string" ? { lastUsed: front.lastUsed.slice(0, 64) } : {}),
+      ...(typeof front.topic === "string" ? { topic: front.topic.slice(0, 120) } : {}),
       sessionId: front.scope === "session" ? front.sessionId : undefined,
     };
     const body = match[2].trim();
@@ -185,7 +197,14 @@ export class MemoryStore {
     const body = String(input.body ?? "").trim();
     if (!body) throw new Error("A memory needs a body");
     if (body.length > MAX_BODY) throw new Error(`A memory body is limited to ${MAX_BODY} characters`);
+    if (input.confidence !== undefined && !isConfidence(input.confidence)) throw new Error("Invalid memory confidence");
+    if (input.lastUsed !== undefined && (typeof input.lastUsed !== "string" || !Number.isFinite(Date.parse(input.lastUsed)))) {
+      throw new Error("Invalid memory lastUsed date");
+    }
+    if (input.topic !== undefined && (typeof input.topic !== "string" || !input.topic.trim())) throw new Error("Invalid memory topic");
     return { ...input, name, body, description: String(input.description ?? "").slice(0, 300),
+      lastUsed: input.lastUsed === undefined ? undefined : new Date(input.lastUsed).toISOString(),
+      topic: input.topic?.trim().replace(/\s+/g, " ").slice(0, 120),
       type: MEMORY_TYPES.includes(input.type as MemoryType) ? input.type : undefined, when: input.when?.slice(0, 64) };
   }
 
@@ -207,6 +226,9 @@ export class MemoryStore {
       updated: now,
       ...(input.source ?? previous?.entry.source ? { source: input.source ?? previous?.entry.source } : {}),
       ...(input.when ?? previous?.entry.when ? { when: input.when ?? previous?.entry.when } : {}),
+      ...(input.confidence ?? previous?.entry.confidence ? { confidence: input.confidence ?? previous?.entry.confidence } : {}),
+      ...(input.lastUsed ?? previous?.entry.lastUsed ? { lastUsed: input.lastUsed ?? previous?.entry.lastUsed } : {}),
+      ...(input.topic ?? previous?.entry.topic ? { topic: input.topic ?? previous?.entry.topic } : {}),
     };
     fs.mkdirSync(this.dir, { recursive: true });
     const markdown = `---\n${YAML.stringify(entry).trim()}\n---\n\n${body}\n`;
@@ -214,6 +236,14 @@ export class MemoryStore {
     const saved = this.parse(name, markdown, provenance)!;
     this.writeIndex();
     return saved.entry;
+  }
+
+  writeDirect(raw: MemoryWrite, provenance: Provenance = { origin: "app", source: "app" }): MemoryEntry {
+    const input = this.normalize(raw);
+    const current = this.read(input.name);
+    if (current && !this.visible(current.entry, input.source ?? "")) throw new Error("Memory name unavailable");
+    if (current && input.scope && input.scope !== current.entry.scope) throw new Error("Use a new name for a different memory scope");
+    return this.write(input, provenance);
   }
 
   private revision(change: MemoryChange): string | null {
@@ -346,7 +376,7 @@ export class MemoryStore {
     const words = terms(query.slice(0, 2000)).filter(w => w.length > 1).slice(0, 48);
     const eventQuery = /考試|日程|什麼時候|提醒|截止|行程|約會|明天|今天|deadline|when|exam|schedule|appointment|event|remind/i.test(query);
     const ranked = this.list(sessionId).map(entry => ({ entry,
-      rank: score(`${entry.name} ${entry.description}`, words) * 5 +
+      rank: score(`${entry.name} ${entry.description}${entry.topic ? " " + entry.topic : ""}`, words) * 5 +
         (sessionId && (entry.type === "feedback" || (entry.type === "event" && eventQuery)) ? 1 : 0),
     })).filter(r => r.rank).sort((a, b) => b.rank - a.rank);
     return ranked.slice(0, limit).map(({ entry: e }) =>
@@ -355,11 +385,20 @@ export class MemoryStore {
 
   /** Human-readable index. */
   index(limit = 12_000): string {
+    return this.indexLines(limit, this.list());
+  }
+
+  renderIndex(limit = 12_000, sessionId?: string): string {
+    return `# Memory index\n\n${this.indexLines(limit, this.list(sessionId))}\n`;
+  }
+
+  private indexLines(limit: number, entries: MemoryEntry[]): string {
     const lines: string[] = [];
     let size = 0;
-    for (const e of this.list()) {
-      const line = `- ${e.name} [${e.type}${e.when ? ` ${e.when}` : ""}]: ${e.description}`;
-      if (size + line.length > limit) { lines.push(`- … ${this.list().length - lines.length} more (use memory_search)`); break; }
+    for (const e of entries) {
+      const metadata = [e.topic, e.confidence && `${e.confidence} confidence`].filter(Boolean).join(", ");
+      const line = `- ${e.name} [${e.type}${e.when ? ` ${e.when}` : ""}]: ${e.description}${metadata ? ` (${metadata})` : ""}`;
+      if (size + line.length > limit) { lines.push(`- … ${entries.length - lines.length} more (use memory_search)`); break; }
       lines.push(line);
       size += line.length + 1;
     }
@@ -367,7 +406,7 @@ export class MemoryStore {
   }
 
   private writeIndex(): void {
-    try { writeFileAtomic(path.join(this.dir, "MEMORY.md"), `# Memory index\n\n${this.index(200_000)}\n`); }
+    try { writeFileAtomic(path.join(this.dir, "MEMORY.md"), this.renderIndex(200_000)); }
     catch { /* the index is a convenience for people reading the folder */ }
   }
 

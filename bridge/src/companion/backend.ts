@@ -13,10 +13,10 @@ import { logger } from "../util/log.js";
 import { readJson, safeName, writeFileAtomic } from "../util/paths.js";
 import { LlmError, type InputContent, type InputItem, type Tool, type Usage } from "./llm.js";
 import { claudeMcpServers, fromAcpServers, fromConfigServers, type McpServerDef } from "./mcp-client.js";
-import { fitContext, estimateTokens } from "./context.js";
+import { compactionInput, fitContext, estimateTokens, tryFitContext } from "./context.js";
 import { compactionPrompt, memoryExtractionPrompt, SILENT, systemPrompt } from "./prompt.js";
 import { builtinTools, clip, type BuiltinTool, type ToolContext, type ToolOutput } from "./tools.js";
-import { supportsWebSearch, toolRegistry, unavailableScripts, type ToolDescriptor, type ToolEntry } from "./registry.js";
+import { descriptorForAction, supportsWebSearch, toolRegistry, unavailableScripts, type ToolDescriptor, type ToolEntry } from "./registry.js";
 import { handleImageSourcesCommand } from "./image-sources.js";
 import { ImageTurn, type PreparedImage } from "./image-tool.js";
 import { imageEndpoint } from "./portraits.js";
@@ -40,6 +40,7 @@ interface SavedChat {
   fast: boolean;
   mode: "full" | "ask";
   items: InputItem[];
+  channelItems?: InputItem[];
   calibration?: { model: string; scale: number };
   summary?: string;
   titled?: boolean;
@@ -54,6 +55,7 @@ interface Chat extends SavedChat {
   /** `hold`: updates kept back while a check-in may still turn out silent. */
   turn?: {
     runtime: RunContext; abort: AbortController; images?: ImageTurn; hold?: acp.SessionUpdate[];
+    steering?: Map<string, { text: string; settle(outcome: "injected" | "promptRequired" | "cancelled"): void }>;
     persona?: CompanionConfig["persona"]; personaAttempted?: boolean;
   };
   allowAlways: Set<string>;
@@ -97,7 +99,7 @@ export class CompanionBackend implements AgentBackend {
   status: AgentStatus = "stopped";
   lastUsed = Date.now();
   inflight = 0;
-  readonly supportsSteering = false;
+  readonly supportsSteering = true;
   readonly supportsForkAtMessage = false;
   readonly capabilities: acp.AgentCapabilities = {
     loadSession: false,
@@ -119,7 +121,7 @@ export class CompanionBackend implements AgentBackend {
 
   describe(): AgentInfo {
     return { id: this.id, name: this.service.config.persona.name, status: this.status, error: this.lastError,
-      agentInfo: { name: "codeaw-companion", title: this.service.config.persona.name }, capabilities: this.capabilities, steering: false };
+      agentInfo: { name: "codeaw-companion", title: this.service.config.persona.name }, capabilities: this.capabilities, steering: this.supportsSteering };
   }
 
   async ensureStarted(): Promise<void> {
@@ -139,9 +141,9 @@ export class CompanionBackend implements AgentBackend {
 
   private save(chat: Chat): void {
     if (chat.transient) return;
-    const { id, cwd, model, effort, fast, mode, items, calibration, summary, titled, created } = chat;
+    const { id, cwd, model, effort, fast, mode, items, channelItems, calibration, summary, titled, created } = chat;
     fs.mkdirSync(this.dir, { recursive: true });
-    writeFileAtomic(this.file(id), JSON.stringify({ id, cwd, model, effort, fast, mode, items, calibration, summary, titled, created } satisfies SavedChat));
+    writeFileAtomic(this.file(id), JSON.stringify({ id, cwd, model, effort, fast, mode, items, channelItems, calibration, summary, titled, created } satisfies SavedChat));
   }
 
   private chat(id: string): Chat {
@@ -245,6 +247,7 @@ export class CompanionBackend implements AgentBackend {
         return {} as T;
       }
       if (method === "session/prompt") return await this.prompt(chat, p.prompt ?? [], p._meta?.codeaw ?? {}) as T;
+      if (method === "_session/steering") return await this.steer(chat, p.prompt, p._meta?.codeaw?.promptId) as T;
       throw acp.RequestError.methodNotFound(method);
     } finally {
       this.inflight--;
@@ -254,6 +257,28 @@ export class CompanionBackend implements AgentBackend {
 
   async notify(method: string, raw: unknown): Promise<void> {
     if (method === "session/cancel") this.chats.get((raw as any)?.sessionId)?.turn?.abort.abort();
+  }
+
+  private steer(chat: Chat, blocks: acp.ContentBlock[], promptId: string) {
+    const pending = chat.turn?.steering;
+    if (chat.turn?.abort.signal.aborted) return { outcome: "cancelled" };
+    if (!pending || pending.size >= 32 || !promptId || !Array.isArray(blocks) || !blocks.length || blocks.some(b => b.type !== "text")) {
+      return { outcome: "promptRequired" };
+    }
+    const text = textOf(blocks);
+    if (!text || text.length > 16_000 || text.startsWith("/")) return { outcome: "promptRequired" };
+    return new Promise(resolve => {
+      pending.set(promptId, { text, settle: outcome => resolve({ outcome }) });
+    });
+  }
+
+  cancelSteering(sessionId: string, promptId: string): boolean {
+    const pending = this.chats.get(sessionId)?.turn?.steering;
+    const item = pending?.get(promptId);
+    if (!item) return false;
+    pending!.delete(promptId);
+    item.settle("cancelled");
+    return true;
   }
 
   async stop(reason = "bridge stopped"): Promise<void> {
@@ -323,18 +348,12 @@ export class CompanionBackend implements AgentBackend {
 
   /** Only replace stored turns after a successful, bounded summary. Otherwise
    * fitContext still trims the outbound request without losing the local history. */
-  private async compact(chat: Chat, cut: number, signal: AbortSignal, fits: (summary: string) => boolean): Promise<void> {
-    const model = this.service.config.utilityModel?.trim();
-    if (!model || !cut) return;
+  private async compact(chat: Chat, cut: number, model: string, signal: AbortSignal, fits: (summary: string) => boolean, workflow?: string): Promise<void> {
+    if (!cut) return;
     const old = chat.items.slice(0, cut);
     // Avoid building an unbounded utility request for a long imported transcript.
     if (old.length > 2000) return;
-    const transcript = old.map((item) => {
-      if (item.type === "message") return `${item.role}: ${typeof item.content === "string" ? item.content : item.content.map((c) => c.type === "input_image" ? "[image]" : c.text).join(" ")}`;
-      if (item.type === "function_call") return `tool call ${item.name} ${item.arguments.slice(0, 400)}`;
-      return `tool result: ${(typeof item.output === "string" ? item.output : item.output.map((c) => c.type === "input_image" ? "[image]" : c.text).join(" ")).slice(0, 600)}`;
-    }).join("\n");
-    const content = `${chat.summary ? `Earlier summary:\n${chat.summary}\n\n` : ""}Conversation to summarize:\n${transcript}`;
+    const content = compactionInput(old, chat.summary, workflow);
     if (estimateTokens(content) > Math.min(32000, this.service.config.contextWindowTokens - 4096)) return;
     try {
       const result = await this.service.client().stream({
@@ -362,7 +381,7 @@ export class CompanionBackend implements AgentBackend {
       (this.service.config.importClaudeMcp || !d.id.startsWith("mcp:claude:"))) };
   }
 
-  private async tools(chat: Chat, wakeup: boolean): Promise<{ entries: Map<string, ToolEntry>; list: Tool[]; servers: Array<{ name: string; tools: number; instructions?: string }>; errors: string[] }> {
+  private async tools(chat: Chat, wakeup: boolean, paired: boolean): Promise<{ entries: Map<string, ToolEntry>; list: Tool[]; servers: Array<{ name: string; tools: number; instructions?: string }>; errors: string[] }> {
     const cfg = this.service.config;
     const disabled = new Set(cfg.disabledMcpServers);
     const defs = new Map<string, McpServerDef>();
@@ -375,7 +394,7 @@ export class CompanionBackend implements AgentBackend {
     }
     const wanted = [...defs.values()].filter((d) => !disabled.has(d.name));
     const { connections, errors } = wakeup ? { connections: [], errors: [] } : await this.service.hub.connect(wanted);
-    const native = this.builtins.filter(tool =>
+    const native = (paired ? builtinTools(this.service.fetchImpl, cfg.orchestratorMode, !!this.service.channels.statuses().length) : this.builtins).filter(tool =>
       (tool.name !== "image_create" || (chat.turn?.images && imageEndpoint(cfg))) &&
       (tool.name !== "persona_update" || chat.turn?.persona));
     const { entries, list, collisions } = toolRegistry(native, connections, chat.model, wakeup, cfg.protocol === "responses");
@@ -435,8 +454,9 @@ export class CompanionBackend implements AgentBackend {
     let args: any = {};
     let parseError: string | undefined;
     try { args = call.arguments ? JSON.parse(call.arguments) : {}; } catch (error) { parseError = `Invalid JSON arguments: ${(error as Error).message}`; }
-    const entry = entries.get(call.name);
+    let entry = entries.get(call.name);
     if (!args || typeof args !== "object" || Array.isArray(args)) { parseError = "Arguments must be an object"; args = {}; }
+    if (entry) entry = { ...entry, descriptor: descriptorForAction(entry.descriptor, args.action) };
     let updatePersona: ToolContext["updatePersona"];
     if (entry?.descriptor.id === "native:persona_update") {
       try {
@@ -507,7 +527,11 @@ export class CompanionBackend implements AgentBackend {
       }
       if (!(directImage && image) && !await this.approve(chat, toolCallId, entry, shown, args, signal, operation?.id)) return finish({ text: "The user declined this action.", isError: true });
       if (signal.aborted) return finish({ text: "Cancelled", isError: true });
-      if (!this.service.enabled || !this.service.config.apiKey || (entry.source === "mcp" && (!entry.conn.alive || this.service.config.disabledMcpServers.includes(entry.server) ||
+      const liveConfig = this.service.config;
+      const workflow = descriptor.capability.startsWith("orchestrator.");
+      if (!this.service.enabled || !liveConfig.apiKey || (workflow && (!liveConfig.orchestratorMode || liveConfig.paused)) ||
+        (descriptor.id === "native:channel_send" && liveConfig.paused) ||
+        (entry.source === "mcp" && (!entry.conn.alive || liveConfig.disabledMcpServers.includes(entry.server) ||
         (entry.conn.def.source === "claude" && !this.service.config.importClaudeMcp)))) {
         return finish({ text: "Tool no longer available", isError: true });
       }
@@ -516,6 +540,9 @@ export class CompanionBackend implements AgentBackend {
       if (entry.source === "builtin") {
         const ctx: ToolContext = {
           cwd: chat.cwd, filePath: this.service.filePaths(chat.cwd), runId: runtime.runId, sessionId: extId(this.id, chat.id), signal, scheduled: chat.transient, memory: this.service.memory, scheduler: this.service.scheduler,
+          autoApproveMemory: liveConfig.autoApproveMemory && this.service.manager?.isPairedCompanionTurn(extId(this.id, chat.id), runtime.runId),
+          ...(workflow && { orchestrator: this.service.orchestrator, orchestratorHost: this.service.orchestratorHost }),
+          ...(descriptor.id === "native:channel_send" && { channels: this.service.channels }),
           homeSessionId: this.service.homeSessionId(), createImage: image?.run, updatePersona,
           art: chat.transient ? undefined : this.service.artContext(extId(this.id, chat.id)),
           progress: (text) => this.emit(chat, { sessionUpdate: "tool_call_update", toolCallId, content: [{ type: "content", content: { type: "text", text: "```\n" + clip(text.trim(), 8000) + "\n```" } }] }),
@@ -542,6 +569,7 @@ export class CompanionBackend implements AgentBackend {
     if (chat.turn) throw acp.RequestError.invalidRequest(undefined, "The companion is already answering in this chat");
     const abort = new AbortController();
     const wakeup: WakeupMeta | undefined = meta.wakeup && typeof meta.wakeup === "object" ? meta.wakeup : undefined;
+    const channel = ["telegram", "discord", "imessage"].includes(meta.inboundChannel) ? meta.inboundChannel as string : undefined;
     if (this.service.config.paused || !this.service.enabled) {
       if (wakeup) return { stopReason: "cancelled" };
       throw acp.RequestError.invalidRequest(undefined, "夥伴已暫停，請到「任務」重新啟用。");
@@ -554,11 +582,14 @@ export class CompanionBackend implements AgentBackend {
     }
     const runtime = this.service.manager?.companionContext(extId(this.id, chat.id), meta.runId);
     if (!runtime) throw new RuntimeDenied("No active runtime");
-    chat.turn = { runtime, abort, ...(wakeup?.silentAllowed ? { hold: [] } : {}) };
+    const deviceTurn = meta.pairedPrompt === true || meta.queuedDevicePrompt === true;
+    chat.turn = { runtime, abort, ...(!wakeup && !channel && deviceTurn && { steering: new Map() }),
+      ...(wakeup?.silentAllowed ? { hold: [] } : {}) };
     // Keep cancellation and delivery on the target session, but never send or
     // persist the target transcript, summary or calibration in a timer run.
     const target = chat;
     if (wakeup) chat = { ...target, transient: true, items: [], summary: undefined, calibration: undefined, titled: true };
+    if (channel) chat = { ...target, transient: true, items: [...target.channelItems ?? []], summary: undefined, calibration: undefined };
     const signal = abort.signal;
     const usage: Usage = { inputTokens: 0, outputTokens: 0, cachedTokens: 0, reasoningTokens: 0, totalTokens: 0 };
     const written = new Set<string>();
@@ -598,7 +629,7 @@ export class CompanionBackend implements AgentBackend {
       target.turn!.images = images;
       // Parse only the paired user's actual command, never model text, tool
       // arguments, file contents or a second block obtained via an @mention.
-      if (!wakeup && /^\/image-sources(?:\s|$)/i.test(textOf(blocks))) {
+      if (!channel && !wakeup && /^\/image-sources(?:\s|$)/i.test(textOf(blocks))) {
         const help = "請直接傳送 /image-sources，不支援排隊、引述或夾帶附件。";
         const text = images && blocks.length === 1 && blocks[0].type === "text"
           ? handleImageSourcesCommand(blocks[0].text.trim(), { service: this.service, sessionId, runId: runtime.runId,
@@ -606,7 +637,7 @@ export class CompanionBackend implements AgentBackend {
         this.emit(chat, { sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
         return { stopReason: "end_turn" };
       }
-      const command = !wakeup && /^\/(?:image|畫圖)(?:\s|$)/i.exec(textOf(blocks));
+      const command = !channel && !wakeup && /^\/(?:image|畫圖)(?:\s|$)/i.exec(textOf(blocks));
       if (command) {
         const prompt = textOf(blocks).slice(command[0].length).trim();
         let text = "用法：/image 圖片描述。送出即產生一張圖片，可能計費；可附 1 至 4 張相片作為參考。";
@@ -634,31 +665,59 @@ export class CompanionBackend implements AgentBackend {
       if (paired) {
         chat.turn!.persona = config.persona;
       }
-      const { entries, list, servers, errors } = await this.tools(chat, !!wakeup);
+      let { entries, list, servers, errors } = channel ? { entries: new Map<string, ToolEntry>(), list: [], servers: [], errors: [] }
+        : await this.tools(chat, !!wakeup, deviceTurn);
       const canDelegate = [...entries.values()].some(e => e.descriptor.id === "bridge:create_conversation");
+      const orchestratorTools = entries.has("board_ticket");
+      const orchestratorSummary = orchestratorTools ? this.service.orchestrator.contextSummary() : undefined;
       const maxSteps = wakeup ? Math.min(8, this.service.config.maxSteps) : this.service.config.maxSteps;
       const session = wakeup ? "" : extId(this.id, chat.id);
       const window = wakeup ? Math.min(32768, config.contextWindowTokens) : config.contextWindowTokens;
       const scale = () => chat.calibration?.model === chat.model ? chat.calibration.scale : 1;
       const context = {
-        config, profile: wakeup ? "" : this.service.memory.profile().slice(0, 4000),
-        memoryIndex: this.service.memory.relevant(wakeup?.prompt ?? textOf(blocks), session, wakeup ? 6 : 12),
-        upcoming: this.service.upcomingText(session), cwd: chat.cwd, hostName: this.service.hostName, isHome,
-        servers, serverErrors: errors, canDelegate, wakeup: !!wakeup, webSearch: !wakeup && config.protocol === "responses" && supportsWebSearch(chat.model),
+        config: { ...config, orchestratorMode: orchestratorTools, autoApproveMemory: !!paired && config.autoApproveMemory },
+        profile: wakeup || channel ? "" : this.service.memory.profile().slice(0, 4000),
+        orchestratorSummary, orchestratorTools,
+        memoryIndex: channel ? "" : this.service.memory.relevant(wakeup?.prompt ?? textOf(blocks), session, wakeup ? 6 : 12),
+        upcoming: channel ? "" : this.service.upcomingText(session), cwd: chat.cwd, hostName: this.service.hostName, isHome,
+        servers, serverErrors: errors, canDelegate, wakeup: !!wakeup, webSearch: !channel && !wakeup && config.protocol === "responses" && supportsWebSearch(chat.model),
       };
-      let instructions = systemPrompt({ ...context, summary: chat.summary });
-      if (!wakeup && config.utilityModel?.trim()) {
+      let instructions = channel
+        ? `You are Orchestrator, Codeaw's assistant replying over ${channel}. Answer the incoming message in the user's language. Keep it concise and natural. You only have this channel conversation; do not claim you accessed private chats, files or tools.`
+        : systemPrompt({ ...context, summary: chat.summary });
+      if (orchestratorTools && !tryFitContext(chat.items, instructions, list, window, scale())) {
+        entries = new Map([...entries].filter(([, entry]) => !entry.descriptor.capability.startsWith("orchestrator.")));
+        list = list.filter(tool => tool.type !== "function" || entries.has(tool.name));
+        context.config.orchestratorMode = context.orchestratorTools = false;
+        context.orchestratorSummary = undefined;
+        instructions = systemPrompt({ ...context, summary: chat.summary });
+      }
+      const utilityModel = config.utilityModel?.trim();
+      if (!channel && !wakeup && utilityModel) {
         const { start } = fitContext(chat.items, instructions, list, window, scale());
         if (start) {
-          await this.compact(chat, start, signal, summary => {
+          await this.compact(chat, start, utilityModel, signal, summary => {
             const candidate = systemPrompt({ ...context, summary });
-            return fitContext(chat.items, candidate, list, window, scale()).start <= start;
-          });
+            return (tryFitContext(chat.items, candidate, list, window, scale())?.start ?? chat.items.length) <= start;
+          }, orchestratorSummary);
           instructions = systemPrompt({ ...context, summary: chat.summary });
         }
       }
       for (let step = 0; step < maxSteps; step++) {
         if (signal.aborted) break;
+        const steering = chat.turn?.steering;
+        if (step && steering?.size) {
+          const items: InputItem[] = [...chat.items, ...[...steering.values()].map(({ text }): InputItem =>
+            ({ type: "message", role: "user", content: text }))];
+          const before = chat.items.findLastIndex(item => item.type === "message" && item.role === "user");
+          const candidate = tryFitContext(items, instructions, list, window, scale());
+          if (candidate && candidate.start <= before) {
+            chat.items = items;
+            for (const item of steering.values()) item.settle("injected");
+            steering.clear();
+            this.save(chat);
+          }
+        }
         const fitted = fitContext(chat.items, instructions, list, window, scale());
         let stepText = "";
         const result = await this.service.client().stream({
@@ -694,9 +753,15 @@ export class CompanionBackend implements AgentBackend {
         chat.items.push(...result.items);
         if (stepText) finalText = stepText;
         this.save(chat);
+        if (channel) {
+          if (result.calls.length || result.incomplete) { blocked = true; finalText = ""; }
+          else if (!signal.aborted) target.channelItems = chat.items.filter(item => item.type === "message").slice(-16);
+          break;
+        }
         if (!result.calls.length) {
           if (result.incomplete && wakeup) blocked = true;
           if (result.incomplete) this.emit(chat, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `\n\n（回答被截斷：${result.incomplete}）` } });
+          if (!result.incomplete && step + 1 < maxSteps && steering?.size) continue;
           break;
         }
         // A partial "[silent]" before tool calls is not an answer; the next step decides.
@@ -739,11 +804,11 @@ export class CompanionBackend implements AgentBackend {
         if (held) this.update(chat, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: held } });
       }
       if (signal.aborted) return { stopReason: "cancelled" };
-      if (!wakeup && !blocked) void this.service.afterTurn(chat.id, textOf(blocks), finalText, written, runtime.runId);
+      if (!channel && !wakeup && !blocked) void this.service.afterTurn(chat.id, textOf(blocks), finalText, written, runtime.runId, !!paired);
       return {
         stopReason: "end_turn",
         usage: { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, totalTokens: usage.totalTokens, thoughtTokens: usage.reasoningTokens, cachedReadTokens: usage.cachedTokens },
-        ...(blocked || silent ? { _meta: { codeaw: blocked ? { blocked: true } : { silent: true } } } : {}),
+        ...(blocked || silent || channel ? { _meta: { codeaw: blocked ? { blocked: true } : silent ? { silent: true } : { channelReply: finalText } } } : {}),
       };
     } catch (error) {
       if (signal.aborted || (error as Error)?.name === "AbortError") return { stopReason: "cancelled" };
@@ -758,8 +823,9 @@ export class CompanionBackend implements AgentBackend {
       }
       // A turn that failed or was cancelled shows what it did.
       if (!silent) this.release(chat);
+      for (const item of target.turn?.steering?.values() ?? []) item.settle(signal.aborted ? "cancelled" : "promptRequired");
       target.turn = undefined;
-      this.save(chat);
+      this.save(channel ? target : chat);
     }
   }
 }

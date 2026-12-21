@@ -11,6 +11,17 @@ type Key = keyof typeof personaLimits;
 type Persona = CompanionConfig["persona"];
 export type PersonaPatch = Partial<Record<Key, string>>;
 
+export const PERSONA_PRESETS = {
+  orchestrator: {
+    personality: "A practical assistant with a dry sense of humor: curious enough to check, direct about what did not work, and willing to do the follow-through.",
+    style: "Text like a capable friend: casual, concise, and mostly lowercase where the language supports it. Use dry humor sparingly. Give the result and the useful next step rather than narrating every action. Use normal capitalization and clear engineering prose in PRs, commits, code, and tickets.",
+  },
+} as const;
+
+export const DEFAULT_COMPANION_PERSONA = {
+  name: "Orchestrator", language: "繁體中文", personality: PERSONA_PRESETS.orchestrator.personality,
+};
+
 export const directPersonaHelp = "用法：/persona 欄位 內容。欄位：name、character、vibe、emoji、personality、language、style。傳送即儲存；也可直接說「以後吐槽一點」或「把你的名字改成 Padoru」。";
 
 /** A direct command translates the paired user's literal text. A model tool
