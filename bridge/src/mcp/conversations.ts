@@ -1,6 +1,7 @@
 import { codeawMeta, type LogEntry } from "../session/types.js";
 import { parentToolCallId } from "../session/subagent.js";
 import { text, ToolError, type McpTool } from "./tools.js";
+import { withPeerRoute } from "./peers.js";
 
 const target = { type: "string", maxLength: 512, description: "Exact Codeaw sessionId." };
 const message = { type: "string", minLength: 1, maxLength: 16000 };
@@ -10,7 +11,7 @@ const sessionId = (args: Record<string, unknown>) => text(args.sessionId, "sessi
 const schema = (properties: object, required: string[] = []) => ({ type: "object", properties, required, additionalProperties: false });
 
 /** Kept separate from the tools that qualify for automatic ACP permission approval. */
-export const CONVERSATION_TOOLS: McpTool[] = [
+const tools: McpTool[] = [
   {
     name: "list_conversations", title: "List ACP conversations",
     description: "List eligible ACP agents and Codeaw chats in cwd (default: this chat's folder). Page with nextOffset.",
@@ -51,6 +52,14 @@ export const CONVERSATION_TOOLS: McpTool[] = [
       if (args.permissions !== undefined) throw new ToolError("Steering cannot change permissions");
       const expected = text(args.promptId, "promptId", 64, args.promptId !== undefined);
       return JSON.stringify(await host.mcpSteerConversation(source, sessionId(args), text(args.message, "message", 16000, true)!, expected));
+    },
+  },
+  {
+    name: "cancel_conversation", title: "Cancel a delegated ACP turn", mutates: true, mayRunTools: true,
+    description: "Stop only a turn delegated by this chat, using the exact activePromptId from follow_conversation.",
+    inputSchema: schema({ sessionId: target, promptId: { type: "string", maxLength: 64 } }, ["sessionId", "promptId"]),
+    async run(args, source, host) {
+      return JSON.stringify(await host.mcpCancelConversation(source, sessionId(args), text(args.promptId, "promptId", 64, true)!));
     },
   },
   {
@@ -104,6 +113,11 @@ export const CONVERSATION_TOOLS: McpTool[] = [
   },
 ];
 
+// Keep the original catalog (including its size for small Companion contexts)
+// unless the operator has enabled conversations AND granted peer delegation.
+export const CONVERSATION_TOOLS = tools.filter(t => t.name !== "cancel_conversation");
+export const PEER_CONVERSATION_TOOLS = tools.map(withPeerRoute);
+
 /** Cursor into the append-only uncompressed log; an epoch change invalidates offsets. */
 export function transcriptPage(entries: LogEntry[], epoch: string, cursor?: string) {
   let index = 0, offset = 0;
@@ -114,15 +128,23 @@ export function transcriptPage(entries: LogEntry[], epoch: string, cursor?: stri
     if (!Number.isSafeInteger(index) || index > entries.length || !Number.isSafeInteger(offset) || (index === entries.length && offset)) throw new ToolError("Invalid transcript cursor");
   }
   const chunks: { seq: number; role: "user" | "assistant"; text: string; promptId?: string }[] = [];
+  const toolCalls: { seq: number; toolCallId: string; title?: string; kind?: string; status?: string }[] = [];
   let room = 12000;
   const end = Math.min(entries.length, index + 512);
-  for (; index < end && room > 0 && chunks.length < 64; index++, offset = 0) {
+  for (; index < end && room > 0 && chunks.length < 64 && toolCalls.length < 64; index++, offset = 0) {
     const e = entries[index];
     if (e.kind !== "update") {
       if (offset) throw new ToolError("Invalid transcript cursor");
       continue;
     }
     const u = e.update;
+    if (u.sessionUpdate === "tool_call" || u.sessionUpdate === "tool_call_update") {
+      if (offset) throw new ToolError("Invalid transcript cursor");
+      // No raw arguments, results, terminal output or private reasoning.
+      if (u.title || u.status) toolCalls.push({ seq: e.seq, toolCallId: u.toolCallId.slice(0, 256),
+        title: u.title?.slice(0, 256), kind: u.kind ?? undefined, status: u.status ?? undefined });
+      continue;
+    }
     if ((u.sessionUpdate !== "user_message_chunk" && u.sessionUpdate !== "agent_message_chunk") || parentToolCallId(u) || u.content.type !== "text") {
       if (offset) throw new ToolError("Invalid transcript cursor");
       continue;
@@ -142,5 +164,5 @@ export function transcriptPage(entries: LogEntry[], epoch: string, cursor?: stri
     room -= part.length;
     if (offset + part.length < value.length) { offset += part.length; break; }
   }
-  return { chunks, nextCursor: `${epoch}:${index}:${offset}`, hasMore: index < entries.length };
+  return { chunks, toolCalls, nextCursor: `${epoch}:${index}:${offset}`, hasMore: index < entries.length };
 }

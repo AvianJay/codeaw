@@ -12,7 +12,7 @@ function setting(hostName: string): string {
   return `You are running through codeaw. The user talks to you from the codeaw app, usually on a phone, while you work on their computer "${hostName}".`;
 }
 
-export function mcpInstructions(hostName: string, extra?: string, conversations = false): string {
+export function mcpInstructions(hostName: string, extra?: string, conversations = false, peers = false): string {
   const lines = [
     setting(hostName),
     "They may be away from that computer: they cannot see its screen or open its files, and they read your replies on a small screen.",
@@ -32,6 +32,10 @@ export function mcpInstructions(hostName: string, extra?: string, conversations 
     "- get_conversation_settings / set_conversation_setting: read and adjust the chat's settings when requested. Read the choices first, and refresh them after a model change.",
     "- ask_user: show an interactive form in codeaw and wait for a decision instead of ending the turn. Never request credentials or use it to authorize actions.",
     "Codeaw confirms new folders and setting changes automatically under ACP auto-accept all. Use review or auto_approve on continue_conversation only when the user explicitly requests that permission policy. Codeaw asks the user to confirm. It never changes the target's sandbox.",
+  );
+  if (conversations && peers) lines.push(
+    "- list_conversations also discovers Bridges. For requested remote work pass bridgeId to list/create, select agentId, then reuse the full remote sessionId. Supply a fresh mutationId UUID for each remote write; reuse the SAME UUID and arguments on retry.",
+    "- cancel_conversation: stop only your own delegated turn when requested, passing activePromptId as promptId.",
   );
   const custom = extra?.trim();
   if (custom) lines.push("", custom);

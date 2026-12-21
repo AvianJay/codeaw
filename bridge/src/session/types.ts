@@ -93,6 +93,8 @@ export interface SessionMeta {
   autoAccept?: AutoAcceptMode;
   /** Other folders granted to this chat's conversation tools, oldest first. */
   conversationDirs?: string[];
+  /** Origin Bridge/session allowed to use this chat through the peer conversation tools. */
+  peerOwner?: string;
 }
 
 export function isChunk(u: acp.SessionUpdate): u is Extract<acp.SessionUpdate, { sessionUpdate: "user_message_chunk" | "agent_message_chunk" | "agent_thought_chunk" }> {

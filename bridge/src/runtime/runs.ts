@@ -11,6 +11,8 @@ type Reason = ReturnType<typeof providerFailure> | "budget" | "timeout" | "appro
 type Session = Pick<SessionMeta, "id" | "agentId" | "backendId">;
 interface Links {
   parentRunId?: string;
+  /** A qualified parent on another Bridge. Not a local FK or a local authority. */
+  peerSourceSessionId?: string;
   originRunId?: string;
   scheduleId?: string;
   taskId?: string;
@@ -149,10 +151,16 @@ export class RunLedger {
     return this.access(db => transaction(db, () => {
       const existing = this.input(db, session.id, promptId);
       if (existing) return existing.runId;
-      const parent = links.parentRunId ? this.read(db, links.parentRunId) : undefined;
+      if (links.peerSourceSessionId && (kind !== "delegated" || !links.parentRunId ||
+        !/^b_[0-9a-f]{32}\/[0-9a-f-]{36}$/.test(links.parentRunId) ||
+        !links.peerSourceSessionId.startsWith(links.parentRunId.slice(0, 35)))) {
+        throw new RuntimeDenied("Invalid remote parent");
+      }
+      const parent = links.parentRunId && !links.peerSourceSessionId ? this.read(db, links.parentRunId) : undefined;
       const runId = crypto.randomUUID(), now = Date.now();
       const run: Run = {
-        ...links, schemaVersion: 1, ownerRuntimeId: this.owner, runId, rootRunId: parent?.rootRunId ?? runId,
+        ...links, schemaVersion: 1, ownerRuntimeId: this.owner, runId,
+        rootRunId: parent?.rootRunId ?? (links.peerSourceSessionId ? links.parentRunId : undefined) ?? runId,
         sessionId: session.id, agentId: session.agentId, backendId: session.backendId, promptId, kind,
         attempt: 0, revision: 0, state: "queued", createdAt: now, updatedAt: now,
       };
@@ -228,6 +236,64 @@ export class RunLedger {
 
   get(id: string) { return this.access(db => this.read(db, id)); }
 
+  latest(session: string): Run | undefined {
+    return this.access(db => {
+      const row = db.prepare("SELECT snapshot FROM runs WHERE session=? ORDER BY ordinal DESC LIMIT 1").get(session);
+      return row ? JSON.parse(String(row.snapshot)) : undefined;
+    });
+  }
+
+  /** Commit BEFORE dispatch. Ambiguous outcomes stay reserved even across restarts. */
+  beginPeerRequest(id: string, hash: string) {
+    return this.access(db => transaction(db, () => {
+      const previous = db.prepare("SELECT digest,receipt FROM peer_requests WHERE id=?").get(id);
+      if (previous) {
+        if (previous.digest !== hash) throw new RuntimeDenied("Remote mutationId reused for different arguments");
+        if (!previous.receipt) throw new RuntimeDenied("Remote request already attempted; inspect before retrying");
+        return { receipt: JSON.parse(String(previous.receipt)) as Record<string, unknown> };
+      }
+      db.prepare("INSERT INTO peer_requests(id,digest) VALUES (?,?)").run(id, hash);
+      return { receipt: undefined };
+    }));
+  }
+
+  completePeerRequest(id: string, receipt: Record<string, unknown>) {
+    return this.access(db => {
+      db.prepare("UPDATE peer_requests SET receipt=? WHERE id=?").run(JSON.stringify(receipt), id);
+      return true;
+    });
+  }
+
+  /** Charge the initiating root for a child even if contact is lost during admission.
+   * Concurrency, time and actual model/tool consumption belong to the executing node. */
+  reservePeerChild(parent: string, id: string, hash: string) {
+    return this.access(db => transaction(db, () => {
+      const prior = db.prepare("SELECT parent,digest FROM peer_children WHERE id=?").get(id);
+      if (prior) {
+        if (prior.digest !== hash) throw new RuntimeDenied("Remote mutationId already used");
+        return String(prior.parent);
+      }
+      const run = this.read(db, parent);
+      if (!run || run.kind !== "interactive" || !["running", "waiting"].includes(run.state)) {
+        throw new RuntimeDenied("Expected an active interactive root");
+      }
+      const max = this.policy.children ?? 3;
+      if (this.policy.workers === 0 || !db.prepare(`UPDATE budgets SET children=children+1
+          WHERE id=? AND children<? AND cancelled=0 AND deadline>? RETURNING id`).get(parent, max, Date.now())) {
+        throw new RuntimeDenied("Root child budget exhausted, disabled or expired");
+      }
+      db.prepare("INSERT INTO peer_children(id,digest,parent) VALUES (?,?,?)").run(id, hash, parent);
+      return parent;
+    }));
+  }
+
+  acceptPeerChild(id: string, runId: string, sessionId: string) {
+    return this.access(db => {
+      db.prepare("UPDATE peer_children SET child=?,session=? WHERE id=?").run(runId, sessionId, id);
+      return true;
+    });
+  }
+
   budget(id: string) { return this.access(db => budgetView(db, id)); }
 
   consume(id: string, dimension: "models" | "tools", count = 1) {
@@ -253,7 +319,8 @@ export class RunLedger {
       const origin = run.originRunId ? this.read(db, run.originRunId) : undefined;
       const children = db.prepare(`SELECT snapshot FROM runs JOIN allocations ON allocations.run=runs.id
         WHERE parent=? ORDER BY ordinal`).all(run.runId).map((row): Run => JSON.parse(String(row.snapshot)));
-      return { parent, origin, children };
+      const peerChildren = db.prepare("SELECT id AS request,child AS runId,session AS sessionId FROM peer_children WHERE parent=?").all(run.runId);
+      return { parent, origin, children, ...(peerChildren.length && { peerChildren }) };
     });
   }
 

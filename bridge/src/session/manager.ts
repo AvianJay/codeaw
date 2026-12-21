@@ -34,6 +34,7 @@ import { endClaudeProcess, NativeActivity, type DesktopHolder, type ProcessEnd, 
 import type { McpServer } from "../mcp/server.js";
 import { DESKTOP_TURN_SERVER } from "../mcp/desktop-compat.js";
 import { transcriptPage } from "../mcp/conversations.js";
+import { parsePeerRequest, peerAdmission, type ConversationPeers, type PeerActor, type PeerCommand } from "../mcp/peers.js";
 import { ToolError, isOwnToolCall, type DelegatedPermissions, type McpHost, type NotifyDelivery } from "../mcp/tools.js";
 import { isInside, normalizeSessionCwd, pathKey, samePath } from "../util/paths.js";
 import { normalizeToolCallPaths } from "./toolcall.js";
@@ -276,6 +277,10 @@ export class SessionManager implements AgentHandlers, McpHost {
   cpa?: CpaUsageService;
   /** The bridge's own tools for agents; absent when disabled in the config. */
   mcp?: McpServer;
+  peers?: ConversationPeers;
+  get activeSessionCount(): number {
+    return [...this.sessions.values()].filter(s => s.turn || s.queue.length || s.pending.size).length;
+  }
   /** Checks folders agents name in conversation tools against the devices' workspace rules; unset refuses them. */
   pathGuard?: Pick<PathGuard, "directory">;
   /** How long a device has to confirm a notice before the bridge pushes instead. */
@@ -633,7 +638,7 @@ export class SessionManager implements AgentHandlers, McpHost {
       authMethods: [],
       _meta: { codeaw: { version: 1, host: this.opts.hostName, agents: this.registry.describe(), projectless: true, editPrompts: true, fileArchives: true,
         runActivity: this.runs.available, runEvents: this.runs.available ? 1 : false, inbox: this.runs.available, managedQuota: true,
-        autoAccept: this.autoAcceptState(),
+        autoAccept: this.autoAcceptState(), bridgeId: this.peers?.bridgeId,
         ...(this.mcp ? { agentTools: this.mcp.toolNames } : {}) } },
     };
   }
@@ -1029,7 +1034,7 @@ export class SessionManager implements AgentHandlers, McpHost {
     }
     if (writing && !s.turn) {
       // An idle legacy tool connection cannot act for a finished worker.
-      const latest = this.runs.list(s.id)?.runs[0];
+      const latest = this.runs.latest(s.id);
       if (latest?.taskId || latest?.kind === "delegated" || latest?.state === "paused" || latest?.state === "cancelled" || latest?.state === "interrupted") {
         throw new ToolError("Start a new source turn before delegating");
       }
@@ -1039,14 +1044,133 @@ export class SessionManager implements AgentHandlers, McpHost {
     return s;
   }
 
+  private conversationPeers(): ConversationPeers {
+    if (!this.peers || !this.mcp?.toolNames.includes("list_conversations") || this.shuttingDown || !this.runs.available) {
+      throw new ToolError("Peer conversation tools are disabled or unavailable");
+    }
+    return this.peers;
+  }
+
+  /** Outbound calls take their identity from the local per-chat MCP token, never from arguments. */
+  async mcpPeer(source: string, bridgeId: string, cmd: PeerCommand): Promise<unknown> {
+    const peers = this.conversationPeers();
+    const s = this.conversationSource(source, true);
+    if (!peers.list().some(p => p.bridgeId === bridgeId) || s.meta.peerOwner || s.turn?.autonomous) {
+      throw new ToolError("Peer delegation is not authorized");
+    }
+    let parentRunId = s.turn?.runId;
+    if ("mutationId" in cmd) {
+      const turn = this.activeInteraction(s);
+      if (!parentRunId || this.runs.get(parentRunId)?.kind !== "interactive") throw new ToolError("Requires an interactive source turn");
+      // A review decision was already explicitly authorized for exactly this
+      // source/turn. All other writes require a real confirmation, even under auto-accept all.
+      if (cmd.name !== "respond_conversation_permission") {
+        const warning = cmd.name === "steer_conversation" ? " · retains the turn's approval policy"
+          : cmd.name === "continue_conversation" ? ` · permissions: ${cmd.permissions}` : "";
+        await this.confirmMcpAction(s, "delegation", `Subbridge · ${cmd.name}${warning}`,
+          `Bridge: ${bridgeId}\n${JSON.stringify(cmd, null, 2)}`);
+      }
+      if (this.conversationSource(source, true).turn !== turn || turn.cancelled) throw new ToolError("Source turn changed");
+    }
+    try {
+      const admission = cmd.name === "continue_conversation" ? `${bridgeId}/${cmd.mutationId}` : undefined;
+      if (admission) parentRunId = this.recorded(this.runs.reservePeerChild(parentRunId!, admission, digest([source, cmd])));
+      const response = await peers.call(bridgeId, { depth: 1, sourceSessionId: source, parentRunId, command: cmd });
+      if (admission && cmd.name === "continue_conversation") {
+        const reply = peerAdmission(bridgeId, cmd.sessionId, response);
+        this.recorded(this.runs.acceptPeerChild(admission, reply.runId, reply.sessionId));
+      }
+      return response;
+    } catch (error) {
+      if (error instanceof ToolError || error instanceof RuntimeDenied) throw new ToolError(error.message);
+      throw new ToolError("Remote request not confirmed. Inspect status or retry with exactly the same mutationId and arguments.");
+    }
+  }
+
+  /** Called only by the authenticated delegate-scoped peer transport. The peer cannot
+   * select a local parent, a native history, a device, or a different peer's chat. */
+  async peerConversation(peerId: string, payload: unknown): Promise<unknown> {
+    const { bridgeId } = this.conversationPeers();
+    if (peerId === bridgeId) throw new ToolError("Invalid peer");
+    const { actor, cmd } = parsePeerRequest(peerId, payload);
+    try {
+      const key = "mutationId" in cmd ? `${peerId}/${cmd.mutationId}` : undefined;
+      if (key) {
+        const prior = this.recorded(this.runs.beginPeerRequest(key, digest([actor.id, cmd])));
+        if (prior.receipt) return { ...prior.receipt, duplicate: true };
+      }
+      const result: Record<string, unknown> = { ...await this.dispatchPeer(actor, cmd), bridgeId };
+      for (const field of ["sessionId", "runId"]) {
+        if (typeof result[field] === "string") result[field] = `${bridgeId}/${result[field]}`;
+      }
+      if (key) {
+        // Persist identifiers only. No request content, settings or transcript in the ledger.
+        const receipt = Object.fromEntries(["bridgeId", "sessionId", "runId", "parentRunId", "promptId", "cursor", "requestId", "decision"]
+          .filter(k => result[k] !== undefined).map(k => [k, result[k]]));
+        this.recorded(this.runs.completePeerRequest(key, receipt));
+      }
+      return result;
+    } catch (error) {
+      if (error instanceof RuntimeDenied || error instanceof ToolError) throw new ToolError(error.message);
+      throw new ToolError("Remote operation not confirmed; inspect the executing Bridge");
+    }
+  }
+
+  private async dispatchPeer(peer: PeerActor, cmd: PeerCommand) {
+    const usable = (id: string) => this.registry.has(id) && this.delegable(this.registry.get(id));
+    switch (cmd.name) {
+      case "list_conversations": {
+        const chats = this.store.listMetas().filter(meta => meta.peerOwner === peer.id && usable(meta.agentId) &&
+          !this.deleting.has(meta.id) && (!cmd.cwd || samePath(meta.cwd, cmd.cwd))).sort((a, b) => a.id.localeCompare(b.id));
+        return {
+          agents: this.registry.all().filter(a => this.delegable(a)).map(a => ({ agentId: a.id, name: a.config.name })),
+          conversations: chats.slice(cmd.offset, cmd.offset + 50).map(meta => ({
+            sessionId: `${this.peers!.bridgeId}/${meta.id}`, agentId: meta.agentId, cwd: meta.cwd,
+            title: meta.title?.slice(0, 200), state: this.sessions.get(meta.id)?.state ?? "idle",
+          })),
+          nextOffset: cmd.offset + 50 < chats.length ? cmd.offset + 50 : null,
+        };
+      }
+      case "create_conversation": {
+        if (!usable(cmd.agentId)) throw new ToolError("Choose an eligible remote ACP agent");
+        let dir = "";
+        if (cmd.cwd) {
+          if (!this.pathGuard) throw new ToolError("No remote workspaces configured");
+          try { dir = this.pathGuard.directory(cmd.cwd); } catch { throw new ToolError("Invalid or unauthorized remote folder"); }
+          if (isInside(path.resolve(this.store.dataDir), dir)) throw new ToolError("Choose a project folder, not Codeaw data");
+        }
+        const { sessionId } = await this.newSession(undefined, { cwd: dir, mcpServers: [],
+          _meta: { codeaw: { agentId: cmd.agentId, projectless: !dir } } }, false, peer.id);
+        return { sessionId, agentId: cmd.agentId, cwd: this.requireLoaded(sessionId).meta.cwd };
+      }
+      case "continue_conversation": {
+        const { done, ...run } = await this.startDelegatedConversation(peer.id, cmd.sessionId, cmd.message, cmd.permissions, false, peer);
+        return { ...run, parentRunId: peer.parentRunId };
+      }
+      case "follow_conversation":
+        return this.mcpFollowConversation(peer.id, cmd.sessionId, cmd.cursor, cmd.waitMs, peer);
+      case "steer_conversation":
+        return this.mcpSteerConversation(peer.id, cmd.sessionId, cmd.message, cmd.promptId, peer);
+      case "cancel_conversation":
+        return this.mcpCancelConversation(peer.id, cmd.sessionId, cmd.promptId, peer);
+      case "respond_conversation_permission":
+        return this.mcpRespondPermission(peer.id, cmd.sessionId, cmd.promptId, cmd.requestId, cmd.decision, peer);
+      case "get_conversation_settings":
+        return this.mcpGetSettings(peer.id, cmd.sessionId, peer);
+      case "set_conversation_setting":
+        return this.mcpSetSetting(peer.id, cmd.configId, cmd.value, cmd.sessionId, peer);
+    }
+  }
+
   /** This chat's own folder, or one granted to its conversation tools. */
   private reachableFolder(source: BridgeSession, cwd: string): boolean {
     return samePath(cwd, source.meta.cwd) || !!source.meta.conversationDirs?.some(dir => samePath(dir, cwd));
   }
 
-  private eligibleConversation(source: BridgeSession, meta: SessionMeta): boolean {
+  private eligibleConversation(source: BridgeSession | PeerActor, meta: SessionMeta): boolean {
     return meta.id !== source.id && meta.connection !== "desktop" && !this.deleting.has(meta.id) && !this.store.isDeleted(meta.id) &&
-      this.reachableFolder(source, meta.cwd) && this.registry.has(meta.agentId) && this.delegable(this.registry.get(meta.agentId));
+      (source instanceof BridgeSession ? !source.meta.peerOwner && !meta.peerOwner && this.reachableFolder(source, meta.cwd)
+        : meta.peerOwner === source.id) && this.registry.has(meta.agentId) && this.delegable(this.registry.get(meta.agentId));
   }
 
   /**
@@ -1075,7 +1199,7 @@ export class SessionManager implements AgentHandlers, McpHost {
     return dir;
   }
 
-  private conversationTarget(source: BridgeSession, id: string): BridgeSession {
+  private conversationTarget(source: BridgeSession | PeerActor, id: string): BridgeSession {
     // Never import an arbitrary agent history or trust a caller-supplied cwd.
     const meta = this.sessions.get(id)?.meta ?? this.store.readMeta(id);
     if (!meta || meta.id !== id || !this.eligibleConversation(source, meta)) throw new ToolError("Choose another eligible chat from list_conversations");
@@ -1090,7 +1214,9 @@ export class SessionManager implements AgentHandlers, McpHost {
     for (const [id, chat] of this.sessions) metas.set(id, chat.meta);
     const chats = [...metas.values()].filter(meta => samePath(meta.cwd, dir) && this.eligibleConversation(s, meta)).sort((a, b) =>
       (b.activityAt ?? b.createdAt).localeCompare(a.activityAt ?? a.createdAt) || a.id.localeCompare(b.id));
-    return { currentAgentId: s.meta.agentId, cwd: dir, agents, conversations: chats.slice(offset, offset + 50).map(meta => ({
+    return { currentAgentId: s.meta.agentId, cwd: dir, agents, bridgeId: this.peers?.bridgeId,
+      bridges: !s.meta.peerOwner && this.mcp?.toolNames.includes("list_conversations") ? this.peers?.list() : undefined,
+      conversations: chats.slice(offset, offset + 50).map(meta => ({
       sessionId: meta.id, agentId: meta.agentId, title: meta.title?.slice(0, 200), state: this.sessions.get(meta.id)?.state ?? "idle",
     })), nextOffset: offset + 50 < chats.length ? offset + 50 : null };
   }
@@ -1115,17 +1241,17 @@ export class SessionManager implements AgentHandlers, McpHost {
     return publicRun;
   }
 
-  async startDelegatedConversation(source: string, target: string, message: string, permissions: DelegatedPermissions = "user", captureAnswer = true) {
+  async startDelegatedConversation(source: string, target: string, message: string, permissions: DelegatedPermissions = "user", captureAnswer = true, peer?: PeerActor) {
     const check = () => {
-      const chat = this.conversationTarget(this.conversationSource(source, true), target);
+      const chat = this.conversationTarget(peer ?? this.conversationSource(source, true), target);
       if (chat.state !== "idle" || chat.queue.length || chat.mcpSettingInProgress) throw new ToolError("That chat is busy; use follow_conversation to check whether you can steer_conversation instead");
       if (chat.stale) throw new ToolError("That chat changed outside Codeaw; reopen it in the app before continuing");
       return chat;
     };
     const chat = check();
-    const parent = this.conversationSource(source, true);
+    const parent = peer ?? this.conversationSource(source, true);
     const parentTurn = parent.turn;
-    if (permissions !== "user") {
+    if (permissions !== "user" && parent instanceof BridgeSession) {
       const targetName = chat.meta.title || this.registry.get(chat.meta.agentId).config.name;
       await this.confirmMcpAction(parent, "delegation", `${permissions === "review" ? "讓主 Agent 逐筆審查工具" : "自動允許工具請求（不解除沙箱）"}，只限一回合`, `目標：${targetName.slice(0, 100)}（${chat.id}）\n\n${message}`);
     }
@@ -1135,7 +1261,8 @@ export class SessionManager implements AgentHandlers, McpHost {
     const promptId = crypto.randomUUID();
     let runId: string;
     try {
-      runId = this.recorded(this.runs.create(chat.meta, promptId, "delegated", { parentRunId: parentTurn?.runId }, highEffort(chat.meta), source));
+      const links = peer ? { parentRunId: peer.parentRunId, peerSourceSessionId: peer.id } : { parentRunId: parentTurn?.runId };
+      runId = this.recorded(this.runs.create(chat.meta, promptId, "delegated", links, highEffort(chat.meta), source));
     } catch (error) {
       if (error instanceof RuntimeDenied) throw new ToolError(error.message);
       throw error;
@@ -1162,12 +1289,12 @@ export class SessionManager implements AgentHandlers, McpHost {
       };
     });
     void done.catch(() => undefined);
-    this.showCard(source, { kind: "conversation", sessionId: chat.id, title: chat.meta.title ?? chat.meta.agentId });
+    if (!peer) this.showCard(source, { kind: "conversation", sessionId: chat.id, title: chat.meta.title ?? chat.meta.agentId });
     return { sessionId: chat.id, runId, promptId, cursor, permissions, state: chat.state, budget: this.runs.budget(runId), done };
   }
 
   /** Inspect live state only: steering must never activate or resume the target. */
-  private conversationSteering(source: BridgeSession, chat: BridgeSession) {
+  private conversationSteering(source: BridgeSession | PeerActor, chat: BridgeSession) {
     if (this.shuttingDown || source.turn?.cancelled || source.turn?.delegation || source.turn?.task) {
       return "The source turn cannot steer another conversation";
     }
@@ -1175,7 +1302,9 @@ export class SessionManager implements AgentHandlers, McpHost {
     if (!turn?.runId || turn.cancelled || !turn.dispatched || chat.state !== "running" || chat.stale || chat.mcpSettingInProgress) {
       return "The target must have a running turn that is not waiting for user action";
     }
-    if (turn.delegation && turn.delegation.source !== source.id) return "Only the delegating chat can steer this turn";
+    if ((turn.delegation || !(source instanceof BridgeSession)) && turn.delegation?.source !== source.id) {
+      return "Only the delegating chat can steer this turn";
+    }
     const run = this.runs.get(turn.runId);
     if (run?.kind !== (turn.delegation ? "delegated" : "interactive") || run.state !== "running") {
       return "Only interactive turns and your own delegated turns can be steered";
@@ -1187,9 +1316,9 @@ export class SessionManager implements AgentHandlers, McpHost {
     return { agent, turn, runId: turn.runId };
   }
 
-  async mcpSteerConversation(source: string, target: string, message: string, expectedPromptId?: string) {
+  async mcpSteerConversation(source: string, target: string, message: string, expectedPromptId?: string, peer?: PeerActor) {
     const check = () => {
-      const parent = this.conversationSource(source, true);
+      const parent = peer ?? this.conversationSource(source, true);
       const chat = this.conversationTarget(parent, target);
       const live = this.conversationSteering(parent, chat);
       if (typeof live === "string") throw new ToolError(live);
@@ -1200,7 +1329,7 @@ export class SessionManager implements AgentHandlers, McpHost {
     };
     const { parent, chat, turn, agent, runId } = check();
     // The original grant covered a specific task, not a later change of instructions.
-    if (turn.delegation && turn.delegation.permissions !== "user") {
+    if (turn.delegation && turn.delegation.permissions !== "user" && parent instanceof BridgeSession) {
       await this.confirmMcpAction(parent, "delegation", "插入訊息到已授權的回合",
         `目標：${(chat.meta.title ?? chat.meta.agentId).slice(0, 100)}（${chat.id}）\n沿用本回合的授權：${turn.delegation.permissions}\n\n${message}`);
       if (check().turn !== turn) throw new ToolError("The authorized turn is no longer active");
@@ -1221,18 +1350,27 @@ export class SessionManager implements AgentHandlers, McpHost {
       }
       throw new ToolError("The agent did not accept the insertion. No turn was started or queued.");
     }
-    this.showCard(source, { kind: "conversation", sessionId: chat.id, title: chat.meta.title ?? chat.meta.agentId });
+    if (!peer) this.showCard(source, { kind: "conversation", sessionId: chat.id, title: chat.meta.title ?? chat.meta.agentId });
     return { sessionId: chat.id, runId, turnPromptId: turn.promptId, promptId, cursor, steered: true, state: chat.state };
   }
 
-  async mcpFollowConversation(source: string, target: string, cursor?: string, waitMs = 0) {
-    const initial = this.conversationTarget(this.conversationSource(source), target);
+  async mcpCancelConversation(source: string, target: string, promptId: string, peer?: PeerActor) {
+    const chat = this.conversationTarget(peer ?? this.conversationSource(source, true), target);
+    const turn = chat.turn;
+    if (!turn?.runId || turn.promptId !== promptId || turn.delegation?.source !== source) {
+      throw new ToolError("No matching turn delegated by this chat");
+    }
+    return this.cancelRun({ sessionId: chat.id, runId: turn.runId });
+  }
+
+  async mcpFollowConversation(source: string, target: string, cursor?: string, waitMs = 0, peer?: PeerActor) {
+    const initial = this.conversationTarget(peer ?? this.conversationSource(source), target);
     const active = initial.turn;
     if (waitMs && active?.delegation?.source === source && initial.state === "running") {
       // The provider's terminal callback wakes the caller; never start a new model turn to poll.
       await active.control?.wait(waitMs);
     }
-    const parent = this.conversationSource(source);
+    const parent = peer ?? this.conversationSource(source);
     const chat = this.conversationTarget(parent, target);
     const turn = chat.turn;
     const permissions = turn && !turn.cancelled && turn.delegation?.source === source && turn.delegation.permissions === "review"
@@ -1242,13 +1380,15 @@ export class SessionManager implements AgentHandlers, McpHost {
             locations: call.locations?.slice(0, 5), decisions: (pr.params.options as acp.PermissionOption[]).flatMap(o =>
               o.kind === "allow_once" ? ["allow"] : o.kind === "reject_once" ? ["reject"] : []) };
         }) : undefined;
+    const run = turn?.runId ? this.runs.get(turn.runId) : this.runs.latest(chat.id);
     return { sessionId: chat.id, state: chat.state, stopReason: chat.stopReason, activePromptId: turn?.promptId, permissions,
+      runId: run?.runId, runState: run?.state, parentRunId: run?.parentRunId,
       canSteer: typeof this.conversationSteering(parent, chat) !== "string",
       ...transcriptPage(this.ensureEntries(chat), chat.meta.epoch, cursor) };
   }
 
-  mcpRespondPermission(source: string, target: string, promptId: string, requestId: string, decision: "allow" | "reject") {
-    const chat = this.conversationTarget(this.conversationSource(source, true), target);
+  mcpRespondPermission(source: string, target: string, promptId: string, requestId: string, decision: "allow" | "reject", peer?: PeerActor) {
+    const chat = this.conversationTarget(peer ?? this.conversationSource(source, true), target);
     const turn = chat.turn, pr = chat.pending.get(requestId);
     if (!turn || turn.cancelled || turn.promptId !== promptId || turn.delegation?.permissions !== "review" || turn.delegation?.source !== source ||
         !pr || pr.kind !== "permission" || pr.turn !== turn || !pr.reviewable || pr.settled) {
@@ -1256,7 +1396,9 @@ export class SessionManager implements AgentHandlers, McpHost {
     }
     const option = (pr.params.options as acp.PermissionOption[]).find(o => o.kind === (decision === "allow" ? "allow_once" : "reject_once"));
     if (!option) throw new ToolError("The target did not offer this one-time option; let the user decide in Codeaw");
-    this.permissions.settle(chat, pr, { outcome: { outcome: "selected", optionId: option.optionId } }, undefined, "主 Agent");
+    if (!this.permissions.settle(chat, pr, { outcome: { outcome: "selected", optionId: option.optionId } }, undefined, "主 Agent")) {
+      throw new ToolError("The permission expired or changed; no decision was applied");
+    }
     return { requestId, decision };
   }
 
@@ -1311,25 +1453,25 @@ export class SessionManager implements AgentHandlers, McpHost {
     return { action: "accept", answer: value };
   }
 
-  mcpGetSettings(source: string, target?: string) {
-    const s = this.conversationSource(source);
-    const chat = !target || target === source ? s : this.conversationTarget(s, target);
+  mcpGetSettings(source: string, target?: string, peer?: PeerActor) {
+    const s = peer ?? this.conversationSource(source);
+    const chat = s instanceof BridgeSession && (!target || target === source) ? s : this.conversationTarget(s, target!);
     return { sessionId: chat.id, configOptions: chat.meta.configOptions ?? [], modes: chat.meta.modes };
   }
 
-  async mcpSetSetting(source: string, id: string, value: string | boolean, target?: string) {
-    const s = this.conversationSource(source, true);
+  async mcpSetSetting(source: string, id: string, value: string | boolean, target?: string, peer?: PeerActor) {
+    const s = peer ?? this.conversationSource(source, true);
     const turn = s.turn;
     const other = !!target && target !== s.id;
     const check = () => {
-      this.conversationSource(source, true);
+      if (!peer) this.conversationSource(source, true);
       if (s.turn !== turn || turn?.cancelled) throw new ToolError("The source turn changed");
-      const chat = other ? this.conversationTarget(s, target!) : s;
+      const chat = other || !(s instanceof BridgeSession) ? this.conversationTarget(s, target!) : s;
       if ((other && chat.state !== "idle") || chat.stale) throw new ToolError("Reopen the target if stale, and wait until it is idle");
       return chat;
     };
     const chat = check();
-    if (!turn) throw new ToolError("This tool requires an active turn in the source chat");
+    if (!turn && !peer) throw new ToolError("This tool requires an active turn in the source chat");
     const current = () => {
       const config = chat.meta.configOptions?.find(o => o.id === id);
       const choices = selectValues(config?.type === "select" ? config : undefined);
@@ -1340,10 +1482,12 @@ export class SessionManager implements AgentHandlers, McpHost {
       return { config, legacy, label: choices.find(c => c.value === value)?.name ?? legacy?.name ?? String(value) };
     };
     const setting = current();
-    if ((setting.legacy ? chat.meta.modes?.currentModeId : setting.config?.currentValue) === value) return this.mcpGetSettings(source, target);
+    if (peer && (setting.config?.type !== "select" || !["model", "thought_level", "reasoning_effort", "effort"].includes(id) ||
+      setting.config.category === "mode")) throw new ToolError("Peer settings are limited to model and effort");
+    if ((setting.legacy ? chat.meta.modes?.currentModeId : setting.config?.currentValue) === value) return this.mcpGetSettings(source, target, peer);
     // Only model/effort skip the confirmation policy entirely.
     const confirm = setting.config?.type !== "select" || !["model", "thought_level", "reasoning_effort"].includes(id);
-    if (confirm) {
+    if (confirm && s instanceof BridgeSession) {
       await this.confirmMcpAction(s, "setting", `變更對話設定：${(setting.config?.name ?? id).slice(0, 70)} → ${setting.label.slice(0, 100)}`,
         `目標：${(chat.meta.title ?? chat.meta.agentId).slice(0, 100)}（${chat.id}）\n${id} = ${value}`);
     }
@@ -1367,7 +1511,7 @@ export class SessionManager implements AgentHandlers, McpHost {
     } finally {
       chat.mcpSettingInProgress = false;
     }
-    return this.mcpGetSettings(source, target);
+    return this.mcpGetSettings(source, target, peer);
   }
 
   showPlan(sessionId: string, entries: acp.PlanEntry[]): void {
@@ -2432,7 +2576,7 @@ export class SessionManager implements AgentHandlers, McpHost {
 
   // ───────────────────────────── client → bridge ─────────────────────────────
 
-  async newSession(c: ClientHandle | undefined, params: acp.NewSessionRequest, inheritProjectless = false): Promise<acp.NewSessionResponse> {
+  async newSession(c: ClientHandle | undefined, params: acp.NewSessionRequest, inheritProjectless = false, peerOwner?: string): Promise<acp.NewSessionResponse> {
     const m = codeawMeta(params as any);
     if (m.autoAccept !== undefined && m.autoAccept !== null && !isAutoAcceptMode(m.autoAccept)) {
       throw acp.RequestError.invalidParams(undefined, "Invalid autoAccept mode");
@@ -2457,7 +2601,7 @@ export class SessionManager implements AgentHandlers, McpHost {
       defaults = codexDefaults(agent, m.initialConfig?.mode);
       resp = await agent.request<any>("session/new", req);
       s = this.createSession({
-        id: extId(agentId, resp.sessionId), agentId, backendId: resp.sessionId, cwd,
+        id: extId(agentId, resp.sessionId), agentId, backendId: resp.sessionId, cwd, peerOwner,
         ...(projectless ? { projectless: true } : {}),
         ...(initialAutoAccept ? { autoAccept: initialAutoAccept } : {}),
         origin: "bridge",

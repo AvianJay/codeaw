@@ -11,7 +11,7 @@ import { TaskTemplateSchema } from "../companion/tasks.js";
 import { VERSION } from "../version.js";
 import { isRecord, McpRpcError, type ExternalMcpMethods } from "./external.js";
 
-type ExternalClient = ClientHandle & { deviceId: string };
+type ExternalClient = ClientHandle & { deviceId: string; directlyPaired: boolean };
 type Handler = (args: unknown, client: ExternalClient) => Promise<unknown>;
 type Hints = "read" | "write" | "destructive" | "network" | "networkRead";
 const id = z.string().min(1).max(512);
@@ -41,8 +41,9 @@ export function createExternalMcpMethods(deps: HttpDeps): (device: Device) => Ex
     if (!deps.companion) throw new Error("Companion is not available on this bridge");
     return deps.companion;
   };
-  const bridgeInfo = () => ({
+  const bridgeInfo = (client: ExternalClient) => ({
     host: deps.hostName, version: VERSION, agents: deps.registry.describe(),
+    bridgeId: manager.peers?.bridgeId, bridges: client.directlyPaired ? manager.peers?.list() : undefined,
     workspaces: guard.roots(), allowAllPaths: guard.allowsAllPaths,
     companion: deps.companion ? { supported: true, ...deps.companion.info() } : { supported: false },
     cpa: cpa.status(), notifications: { enabled: deps.notifier.enabled },
@@ -89,7 +90,7 @@ export function createExternalMcpMethods(deps: HttpDeps): (device: Device) => Ex
     });
   }
 
-  tool("bridge_info", "Inspect Codeaw bridge", "Get bridge identity, workspaces, agents and service status.", "read", {}, bridgeInfo);
+  tool("bridge_info", "Inspect Codeaw bridge", "Get bridge identity, workspaces, agents and service status.", "read", {}, (_, c) => bridgeInfo(c));
   tool("list_sessions", "List sessions", "List Codeaw sessions. Pass nextCursor back as cursor to continue.", "read", list, listSessions);
   tool("get_session", "Inspect session", "Read metadata and turn state without sending a prompt.", "read", session,
     a => manager.externalSessionInfo(a.sessionId));
@@ -232,7 +233,7 @@ export function createExternalMcpMethods(deps: HttpDeps): (device: Device) => Ex
     });
 
   const resources = new Map([
-    ["codeaw://bridge/info", { name: "Bridge info", read: () => bridgeInfo() }],
+    ["codeaw://bridge/info", { name: "Bridge info", read: bridgeInfo }],
     ["codeaw://sessions", { name: "Sessions", read: (c: ClientHandle) => listSessions({}, c) }],
     ["codeaw://inbox", { name: "Inbox", read: () => manager.externalInbox() }],
     ["codeaw://cpa/quota", { name: "CPA quota accounts", read: () => quota() }],
@@ -240,6 +241,7 @@ export function createExternalMcpMethods(deps: HttpDeps): (device: Device) => Ex
   const mimeType = "application/json";
   return device => {
     const client: ExternalClient = {
+      directlyPaired: !device.issuer,
       id: `mcp:${device.id}`, deviceId: device.id, deviceName: device.name, foreground: false,
       async notify() {}, async flush() {},
       async request() { throw new Error("External MCP approvals are handled through the inbox"); },

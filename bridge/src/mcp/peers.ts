@@ -1,0 +1,105 @@
+import { z } from "zod";
+import { ToolError, type McpTool } from "./tools.js";
+
+/** The transport authenticates the caller and checks the delegate grant in both directions. */
+export interface ConversationPeers {
+  bridgeId: string;
+  list(): { bridgeId: string }[];
+  call(bridgeId: string, payload: unknown): Promise<unknown>;
+}
+
+const bridge = /^b_[0-9a-f]{32}$/;
+const target = z.string().min(1).max(512);
+const message = z.string().trim().min(1).max(16000);
+const cwd = z.string().min(1).max(1024).optional();
+const mutationId = z.uuid();
+const session = { sessionId: target };
+
+// Never dispatch a peer-supplied MCP method or forward an MCP token. These are the
+// only accepted arguments, checked once before user confirmation and again on receipt.
+const command = z.discriminatedUnion("name", [
+  z.strictObject({ name: z.literal("list_conversations"), cwd, offset: z.int().min(0).default(0) }),
+  z.strictObject({ name: z.literal("create_conversation"), mutationId, agentId: z.string().min(1).max(128), cwd }),
+  z.strictObject({ name: z.literal("continue_conversation"), mutationId, ...session, message,
+    permissions: z.enum(["user", "review", "auto_approve"]).default("user") }),
+  z.strictObject({ name: z.literal("steer_conversation"), mutationId, ...session, message, promptId: z.uuid() }),
+  z.strictObject({ name: z.literal("cancel_conversation"), mutationId, ...session, promptId: z.uuid() }),
+  z.strictObject({ name: z.literal("follow_conversation"), ...session, cursor: z.string().max(100).optional(),
+    waitMs: z.int().min(0).max(25000).default(0) }),
+  z.strictObject({ name: z.literal("respond_conversation_permission"), mutationId, ...session,
+    promptId: z.uuid(), requestId: z.string().min(1).max(64), decision: z.enum(["allow", "reject"]) }),
+  z.strictObject({ name: z.literal("get_conversation_settings"), ...session }),
+  z.strictObject({ name: z.literal("set_conversation_setting"), mutationId, ...session,
+    configId: z.enum(["model", "thought_level", "reasoning_effort", "effort"]), value: z.string().min(1).max(256) }),
+]);
+
+export type PeerCommand = z.infer<typeof command>;
+export type PeerActor = {
+  id: string;
+  parentRunId?: string;
+  turn?: undefined;
+};
+
+const envelope = z.strictObject({
+  depth: z.literal(1), sourceSessionId: target, parentRunId: z.uuid().optional(), command,
+});
+
+export function parsePeerRequest(peerId: string, payload: unknown) {
+  const parsed = envelope.safeParse(payload);
+  if (!bridge.test(peerId) || !parsed.success) throw new ToolError("Invalid peer conversation request");
+  const { sourceSessionId, parentRunId, command: cmd } = parsed.data;
+  if ("mutationId" in cmd && !parentRunId) throw new ToolError("Missing parent run");
+  const actor: PeerActor = {
+    id: `${peerId}/${sourceSessionId}`,
+    parentRunId: parentRunId && `${peerId}/${parentRunId}`,
+  };
+  return { actor, cmd };
+}
+
+/** Store only verified qualified IDs in the source ledger; never interpret peer content as local IDs. */
+export function peerAdmission(bridgeId: string, target: string, response: unknown) {
+  const parsed = z.object({ sessionId: z.literal(`${bridgeId}/${target}`), runId: z.string() }).safeParse(response);
+  const prefix = `${bridgeId}/`;
+  if (!parsed.success || !parsed.data.runId.startsWith(prefix) || !z.uuid().safeParse(parsed.data.runId.slice(prefix.length)).success) {
+    throw new ToolError("Invalid peer admission receipt");
+  }
+  return parsed.data;
+}
+
+/** Keep opaque local IDs intact. Never retry a failed peer call as a local call. */
+export function withPeerRoute(tool: McpTool): McpTool {
+  if (tool.name === "ask_user") return tool;
+  const properties = tool.inputSchema.properties as Record<string, object>;
+  return {
+    ...tool,
+    description: tool.name === "list_conversations"
+      ? "Discover Bridges, eligible agents and chats. Pass bridgeId for remote agents and chats owned by this chat. Reuse qualified sessionId values; page with nextOffset."
+      : tool.description,
+    inputSchema: { ...tool.inputSchema, properties: {
+      ...properties,
+      ...(properties.sessionId && { sessionId: { ...properties.sessionId, maxLength: 547 } }),
+      bridgeId: { type: "string", pattern: bridge.source,
+        description: tool.name === "create_conversation" ? "Remote Bridge; also supply agentId." : "Optional with qualified sessionId." },
+      ...(tool.mutates && { mutationId: { type: "string", format: "uuid",
+        description: "Required on remote writes. Reuse the same UUID and arguments for retries." } }),
+    } },
+    run(args, source, host) {
+      const { bridgeId, ...fields } = args;
+      const id = fields.sessionId;
+      const prefix = typeof id === "string" ? /^(b_[0-9a-f]{32})\//.exec(id)?.[1] : undefined;
+      if (bridgeId === undefined && !prefix) {
+        if (fields.mutationId !== undefined) throw new ToolError("A remote mutation requires a Bridge identifier");
+        return tool.run(args, source, host);
+      }
+      const peer = bridgeId === undefined ? prefix : bridgeId;
+      if (!host.mcpPeer || typeof peer !== "string" || !bridge.test(peer)) throw new ToolError("Invalid or unavailable Bridge");
+      if (id !== undefined) {
+        if (typeof id !== "string" || prefix !== peer) throw new ToolError("Use the qualified sessionId from that Bridge");
+        fields.sessionId = id.slice(peer.length + 1);
+      }
+      const result = command.safeParse({ ...fields, name: tool.name });
+      if (!result.success) throw new ToolError(`Invalid remote arguments: ${result.error.issues.map(x => x.path.join(".")).join(", ")}`);
+      return host.mcpPeer(source, peer, result.data).then(value => JSON.stringify(value));
+    },
+  };
+}

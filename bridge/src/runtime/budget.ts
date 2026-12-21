@@ -53,12 +53,12 @@ function reserved(db: Database, budget: string, except: string) {
 /** Called in the SAME transaction as run.created. No waiting list on denial. */
 export function reserve(db: Database, run: Run, parent: Run | undefined, policy: Policy, high = true, source?: string) {
   const child = run.kind === "delegated";
-  if (run.parentRunId && (!parent || !["running", "waiting"].includes(parent.state) || parent.kind === "delegated")) {
+  if (run.parentRunId && !run.peerSourceSessionId && (!parent || !["running", "waiting"].includes(parent.state) || parent.kind === "delegated")) {
     throw new RuntimeDenied("Parent no longer active or delegation depth exceeded");
   }
   // A legacy ACP adapter can call conversation tools outside a reported turn.
   // Such calls share a bounded bucket per source/day, not a fresh budget per call.
-  const legacy = child && !parent && source;
+  const legacy = child && !parent && !run.peerSourceSessionId && source;
   const budget = legacy ? `legacy:${day()}:${source}` : run.rootRunId;
   if (legacy) {
     // The daily counters survive idle gaps. The wall clock applies to a burst,

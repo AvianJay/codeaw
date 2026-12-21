@@ -61,10 +61,22 @@ export function migrate(db: Database): void {
   db.exec("PRAGMA locking_mode=EXCLUSIVE; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=100");
   transaction(db, () => {
     const version = db.prepare("PRAGMA user_version").get()?.user_version;
-    if (version === 2) return;
-    if (version === 0) initialize(db);
-    else if (version !== 1) throw new Error(`Unsupported runtime schema ${version}`);
-    upgradeControls(db);
+    if (version !== 2) {
+      if (version === 0) initialize(db);
+      else if (version !== 1) throw new Error(`Unsupported runtime schema ${version}`);
+      upgradeControls(db);
+    }
+    // Additive extension: older standalone Bridges can still open this ledger.
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS peer_requests (
+        id TEXT PRIMARY KEY, digest TEXT NOT NULL, receipt TEXT
+      );
+      CREATE TABLE IF NOT EXISTS peer_children (
+        id TEXT PRIMARY KEY, digest TEXT NOT NULL, parent TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+        child TEXT, session TEXT
+      );
+      CREATE INDEX IF NOT EXISTS peer_parent ON peer_children(parent);
+    `);
   });
 }
 

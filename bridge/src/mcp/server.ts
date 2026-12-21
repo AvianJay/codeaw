@@ -7,7 +7,7 @@ import { logger } from "../util/log.js";
 import { VERSION } from "../version.js";
 import { mcpInstructions, mcpToolNote } from "./instructions.js";
 import { MCP_STDIO_COMMAND, MCP_TOKEN_ENV, MCP_URL_ENV } from "./stdio.js";
-import { CONVERSATION_TOOLS } from "./conversations.js";
+import { CONVERSATION_TOOLS, PEER_CONVERSATION_TOOLS } from "./conversations.js";
 import { DESKTOP_TURN_SERVER, DESKTOP_TURN_TOOLS, desktopTurnInstructions } from "./desktop-compat.js";
 import { MCP_SERVER_NAME, MCP_TOOLS, ToolError, type McpHost, type McpTool } from "./tools.js";
 
@@ -79,8 +79,14 @@ export function resolveMcpServers(servers: unknown, http: boolean): unknown {
 export class McpServer {
   private readonly tokens = new Map<string, TokenEntry>();
   private readonly bySession = new Map<string, string>();
-  /** What agents are told about codeaw. */
-  readonly instructions: string;
+  /** Read current grants: SSH enrollment and unlinking do not restart the MCP server. */
+  private get peerTools(): boolean {
+    return !!this.opts.conversations && !!this.host.peers?.list().length;
+  }
+
+  get instructions(): string {
+    return mcpInstructions(this.opts.hostName, this.opts.instructions, this.opts.conversations, this.peerTools);
+  }
   private server?: http.Server;
   private port = 0;
 
@@ -89,7 +95,6 @@ export class McpServer {
 
   constructor(private readonly host: McpHost, private readonly opts: { hostName: string; instructions?: string; conversations?: boolean }) {
     this.tools = opts.conversations ? [...MCP_TOOLS, ...CONVERSATION_TOOLS] : MCP_TOOLS;
-    this.instructions = mcpInstructions(opts.hostName, opts.instructions, opts.conversations);
     this.profiles = new Map([
       [MCP_SERVER_NAME, { name: MCP_SERVER_NAME, title: "codeaw", tools: this.tools, instructions: () => this.instructions, noted: true }],
       [DESKTOP_TURN_SERVER, { name: DESKTOP_TURN_SERVER, title: "codeaw (Claude desktop turn tools)", tools: DESKTOP_TURN_TOOLS, instructions: desktopTurnInstructions, noted: false }],
@@ -134,7 +139,7 @@ export class McpServer {
   }
 
   get toolNames(): string[] {
-    return this.tools.map((tool) => tool.name);
+    return (this.peerTools ? [...MCP_TOOLS, ...PEER_CONVERSATION_TOOLS] : this.tools).map((tool) => tool.name);
   }
 
   /** Credentials for a chat the agent has not named yet; `bind` them once it has. */
@@ -162,7 +167,9 @@ export class McpServer {
 
   /** The tools a token sees on a profile: the companion's chats also get the conversation tools. */
   private toolsFor(entry: TokenEntry, profile: Profile): McpTool[] {
-    if (!entry.conversations || profile.name !== MCP_SERVER_NAME || this.opts.conversations) return profile.tools;
+    if (profile.name !== MCP_SERVER_NAME) return profile.tools;
+    if (this.peerTools) return [...MCP_TOOLS, ...PEER_CONVERSATION_TOOLS];
+    if (!entry.conversations || this.opts.conversations) return profile.tools;
     return [...profile.tools, ...CONVERSATION_TOOLS];
   }
 
@@ -297,6 +304,12 @@ export class McpServer {
         const args = params.arguments ?? {};
         if (typeof args !== "object" || Array.isArray(args)) throw new RpcError(INVALID_PARAMS, "arguments must be an object");
         const failed = (text: string) => ({ content: [{ type: "text", text }], isError: true });
+        // A client may have cached a remote-capable catalog before unlinking.
+        // Never reinterpret a remote create/send as a local operation.
+        if (CONVERSATION_TOOLS.includes(tool) && (args.bridgeId !== undefined || args.mutationId !== undefined ||
+          (typeof args.sessionId === "string" && /^b_[0-9a-f]{32}\//.test(args.sessionId)))) {
+          return failed("Bridge delegation is not enabled");
+        }
         // The agent connects while its session is still being created.
         if (!entry.sessionId) return failed("This chat is still starting; try again in a moment.");
         try {

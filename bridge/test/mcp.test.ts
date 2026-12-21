@@ -579,6 +579,10 @@ it("creates, follows and continues another ACP agent without crossing working di
   };
   const tools = (await rpc(s.sessionId, "tools/list")).result.tools;
   expect(tools.map((t: any) => t.name)).toEqual(c.init._meta.codeaw.agentTools);
+  expect(tools.some((t: any) => t.name === "cancel_conversation" || t.inputSchema.properties?.bridgeId)).toBe(false);
+  expect(tb.bridge.manager.mcp!.instructions).not.toContain("mutationId");
+  expect((await invoke("create_conversation", { bridgeId: `b_${"1".repeat(32)}`, mutationId: randomUUID(), agentId: "reviewer" }))
+    .result.isError).toBe(true);
   expect(tools.find((t: any) => t.name === "continue_conversation").annotations).toMatchObject({ readOnlyHint: false, openWorldHint: true });
   expect(tools.find((t: any) => t.name === "steer_conversation").annotations).toMatchObject({ readOnlyHint: false, openWorldHint: true });
   expect(await success("list_conversations", {})).toMatchObject({

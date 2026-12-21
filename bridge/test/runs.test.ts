@@ -38,6 +38,25 @@ afterEach(async () => {
 });
 
 describe("runtime storage", () => {
+  it("preserves peer receipts and refuses to repeat ambiguous operations after restart", () => {
+    const dir = home(), ledger = open(dir);
+    const parent = ledger.create(session, "prompt", "interactive")!;
+    ledger.start(parent, "prompt");
+    ledger.reservePeerChild(parent, "request", "digest");
+    ledger.reservePeerChild(parent, "request", "digest");
+    expect(ledger.budget(parent)?.children).toBe(1);
+    expect(ledger.beginPeerRequest("request", "digest")?.receipt).toBeUndefined();
+    const receipt = { runId: randomUUID() };
+    ledger.completePeerRequest("request", receipt);
+    ledger.beginPeerRequest("lost", "other");
+    ledger.close();
+    const restarted = open(dir);
+    expect(restarted.beginPeerRequest("request", "digest")).toEqual({ receipt });
+    expect(() => restarted.beginPeerRequest("request", "altered")).toThrow("different arguments");
+    expect(() => restarted.beginPeerRequest("lost", "other")).toThrow("already attempted");
+    expect(() => restarted.reservePeerChild(parent, "another request", "another")).toThrow("active interactive");
+  });
+
   it("keeps backend IDs opaque and scopes idempotency by session", () => {
     expect(parseExtId(extId(session.agentId, session.backendId))).toEqual({ agentId: "fake", backendId: "opaque:1" });
     const ledger = open(home());
