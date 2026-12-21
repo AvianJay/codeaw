@@ -49,6 +49,11 @@ const native = new Map<string, [string, string, ToolDescriptor["risk"], ToolDesc
   ["schedule_list", ["schedules.list", "read", "low", "none"]],
   ["schedule_cancel", ["schedules.cancel", "remove", "high", "always"]],
   ["now", ["time.read", "read", "low", "none"]],
+  ["board_ticket", ["orchestrator.board", "read persist remove", "medium", "ask"]],
+  ["inbox_manage", ["orchestrator.inbox", "read persist", "medium", "ask"]],
+  ["subagent_orchestrate", ["orchestrator.workers", "read execute network", "high", "always"]],
+  ["git_pr_workflow", ["orchestrator.git", "read network publish", "high", "always"]],
+  ["channel_send", ["communication.channel", "network send", "high", "always"]],
   ["skill_list", ["skills.list", "read", "low", "none"]],
   ["skill_read", ["skills.read", "read", "low", "none"]],
   ["companion_state", ["companion.art.state", "read", "low", "none"]],
@@ -74,10 +79,39 @@ function builtin(tool: BuiltinTool): ToolEntry {
   const [capability, effects, risk, approval] = metadata;
   // Preserve omitted fields in a persona patch on schema-normalizing endpoints.
   return { source: "builtin", tool, fn: { type: "function", name, description, parameters,
-    ...(name === "persona_update" && { strict: false }) }, descriptor: {
+    ...((name === "persona_update" || capability.startsWith("orchestrator.")) && { strict: false }) }, descriptor: {
     id: `native:${name}`, version: 1, name, source: "native", capability, effects: effects.split(" "), risk,
     approval, scheduled: scheduled.has(name), available: true,
   } };
+}
+
+export function descriptorForAction(descriptor: ToolDescriptor, action: unknown): ToolDescriptor {
+  if (descriptor.id === "native:channel_send" && action === "status") {
+    return { ...descriptor, effects: ["read"], risk: "low", approval: "none" };
+  }
+  if (!descriptor.capability.startsWith("orchestrator.")) return descriptor;
+  let effects: string[], approval: ToolDescriptor["approval"], risk: ToolDescriptor["risk"];
+  switch (descriptor.name) {
+    case "board_ticket":
+      if (action === "list" || action === "get") [effects, approval, risk] = [["read"], "none", "low"];
+      else if (action === "delete") [effects, approval, risk] = [["remove"], "always", "high"];
+      else [effects, approval, risk] = [["persist"], "none", "medium"];
+      break;
+    case "inbox_manage":
+      [effects, approval, risk] = action === "list" ? [["read"], "none", "low"] : [["persist"], "none", "medium"];
+      break;
+    case "subagent_orchestrate":
+      if (action !== "list" && action !== "status") return descriptor;
+      [effects, approval, risk] = [["read"], "none", "low"];
+      break;
+    case "git_pr_workflow":
+      if (action === "create_pr") return descriptor;
+      [effects, approval, risk] = action === "status" || action === "diff"
+        ? [["read"], "none", "low"] : [["network", "read"], "ask", "medium"];
+      break;
+    default: return descriptor;
+  }
+  return { ...descriptor, effects, approval, risk };
 }
 
 function mcp(conn: McpConnection, t: McpConnection["tools"][number]): ToolEntry {

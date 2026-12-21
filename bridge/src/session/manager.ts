@@ -1092,6 +1092,11 @@ export class SessionManager implements AgentHandlers, McpHost {
   }
 
   async mcpContinueConversation(source: string, target: string, message: string, permissions: DelegatedPermissions = "user") {
+    const { done, ...publicRun } = await this.startDelegatedConversation(source, target, message, permissions, false);
+    return publicRun;
+  }
+
+  async startDelegatedConversation(source: string, target: string, message: string, permissions: DelegatedPermissions = "user", captureAnswer = true) {
     const check = () => {
       const chat = this.conversationTarget(this.conversationSource(source, true), target);
       if (chat.state !== "idle" || chat.queue.length || chat.mcpSettingInProgress) throw new ToolError("That chat is busy; follow it instead of sending another prompt");
@@ -1121,9 +1126,25 @@ export class SessionManager implements AgentHandlers, McpHost {
     this.receipt(chat, promptId, "received");
     const cursor = `${chat.meta.epoch}:${this.ensureEntries(chat).length}:0`;
     // runTurn owns the work, broadcasts real approvals and logs the result even if the caller disconnects.
-    void this.runTurn(chat, runId, promptId, blocks, { source, permissions }).catch(() => undefined);
+    const done = this.runTurn(chat, runId, promptId, blocks, { source, permissions }).then(result => {
+      let summary = "";
+      for (const entry of captureAnswer ? this.ensureEntries(chat) : []) {
+        if (entry.kind !== "update") continue;
+        const u = entry.update;
+        if (u.sessionUpdate === "agent_message_chunk" && u.content.type === "text" &&
+            codeawMeta(u).turnPromptId === promptId && !parentToolCallId(u)) {
+          summary = (summary + u.content.text).slice(-12_000);
+        }
+      }
+      return {
+        status: result.stopReason === "cancelled" ? "cancelled" as const
+          : result.stopReason === "end_turn" && !codeawMeta(result).blocked ? "completed" as const : "failed" as const,
+        summary: summary.trim() || undefined,
+      };
+    });
+    void done.catch(() => undefined);
     this.showCard(source, { kind: "conversation", sessionId: chat.id, title: chat.meta.title ?? chat.meta.agentId });
-    return { sessionId: chat.id, runId, promptId, cursor, permissions, state: chat.state, budget: this.runs.budget(runId) };
+    return { sessionId: chat.id, runId, promptId, cursor, permissions, state: chat.state, budget: this.runs.budget(runId), done };
   }
 
   async mcpFollowConversation(source: string, target: string, cursor?: string, waitMs = 0) {
@@ -2512,7 +2533,7 @@ export class SessionManager implements AgentHandlers, McpHost {
       (s.meta.connection === "desktop" || s.backendGen === agent.generation);
     const create = () => this.recorded(this.runs.create(s.meta, promptId, "interactive"));
     const initialRun = steering ? undefined : create();
-    this.logUserMessage(s, blocks, promptId, { queued: busy, steered: !!steering });
+    this.logUserMessage(s, blocks, promptId, { queued: busy, steered: !!steering && agent.config.transport !== "companion" });
     this.receipt(s, promptId, "received");
     if (steering) {
       const targetTurn = s.turn;
@@ -2523,6 +2544,10 @@ export class SessionManager implements AgentHandlers, McpHost {
           prompt: this.withImageData(blocks),
           _meta: { steering: { idleBehavior: "promptRequired" }, codeaw: { promptId } },
         });
+        if (r?.outcome === "cancelled" && agent.cancelSteering) {
+          if (!this.dequeueStates(s).get(promptId)?.cancelled) this.appendEvent(s, { type: "dequeued", promptId, cancelled: true });
+          return { stopReason: "cancelled" };
+        }
         if (r?.outcome !== "injected" && r?.outcome !== "promptRequired") throw new Error("Agent did not confirm steering");
         if (r.outcome === "injected") {
           this.runs.steer(steerTarget, promptId);
@@ -2542,7 +2567,8 @@ export class SessionManager implements AgentHandlers, McpHost {
     const runId = initialRun ?? create();
     if (busy) {
       return new Promise<acp.PromptResponse>((resolve, reject) => {
-        s.queue.push({ runId, promptId, blocks, resolve, reject });
+        s.queue.push({ runId, promptId, blocks, resolve, reject,
+          ...(agent.config.transport === "companion" && { meta: { queuedDevicePrompt: true } }) });
         this.emitState(s);
         // Steering can decline after the previous turn has already finished.
         this.startNext(s);
@@ -2670,7 +2696,10 @@ export class SessionManager implements AgentHandlers, McpHost {
     const previous = this.dequeueStates(s).get(promptId);
     if (previous?.removed) return { removed: true };
     const dispatched = this.ensureEntries(s).some((entry) => entry.kind === "event" && entry.event.type === "state" && entry.event.turnPromptId === promptId);
-    if (this.receiptStates(s).get(promptId) === "read" || dispatched || s.turn?.promptId === promptId || s.steering.has(promptId) || (previous && !previous.cancelled)) {
+    if (s.steering.has(promptId) && !this.registry.get(s.meta.agentId).cancelSteering?.(s.meta.backendId, promptId)) {
+      return { removed: false, reason: "processing" };
+    }
+    if (this.receiptStates(s).get(promptId) === "read" || dispatched || s.turn?.promptId === promptId || (previous && !previous.cancelled)) {
       return { removed: false, reason: "processing" };
     }
     const index = s.queue.findIndex((q) => q.promptId === promptId);

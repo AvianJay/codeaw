@@ -1,10 +1,14 @@
 import 'package:codeaw/app_state.dart';
 import 'package:codeaw/data/bridge_client.dart';
 import 'package:codeaw/data/companion.dart';
+import 'package:codeaw/data/execution_view.dart';
 import 'package:codeaw/data/host.dart';
 import 'package:codeaw/data/session_controller.dart';
+import 'package:codeaw/ui/chat/chat_page.dart';
 import 'package:codeaw/ui/chat/items.dart';
 import 'package:codeaw/ui/chat/composer.dart';
+import 'package:codeaw/ui/chat/turn_summary.dart';
+import 'package:codeaw/ui/chat/working_indicator.dart';
 import 'package:codeaw/ui/companion/companion_manage.dart';
 import 'package:flutter/material.dart';
 import 'package:codeaw/data/timeline.dart';
@@ -32,6 +36,13 @@ class _Client extends BridgeClient {
   @override
   Future<dynamic> request(String method, [Map<String, dynamic>? params]) async {
     switch (method) {
+      case '_codeaw/companion/get':
+        return {
+          'channels': [
+            {'kind': 'telegram', 'state': 'ready', 'inbound': true, 'reactions': true},
+            {'kind': 'discord', 'state': 'retrying', 'inbound': true, 'reactions': true},
+          ],
+        };
       case 'session/set_config_option':
         decisions.add(params!);
         return {'configOptions': <Map<String, dynamic>>[]};
@@ -98,6 +109,144 @@ Future<_Client> _manage(WidgetTester tester, String tab) async {
 }
 
 void main() {
+  test('uses Orchestrator only when the bridge does not supply a bot name', () {
+    expect(CompanionBrief.fromJson({'supported': true})?.name, 'Orchestrator');
+    expect(CompanionBrief.fromJson({'supported': true, 'name': '  '})?.name, 'Orchestrator');
+    expect(CompanionInfo({}).name, 'Orchestrator');
+    expect(CompanionInfo({'name': 'Old bridge name', 'persona': {'name': 'My Bot'}}).name, 'My Bot');
+  });
+
+  test('reads sanitized channel statuses and tolerates older bridges', () {
+    expect(CompanionInfo({}).supportsChannels, isFalse);
+    expect(CompanionInfo({'channels': 'invalid'}).channels, isEmpty);
+    final info = CompanionInfo({
+      'channels': [
+        {'kind': 'telegram', 'state': 'ready', 'inbound': true, 'reactions': true, 'token': 'ignored'},
+        {'kind': 'imessage', 'state': 'ready'},
+        {'kind': 'discord'},
+        {'kind': 'unknown', 'state': 'ready'},
+      ],
+    });
+    expect(info.supportsChannels, isTrue);
+    expect(info.channels, [
+      (kind: 'telegram', state: 'ready', inbound: true, reactions: true),
+      (kind: 'imessage', state: 'ready', inbound: false, reactions: false),
+    ]);
+  });
+
+  testWidgets('lists channel states and exposes setup guidance without credentials', (tester) async {
+    await _manage(tester, 'channels');
+    expect(find.text('Telegram'), findsOneWidget);
+    expect(find.text('可收發訊息 · 支援表情回應'), findsOneWidget);
+    expect(find.text('Discord'), findsOneWidget);
+    expect(find.text('重試連線中'), findsOneWidget);
+    expect(find.text('iMessage'), findsOneWidget);
+    expect(find.text('未設定'), findsOneWidget);
+    await tester.tap(find.text('設定訊息平台'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('companion.channels'), findsOneWidget);
+  });
+
+  testWidgets('scrolls to the Channels tab on a narrow screen', (tester) async {
+    tester.view.physicalSize = const Size(402, 874);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await _manage(tester, 'memory');
+    final tabBar = find.byType(TabBar);
+    final channels = find.descendant(of: tabBar, matching: find.text('訊息平台'));
+    expect(channels.hitTestable(), findsNothing);
+    await tester.drag(tabBar, const Offset(-320, 0));
+    await tester.pumpAndSettle();
+    expect(channels.hitTestable(), findsOneWidget);
+    expect(tester.getRect(tabBar).contains(tester.getTopRight(channels)), isTrue);
+    await tester.tap(channels);
+    await tester.pumpAndSettle();
+    expect(find.text('Telegram'), findsOneWidget);
+  });
+
+  for (final agent in ['companion', 'claude']) {
+    testWidgets('$agent chat renders only the intended activity and timing', (tester) async {
+      final bot = agent == 'companion';
+      final id = '$agent:home';
+      final client = _Client()
+        ..status = ConnStatus.online
+        ..setForeground(true, activeSessionId: id);
+      final state = AppState(HostStore(), openSession: (_) {})
+        ..client = client
+        ..hub = SessionHub(client);
+      addTearDown(state.dispose);
+      final c = state.hub!.adopt(id, '/work', {});
+      final start = DateTime.now().subtract(const Duration(seconds: 9)).millisecondsSinceEpoch;
+      void event(Map<String, dynamic> data) => c.timeline.apply('_codeaw/event', {'event': data});
+      void update(Map<String, dynamic> data) => c.timeline.apply('session/update', {'update': data});
+      event({'type': 'state', 'state': 'running', 'turnPromptId': 'p', 'turnStartedAt': start});
+      update({
+        'sessionUpdate': 'tool_call', 'toolCallId': 'read', 'title': 'Read project notes', 'status': 'in_progress',
+        'rawInput': {'fixture': {'internal_argument': true}},
+      });
+      c.timeline.flush();
+      await tester.pumpWidget(AppScope(state: state, child: MaterialApp(home: ChatPage(sessionId: id))));
+      await tester.pump();
+      expect(find.byType(ToolCallCard), bot ? findsNothing : findsOneWidget);
+      expect(find.byType(WorkingIndicator), bot ? findsNothing : findsOneWidget);
+      expect(find.textContaining(RegExp(r'\d+ 秒')), bot ? findsNothing : findsWidgets);
+      expect(find.text('使用工具中'), findsNothing);
+      if (bot) expect(find.text('Read project notes'), findsNothing);
+      update({'sessionUpdate': 'tool_call_update', 'toolCallId': 'read', 'status': 'completed'});
+      update({'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'I checked the notes.'}});
+      event({
+        'type': 'state', 'state': 'idle', 'stopReason': 'end_turn',
+        'completedTurn': {'promptId': 'p', 'startedAt': start, 'endedAt': start + 9000},
+      });
+      c.timeline.flush();
+      await tester.pump();
+      expect(find.byType(TurnSummaryView), bot ? findsNothing : findsOneWidget);
+      expect(find.text('耗時 9 秒'), bot ? findsNothing : findsOneWidget);
+      if (bot) {
+        expect(find.textContaining('項工具'), findsNothing);
+        expect(find.text('Read project notes'), findsNothing);
+        expect(find.textContaining('internal_argument', findRichText: true), findsNothing);
+        expect(find.textContaining('I checked the notes.', findRichText: true), findsOneWidget);
+      }
+      await tester.pumpWidget(const SizedBox());
+    });
+  }
+
+  testWidgets('bot tool results expose attachments but no tool chrome or details', (tester) async {
+    const id = 'companion:home';
+    final client = _Client()..status = ConnStatus.online;
+    final state = AppState(HostStore(), openSession: (_) {})
+      ..client = client
+      ..hub = SessionHub(client);
+    addTearDown(state.dispose);
+    final c = state.hub!.adopt(id, '/work', {});
+    c.timeline.apply('session/update', {'update': {
+      'sessionUpdate': 'tool_call', 'toolCallId': 'edit', 'title': 'Edit notes', 'status': 'in_progress',
+    }});
+    c.timeline.flush();
+    await tester.pumpWidget(AppScope(state: state, child: MaterialApp(home: ChatPage(sessionId: id))));
+    await tester.pump();
+    expect(find.byType(BlockImage), findsNothing);
+    c.timeline.apply('session/update', {'update': {
+        'sessionUpdate': 'tool_call_update', 'toolCallId': 'edit', 'status': 'completed',
+        'content': [
+          {'type': 'content', 'content': {'type': 'text', 'text': '{"internal_output":true}'}},
+          {'type': 'diff', 'path': '/work/notes', 'oldText': 'old', 'newText': 'new'},
+          {'type': 'content', 'content': {'type': 'image', 'mimeType': 'image/png',
+            'data': 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGPgn9v1HwAEKwI2+WpYHgAAAABJRU5ErkJggg=='}},
+        ],
+    }});
+    c.timeline.flush();
+    await tester.pump();
+    expect(find.byType(BlockImage), findsOneWidget);
+    expect(find.byType(ToolCallCard), findsNothing);
+    expect(find.text('Edit notes'), findsNothing);
+    expect(find.text('讀取完整輸出'), findsNothing);
+    expect(find.textContaining('項工具'), findsNothing);
+    expect(find.textContaining('internal_output', findRichText: true), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+  });
+
   for (final platform in [TargetPlatform.iOS, TargetPlatform.android]) {
     testWidgets('$platform: searchable friendly model chips preserve the selected route', (tester) async {
       tester.view.physicalSize = platform == TargetPlatform.iOS ? const Size(834, 1210) : const Size(360, 740);
@@ -151,7 +300,7 @@ void main() {
     expect(client.decisions.single['task']['delivery'],'silent');
   });
 
-  test('silent wake-up leaves no footer, and failed tools stay visible', () {
+  test('silent wake-up and failed tools leave no bot tool rows in any mode', () {
     final client = _Client();
     final c = SessionController(client,'companion:home');
     addTearDown(() { c.dispose(); client.dispose(); });
@@ -164,9 +313,28 @@ void main() {
     for (final id in ['1','2','3']) {
       c.timeline.apply('session/update',{'update':{'sessionUpdate':'tool_call','toolCallId':id,'title':'Read','kind':'read','status':id=='3'?'failed':'completed'}});
     }
-    final visible=chatTimelineLayout(c).items;
-    expect(visible,hasLength(2));
-    expect((visible.last as ToolItem).status,'failed');
+    for (final mode in ExecutionView.values) {
+      expect(chatTimelineLayout(c, mode: mode).items, isEmpty);
+    }
+  });
+
+  testWidgets('Fast stays off when the bridge sends false', (tester) async {
+    expect(CompanionInfo({}).fast, isFalse);
+    expect(CompanionInfo({'fast': false}).fast, isFalse);
+    final client = _Client();
+    final c = SessionController(client, 'companion:home');
+    addTearDown(() { c.dispose(); client.dispose(); });
+    await tester.pumpWidget(MaterialApp(home: Scaffold(body: ConfigBar(controller: c))));
+    expect(find.text('快速'), findsNothing);
+    c.timeline.configOptions = [
+      {'id': 'fast', 'name': '快速', 'type': 'boolean', 'currentValue': false},
+    ];
+    await tester.pumpWidget(MaterialApp(home: Scaffold(body: ConfigBar(controller: c))));
+    final chip = find.widgetWithText(FilterChip, '快速');
+    expect(tester.widget<FilterChip>(chip).selected, isFalse);
+    await tester.pumpAndSettle();
+    expect(tester.widget<FilterChip>(chip).selected, isFalse);
+    expect(client.decisions, isEmpty);
   });
   testWidgets('reviews a schedule before exposing enable and run actions', (tester) async {
     final client = await _manage(tester, 'schedules');

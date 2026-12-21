@@ -12,8 +12,12 @@ import { nativeFiles } from "./native-files.js";
 import { imageTool } from "./image-tool.js";
 import { personaTool } from "./persona.js";
 import { creativeTools, type ArtContext } from "./skills.js";
-import type { MemoryStore } from "./memory.js";
+import { MEMORY_CONFIDENCE, type MemoryStore } from "./memory.js";
 import type { Scheduler, ScheduleInput } from "./scheduler.js";
+import type { OrchestratorStore } from "./orchestrator.js";
+import { orchestratorTools, type OrchestratorHost } from "./orchestrator-tools.js";
+import { channelSendTool, type ChannelManager } from "./channels/manager.js";
+import type { ResponsesRequest } from "./llm.js";
 
 export interface ToolImage { data: string; mimeType: string }
 
@@ -32,8 +36,13 @@ export interface ToolContext {
   filePath: (input: string, write?: boolean) => string;
   sessionId: string;
   runId?: string;
+  modelMeter?: NonNullable<ResponsesRequest["meter"]>;
   signal: AbortSignal;
   memory: MemoryStore;
+  autoApproveMemory?: boolean;
+  orchestrator?: OrchestratorStore;
+  orchestratorHost?: OrchestratorHost;
+  channels?: ChannelManager;
   scheduled?: boolean;
   createImage?(): Promise<ToolOutput>;
   updatePersona?(): ToolOutput;
@@ -570,7 +579,7 @@ const memoryRead: BuiltinTool = {
 
 const memoryWrite: BuiltinTool = {
   name: "memory_write",
-  description: "Propose a long-term memory for user approval (one fact per memory). Types: user (who they are, preferences), feedback (how they want you to act), " +
+  description: "Record a long-term memory (one fact per memory; normally requires user approval). Types: user (who they are, preferences), feedback (how they want you to act), " +
     "project (ongoing work, goals), reference (where things are), event (dated: deadlines, exams, appointments — set `when`). Reuse an existing name to update it.",
   parameters: {
     type: "object",
@@ -581,6 +590,9 @@ const memoryWrite: BuiltinTool = {
       type: { type: "string", enum: ["user", "feedback", "project", "reference", "event"] },
       body: { type: "string", description: "The fact, with why it matters" },
       when: { type: "string", description: "For events: YYYY-MM-DD or ISO date-time (local)" },
+      confidence: { type: "string", enum: MEMORY_CONFIDENCE },
+      topic: { type: "string", description: "Short topic for finding this later" },
+      lastUsed: { type: "string", description: "Known most recent use, as an ISO date or timestamp" },
     },
     required: ["name", "description", "type", "body"],
   },
@@ -589,10 +601,19 @@ const memoryWrite: BuiltinTool = {
   async run(args, ctx) {
     const scope = str(args, "scope", false);
     if (scope !== undefined && scope !== "session" && scope !== "local_private") throw new ToolFailure("Invalid memory scope");
-    ctx.memory.propose({ op: "write", input: {
+    const confidence = str(args, "confidence", false);
+    const level = MEMORY_CONFIDENCE.find(value => value === confidence);
+    if (confidence && !level) throw new ToolFailure("Invalid memory confidence");
+    const input = {
       scope, name: str(args, "name")!, description: str(args, "description")!, type: str(args, "type", false),
-      body: str(args, "body")!, when: str(args, "when", false),
-    } }, ctx.sessionId, "tool", ctx.runId);
+      body: str(args, "body")!, when: str(args, "when", false), topic: str(args, "topic", false),
+      confidence: level, lastUsed: str(args, "lastUsed", false),
+    } as const;
+    if (ctx.autoApproveMemory && !ctx.scheduled) {
+      ctx.memory.writeDirect({ ...input, source: ctx.sessionId }, { origin: "tool", source: ctx.sessionId, runId: ctx.runId });
+      return { text: "Memory saved." };
+    }
+    ctx.memory.propose({ op: "write", input }, ctx.sessionId, "tool", ctx.runId);
     return { text: "Memory suggestion pending user review in the Memory tab." };
   },
 };
@@ -711,9 +732,10 @@ export function localNow(d = new Date()): string {
   return `${local}${sign}${hh}:${mm} (${weekday}, ${zone})`;
 }
 
-export function builtinTools(fetchImpl: typeof fetch = fetch): BuiltinTool[] {
+export function builtinTools(fetchImpl: typeof fetch = fetch, orchestratorMode = false, channelMode = false): BuiltinTool[] {
   return [shell, shellStatus, shellKill, readFile, writeFile, editFile, ...nativeFiles, listDir, searchFiles, imageTool, fetchUrlTool(fetchImpl),
-    memorySearch, memoryRead, memoryWrite, memoryDelete, profileUpdate, personaTool, scheduleCreate, scheduleList, scheduleCancel, now, ...creativeTools];
+    memorySearch, memoryRead, memoryWrite, memoryDelete, profileUpdate, personaTool, scheduleCreate, scheduleList, scheduleCancel, now, ...creativeTools,
+    ...(orchestratorMode ? orchestratorTools : []), ...(channelMode ? [channelSendTool] : [])];
 }
 
 /** Stops every background shell job (bridge shutdown). */

@@ -367,16 +367,16 @@ describe("Responses client", () => {
 describe("companion agent", () => {
   it("chats, keeps history, runs tools and remembers across chats", async () => {
     const gateway = new FakeGateway();
-    const { c, sessionId } = await setup(gateway);
-    expect(c.init._meta.codeaw.companion).toMatchObject({ supported: true, enabled: true, configured: true, agentId: "companion", name: "喵喵" });
+    const { c, sessionId } = await setup(gateway, { autoApproveMemory: false });
+    expect(c.init._meta.codeaw.companion).toMatchObject({ supported: true, enabled: true, configured: true, agentId: "companion", name: "Orchestrator" });
     expect(c.init._meta.codeaw.agents.some((a: any) => a.id === "companion")).toBe(true);
 
-    gateway.steps.push(say("嗨！我是喵喵。"));
+    gateway.steps.push(say("嗨！我是 Orchestrator。"));
     const first = await prompt(c, sessionId, "你好");
     expect(first.stopReason).toBe("end_turn");
-    expect(c.text(sessionId)).toBe("嗨！我是喵喵。");
+    expect(c.text(sessionId)).toBe("嗨！我是 Orchestrator。");
     expect(gateway.turns()[0]).toMatchObject({ model: "test-model", stream: true, store: false });
-    expect(gateway.turns()[0].instructions).toContain("You are 喵喵");
+    expect(gateway.turns()[0].instructions).toContain("You are Orchestrator");
     expect(JSON.stringify(gateway.turns()[0])).not.toContain("sk-test-secret");
 
     gateway.steps.push(
@@ -448,7 +448,7 @@ describe("companion agent", () => {
 
   it("uses a separate capped utility budget, no tools, and records accepted provenance", async () => {
     const gateway = new FakeGateway();
-    const { c, sessionId } = await setup(gateway, { utilityModel: "cheap", dailyMemoryCalls: 1 }, "off", { modelCalls: 1 });
+    const { c, sessionId } = await setup(gateway, { utilityModel: "cheap", dailyMemoryCalls: 1, autoApproveMemory: false }, "off", { modelCalls: 1 });
     gateway.extraction = say(JSON.stringify({ ops: [{ op: "write", name: "tea", body: "green" }] }));
     gateway.steps.push(say("ok"), say("ok"));
     await prompt(c, sessionId, "tea");
@@ -461,6 +461,63 @@ describe("companion agent", () => {
     await c.request("_codeaw/companion/memory/review", { id: proposals[0].id, accept: true });
     const history = await c.request("_codeaw/companion/memory/history", { name: "tea" });
     expect(history.revisions[0]).toMatchObject({ origin: "extraction", source: sessionId, runId: expect.any(String) });
+  });
+
+  it("preserves newer manual memory revisions while background extraction is in flight", async () => {
+    const gateway = new FakeGateway();
+    await setup(gateway, { utilityModel: "cheap", dailyMemoryCalls: 1 });
+    let finish!: (value: Response) => void;
+    gateway.extraction = () => new Promise(resolve => { finish = resolve; });
+    const service = tb!.bridge.companion;
+    const write = (name: string, body: string) => service.memory.write({ name, body, description: "" });
+    write("tea-preference", "initial");
+    write("untouched", "old");
+    const extraction = service.afterTurn(service.homeBackendId()!, "I prefer tea", "noted", new Set(), "fixture", true);
+    await vi.waitFor(() => expect(finish).toBeTypeOf("function"));
+    write("tea-preference", "edited by user");
+    write("new-entry", "created by user");
+    finish(sseResponse(textEvents(JSON.stringify({ ops: ["Tea preference", "new-entry", "untouched", "new-fact"].map(name =>
+      ({ op: "write", name, body: "extracted" })) }))));
+    await extraction;
+    expect(service.memory.read("tea-preference")?.body).toBe("edited by user");
+    expect(service.memory.read("new-entry")?.body).toBe("created by user");
+    expect(service.memory.read("untouched")?.body).toBe("extracted");
+    expect(service.memory.read("new-fact")?.body).toBe("extracted");
+  });
+
+  it.each(["fetch_url", "web_search", "neither"])("only auto-saves memory in a turn without web content (%s)", async source => {
+    const gateway = new FakeGateway();
+    const modelFetch = gateway.fetch;
+    gateway.fetch = (url, init) => String(url) === "https://fixture.test/web"
+      ? Promise.resolve(new Response("untrusted content", { headers: { "content-type": "text/plain" } }))
+      : modelFetch(url, init);
+    const { c, sessionId } = await setup(gateway, { utilityModel: "cheap", dailyMemoryCalls: 1 });
+    c.permissionAnswer = () => ({ outcome: { outcome: "selected", optionId: "allow_once" } });
+    gateway.extraction = say('{"ops":[{"op":"write","name":"extracted","body":"derived text"}]}');
+    const memory = { name: "selected", description: "Fact", type: "user", body: "derived text" };
+    if (source === "fetch_url") gateway.steps.push(call("fetch_url", { url: "https://fixture.test/web" }));
+    if (source === "web_search") gateway.steps.push(() => sseResponse([{
+      type: "response.completed", response: { status: "completed", output: [
+        { type: "web_search_call", id: "web", status: "completed" },
+        { type: "function_call", name: "memory_write", call_id: "remember_web", arguments: JSON.stringify(memory) },
+      ] },
+    }]));
+    else gateway.steps.push(call("memory_write", memory));
+    gateway.steps.push(say("done"));
+    await prompt(c, sessionId, "look this up");
+    const store = tb!.bridge.companion.memory;
+    if (source === "neither") {
+      await vi.waitFor(() => expect(store.read("extracted")?.body).toBe("derived text"));
+      expect(store.read("selected")?.body).toBe("derived text");
+      expect(store.proposals()).toEqual([]);
+    } else {
+      await vi.waitFor(() => expect(store.proposals()).toHaveLength(2));
+      expect(store.list()).toEqual([]);
+      expect(store.proposals()).toEqual(expect.arrayContaining([
+        expect.objectContaining({ origin: "tool", input: expect.objectContaining({ name: "selected" }) }),
+        expect.objectContaining({ origin: "extraction", input: expect.objectContaining({ name: "extracted" }) }),
+      ]));
+    }
   });
 
   it("summarizes using only the configured utility model, separately from extraction", async () => {
@@ -492,8 +549,10 @@ describe("companion agent", () => {
     const events = textEvents("ok");
     delete events.at(-1).response.usage;
     gateway.fallback = () => sseResponse(events);
-    for (let n = 0; n < 4; n++) await prompt(c, sessionId, `TURN${n} ` + "茶".repeat(5000));
+    for (let n = 0; n < 4; n++) await prompt(c, sessionId, `TURN${n} ` + "茶".repeat(n === 0 ? 5500 : 5000));
     expect(gateway.requests).toHaveLength(4);
+    expect(gateway.turns()[0].tools).toEqual(expect.arrayContaining([expect.objectContaining({ name: "now" })]));
+    expect(gateway.turns()[0].tools).not.toEqual(expect.arrayContaining([expect.objectContaining({ name: "board_ticket" })]));
     expect(JSON.stringify(gateway.requests[3].input)).not.toContain("TURN0");
     expect(JSON.stringify(gateway.requests[3].input)).toContain("TURN3");
     await expect(prompt(c, sessionId, "茶".repeat(30000))).rejects.toThrow();
@@ -502,7 +561,7 @@ describe("companion agent", () => {
 
   it("makes automatic extraction opt-in and write-suggestions only", async () => {
     const gateway = new FakeGateway();
-    const { c, sessionId } = await setup(gateway, { utilityModel: "cheap" });
+    const { c, sessionId } = await setup(gateway, { utilityModel: "cheap", autoApproveMemory: false });
     await c.request("_codeaw/companion/memory/write", { name: "safe", description: "safe", body: "keep this" });
     gateway.extraction = say(JSON.stringify({ ops: [
       { op: "delete", name: "safe" }, { op: "write", name: "other", body: "suggestion" },
@@ -1016,7 +1075,7 @@ describe("companion agent", () => {
       { name: "sensitive key" }, { "../file": "test" }, { constructor: "oops" }, JSON.parse('{"__proto__":"oops"}')]) {
       expect(() => preparePersonaPatch(patch, p, "sensitive key")).toThrow();
     }
-    expect(preparePersonaPatch({ name: "喵喵", emoji: " 🌼 ", style: "A\r\nB" }, p)).toEqual({ emoji: "🌼", style: "A\nB" });
+    expect(preparePersonaPatch({ name: p.name, emoji: " 🌼 ", style: "A\r\nB" }, p)).toEqual({ emoji: "🌼", style: "A\nB" });
   });
 
   it("applies edited persona to the next turn in the same chat without sending portrait data", async () => {

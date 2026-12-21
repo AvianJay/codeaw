@@ -21,12 +21,16 @@ import { imageEndpoint, isAnimation, isPortrait, portraitFile, withPortrait } fr
 import type { AnimationPlayback } from "./animation.js";
 import { ArtInbox, artTtl, skillSummaries, type ArtContext, type ArtDraft } from "./skills.js";
 import { McpHub } from "./mcp-client.js";
-import { MemoryStore, MEMORY_TYPES } from "./memory.js";
+import { MemoryStore, MEMORY_CONFIDENCE, MEMORY_TYPES } from "./memory.js";
+import { OrchestratorStore } from "./orchestrator.js";
+import { CompanionOrchestratorHost } from "./orchestrator-host.js";
 import { memoryExtractionPrompt } from "./prompt.js";
 import { TaskStore } from "./tasks.js";
 import { inWindow, Scheduler, type FireResult, type Schedule, type ScheduleInput } from "./scheduler.js";
 import { toolCatalog } from "./registry.js";
 import { builtinTools, companionPaths, localNow, stopAllJobs } from "./tools.js";
+import { ChannelManager, channelThread } from "./channels/manager.js";
+import type { ChannelStatus, InboundMessage } from "./channels/types.js";
 
 const log = logger("companion");
 const MODELS_TTL_MS = 10 * 60_000;
@@ -64,6 +68,10 @@ export interface CompanionInfo {
   supportsImageTool: boolean;
   imageModel?: string;
   mode: "full" | "ask";
+  orchestratorMode?: boolean;
+  autoApproveMemory?: boolean;
+  personaPreset?: CompanionConfig["personaPreset"];
+  channels: ChannelStatus[];
   persona: CompanionConfig["persona"];
   personaRevision: string;
   supportsPortraits: boolean;
@@ -110,6 +118,9 @@ export class CompanionService {
   private clientCache?: { key: string; client: ResponsesClient };
   private readonly stateFile: string;
   private creatingHome?: Promise<string>;
+  private orchestratorStore?: OrchestratorStore;
+  private workerHost?: CompanionOrchestratorHost;
+  readonly channels = new ChannelManager(message => this.channelReply(message));
 
   constructor(private loaded: LoadedConfig, readonly hostName = os.hostname(), fetchImpl?: typeof fetch) {
     this.fetchImpl = fetchImpl ?? fetch;
@@ -151,7 +162,7 @@ export class CompanionService {
   catalog() {
     const home = this.backend?.homeTools();
     const config = this.config;
-    const tools = toolCatalog(builtinTools(this.fetchImpl), home?.model ?? config.model,
+    const tools = toolCatalog(builtinTools(this.fetchImpl, config.orchestratorMode, !!this.channels.statuses().length), home?.model ?? config.model,
       this.enabled && !!config.apiKey, home?.observed, config.protocol === "responses");
     const images = tools.find(tool => tool.id === "native:image_create");
     if (images && !imageEndpoint(config)) Object.assign(images, { available: false, reason: "setup" });
@@ -159,6 +170,16 @@ export class CompanionService {
   }
 
   filePaths(cwd: string) { return companionPaths(this.loaded, cwd); }
+
+  get orchestrator(): OrchestratorStore {
+    return this.orchestratorStore ??= new OrchestratorStore(this.root);
+  }
+
+  get orchestratorHost(): CompanionOrchestratorHost {
+    return this.workerHost ??= new CompanionOrchestratorHost(this.orchestrator, {
+      client: () => this.client(), model: () => this.config.model, manager: () => this.manager,
+    });
+  }
 
   get config(): CompanionConfig {
     return this.credentials.resolve(this.loaded.config.companion ?? CompanionSchema.parse({}));
@@ -228,6 +249,26 @@ export class CompanionService {
     return this.creatingHome;
   }
 
+  private async channelReply(message: InboundMessage): Promise<string | undefined> {
+    const manager = this.manager;
+    if (!manager || !this.enabled || this.config.paused || !this.config.apiKey) return;
+    const file = path.join(this.root, "channel-sessions.json");
+    const key = channelThread(message);
+    let sessionId = readJson<Record<string, string>>(file, {})[key];
+    if (!sessionId || !manager.hasSession(sessionId)) {
+      const created = await manager.newSession(undefined, { cwd: "", mcpServers: [],
+        _meta: { codeaw: { agentId: COMPANION_AGENT_ID, projectless: true } } });
+      sessionId = created.sessionId;
+      writeFileAtomic(file, JSON.stringify({ ...readJson<Record<string, string>>(file, {}), [key]: sessionId }));
+    }
+    const sender = message.senderId.replace(/[\x00-\x1f\x7f\[\]]/g, "").slice(0, 120);
+    const turn = await manager.startBridgeTurn(sessionId, `[${message.kind} from ${sender}]\n${message.text}`,
+      { inboundChannel: message.kind }, { queueIfBusy: true });
+    const result = await turn.done;
+    const reply = (result._meta?.codeaw as { channelReply?: unknown } | undefined)?.channelReply;
+    return result.stopReason === "end_turn" && typeof reply === "string" ? reply : undefined;
+  }
+
   // ───────────────────────────── schedules ─────────────────────────────
 
   syncBuiltins(): void {
@@ -279,16 +320,17 @@ export class CompanionService {
     catch { return undefined; } // A damaged budget blocks extraction, not manual review.
   }
 
-  async afterTurn(backendId: string, userText: string, answer: string, written: Set<string>, runId: string): Promise<void> {
+  async afterTurn(backendId: string, userText: string, answer: string, written: Set<string>, runId: string, paired = false): Promise<void> {
     const model = this.config.utilityModel?.trim();
     if (this.config.paused || !userText.trim() || !model || !this.config.dailyMemoryCalls) return;
     const sessionId = extId(COMPANION_AGENT_ID, backendId);
     try {
-      if (this.memory.proposals().length >= 32) return;
+      if (!(paired && this.config.autoApproveMemory) && this.memory.proposals().length >= 32) return;
       const instructions = memoryExtractionPrompt(this.memory.relevant(userText, sessionId, 6), localNow());
       const input = [{ type: "message" as const, role: "user" as const,
         content: `User:\n${userText.slice(0, 3000)}\n\nAssistant:\n${answer.slice(0, 3000)}\n\nAlready proposed: ${[...written].join(", ").slice(0, 512) || "none"}` }];
       if (estimateTokens(input) + estimateTokens(instructions) > 12000) return;
+      const unchanged = this.memory.revisionSnapshot();
       const report = this.memoryBudget.reserve(today(), this.config.dailyMemoryCalls);
       if (!report) return;
       const result = await this.client().stream({ model, instructions, input, effort: "low", noRetry: true,
@@ -302,9 +344,16 @@ export class CompanionService {
       if (!Array.isArray(ops)) return;
       for (const op of ops.slice(0, 6)) {
         if (op?.op !== "write" || typeof op.name !== "string" || typeof op.body !== "string" || written.has(op.name)) continue;
-        this.memory.propose({ op: "write", input: { name: op.name, description: String(op.description ?? ""),
+        const input = { name: op.name, description: String(op.description ?? ""),
           type: MEMORY_TYPES.includes(op.type) ? op.type : "user", body: op.body,
-          when: typeof op.when === "string" && op.when ? op.when : undefined } }, sessionId, "extraction", runId);
+          when: typeof op.when === "string" && op.when ? op.when : undefined,
+          confidence: MEMORY_CONFIDENCE.find(level => level === op.confidence),
+          topic: typeof op.topic === "string" ? op.topic : undefined,
+        };
+        if (!unchanged(input)) continue;
+        if (paired && this.config.autoApproveMemory) {
+          this.memory.writeDirect({ ...input, source: sessionId }, { origin: "extraction", source: sessionId, runId });
+        } else this.memory.propose({ op: "write", input }, sessionId, "extraction", runId);
       }
     } catch {
       log.warn("Memory suggestion pass failed; no retry");
@@ -351,6 +400,8 @@ export class CompanionService {
       enabled: !!this.loaded.config.companion?.enabled, configured: !!c.apiKey, agentId: COMPANION_AGENT_ID, homeSessionId: this.homeSessionId(),
       provider: c.provider,
       paused: c.paused, protocol: c.protocol, baseUrl: c.baseUrl, model: c.model, effort: c.effort, fast: c.fast, ...(c.utilityModel ? { utilityModel: c.utilityModel } : {}), mode: c.mode,
+      orchestratorMode: c.orchestratorMode, autoApproveMemory: c.autoApproveMemory, personaPreset: c.personaPreset,
+      channels: this.channels.statuses(),
       supportsImageTool: true, ...(c.imageModel && { imageModel: c.imageModel }),
       supportsPortraits: true, supportsAnimations: true,
       ...(isAnimation(c.persona.petId) && c.animationFrameMs && {
@@ -427,7 +478,7 @@ export class CompanionService {
   }
 
   private applySettings(patch: Record<string, any>, playback?: AnimationPlayback | null): CompanionInfo {
-    const allowed = ["enabled", "provider", "protocol", "paused", "baseUrl", "apiKey", "model", "effort", "fast", "utilityModel", "imageModel", "mode", "persona", "briefing", "checkins", "quietHours", "importClaudeMcp", "disabledMcpServers"];
+    const allowed = ["enabled", "provider", "protocol", "paused", "baseUrl", "apiKey", "model", "effort", "fast", "utilityModel", "imageModel", "mode", "persona", "briefing", "checkins", "quietHours", "importClaudeMcp", "disabledMcpServers", "orchestratorMode", "autoApproveMemory", "personaPreset"];
     const previousPersona = personaRevision(this.config.persona);
     const original = fs.readFileSync(this.loaded.file, "utf8");
     const doc = YAML.parseDocument(original);
@@ -496,7 +547,7 @@ export class CompanionService {
     if (this.loaded.config.companion?.enabled) {
       this.registry?.ensure(COMPANION_AGENT_ID, (handlers) => this.createBackend(COMPANION_AGENT_ID, handlers));
       this.start();
-    } else { this.scheduler.stop(); this.tasks.stop(); }
+    } else { this.scheduler.stop(); this.tasks.stop(); this.channels.stop(); }
     this.syncBuiltins();
     return this.info();
   }
@@ -535,8 +586,10 @@ export class CompanionService {
 
   start(): void {
     fs.mkdirSync(this.root, { recursive: true });
+    if (this.config.orchestratorMode) void this.orchestratorHost;
     this.syncBuiltins();
-    if (this.config.paused) { this.scheduler.stop(); this.tasks.stop(); return; }
+    if (this.config.paused) { this.scheduler.stop(); this.tasks.stop(); this.channels.stop(); return; }
+    this.channels.start(this.config.channels);
     this.scheduler.start();
     this.tasks.start();
   }
@@ -547,7 +600,9 @@ export class CompanionService {
   async stop(): Promise<void> {
     this.scheduler.stop();
     this.tasks.stop();
+    this.channels.stop();
     stopAllJobs();
+    await this.workerHost?.stop();
     await this.hub.closeAll();
   }
 

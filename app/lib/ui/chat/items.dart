@@ -36,7 +36,8 @@ typedef ChatTimelineLayout = ({List<TimelineItem> items, Map<MessageItem, List<C
 /// Place scoped file cards without rewriting the persisted timeline. Codex/GPT
 /// thoughts are shown by their turn summary, except in histories without one.
 ChatTimelineLayout chatTimelineLayout(SessionController controller, {ExecutionView? mode}) {
-  mode ??= controller.agentId == 'companion' ? ExecutionView.summary : ExecutionView.detailed;
+  mode ??= ExecutionView.detailed;
+  final companion = controller.agentId == 'companion';
   final timeline = controller.timeline;
   final roots = timeline.rootItems;
   final hidden = <TimelineItem>{};
@@ -75,16 +76,22 @@ ChatTimelineLayout chatTimelineLayout(SessionController controller, {ExecutionVi
       if (cards.isNotEmpty) files[entry.value.last] = cards.values.toList();
     }
   }
-  final minimal = mode == ExecutionView.minimal;
-  if (controller.agentId == 'companion') {
-    // Older snapshots kept the footer after removing the silent wake-up.
-    hidden.addAll(roots.whereType<TurnSummaryItem>().where((t) => t.messages.isEmpty));
-  }
+  final minimal = companion || mode == ExecutionView.minimal;
   if (minimal) {
     hidden.addAll(roots.whereType<MessageItem>().where((m) => m.role == MessageRole.thought));
     hidden.addAll(roots.whereType<TurnSummaryItem>());
   }
   final visible = roots.where((i) => !hidden.contains(i) && !(i is MessageItem && i.removed)).toList();
+  if (companion) {
+    return (
+      items: [
+        for (final item in visible)
+          if (item is ToolItem) ..._companionAttachments(item)
+          else if (item is! PermissionItem || !controller.pending.containsKey(item.requestId)) item,
+      ],
+      files: files,
+    );
+  }
   if (mode == ExecutionView.detailed) return (items: visible, files: files);
   final folded = <TimelineItem>[];
   for (var i = 0; i < visible.length;) {
@@ -103,6 +110,19 @@ ChatTimelineLayout chatTimelineLayout(SessionController controller, {ExecutionVi
     }
   }
   return (items: folded, files: files);
+}
+
+Iterable<_CompanionAttachment> _companionAttachments(ToolItem tool) sync* {
+  for (final (index, part) in (tool.content ?? const <Map<String, dynamic>>[]).indexed) {
+    if (part case {'type': 'content', 'content': final Map<String, dynamic> block} when block['type'] == 'image') {
+      yield _CompanionAttachment('attachment:${tool.key}:$index', block);
+    }
+  }
+}
+
+class _CompanionAttachment extends TimelineItem {
+  _CompanionAttachment(super.key, this.block);
+  final Map<String, dynamic> block;
 }
 
 /// Do not collapse ambiguous actions, failed commands, diffs, or policy warnings.
@@ -154,6 +174,10 @@ class TimelineItemView extends StatelessWidget {
             : m.role == MessageRole.thought
                 ? ThoughtView(m, markdown: controller.thoughtSummary)
                 : AgentMessageView(m, streaming: isLast && controller.running, controller: controller, files: files),
+        _CompanionAttachment a => Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+          child: Align(alignment: Alignment.centerLeft, child: BlockImage(a.block)),
+        ),
         _ReadGroup g => ExpansionTile(
           key: PageStorageKey(g.key),
           dense: true,
@@ -938,7 +962,10 @@ class PermissionCard extends StatelessWidget {
           Row(children: [
             Icon(icon, size: 18, color: color),
             const SizedBox(width: 8),
-            Expanded(child: Text(p.displayTitle, maxLines: 3, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w500))),
+            Expanded(child: Text(
+              controller.agentId == 'companion' ? companionPermissionTitle(p.toolCall ?? const {}) : p.displayTitle,
+              maxLines: 3, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
+            )),
           ]),
           const SizedBox(height: 4),
           Padding(

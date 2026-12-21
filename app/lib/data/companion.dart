@@ -4,6 +4,10 @@ import 'package:flutter/foundation.dart';
 
 import 'bridge_client.dart';
 
+const defaultCompanionName = 'Orchestrator';
+
+String? _companionName(Object? value) => value is String && value.trim().isNotEmpty ? value : null;
+
 /// What `initialize` says about the bridge's built-in companion.
 class CompanionBrief {
   const CompanionBrief({
@@ -28,7 +32,7 @@ class CompanionBrief {
       enabled: json['enabled'] == true,
       configured: json['configured'] == true,
       agentId: json['agentId'] as String? ?? 'companion',
-      name: json['name'] as String? ?? '喵喵',
+      name: _companionName(json['name']) ?? defaultCompanionName,
       petId: json['petId'] as String?,
       homeSessionId: json['homeSessionId'] as String?,
     );
@@ -65,7 +69,8 @@ class CompanionInfo {
   String? get imageModel => json['imageModel'] as String?;
   bool get supportsImageTool => json['supportsImageTool'] == true;
   Map<String, dynamic> get persona => (json['persona'] as Map?)?.cast<String, dynamic>() ?? const {};
-  String get name => persona['name'] as String? ?? '喵喵';
+  String? get configuredName => _companionName(persona['name']) ?? _companionName(json['name']);
+  String get name => configuredName ?? defaultCompanionName;
   String get personality => persona['personality'] as String? ?? '';
   String? get personaRevision => json['personaRevision'] as String?;
   String get language => persona['language'] as String? ?? '繁體中文';
@@ -80,6 +85,13 @@ class CompanionInfo {
       .map((e) => (name: '${e['name']}', source: '${e['source'] ?? ''}'))
       .toList();
   bool get supportsAnimations => json['supportsAnimations'] == true;
+  bool get supportsChannels => json['channels'] is List;
+  List<CompanionChannel> get channels => [
+    for (final channel in json['channels'] is List ? json['channels'] as List : const [])
+      if (channel case {'kind': final String kind, 'state': final String state}
+          when const {'telegram', 'discord', 'imessage'}.contains(kind))
+        (kind: kind, state: state, inbound: channel['inbound'] == true, reactions: channel['reactions'] == true),
+  ];
   bool get animationPlayOnIdle => json['animationPlayOnIdle'] == true;
   int get animationFrameMs {
     final value = json['animationFrameMs'];
@@ -113,6 +125,7 @@ class CompanionInfo {
 
 typedef ArtDraft = ({String id, bool animated, String prompt, String action, String target});
 typedef CompanionSkill = ({String id, String title, String description});
+typedef CompanionChannel = ({String kind, String state, bool inbound, bool reactions});
 
 class CompanionMemory {
   CompanionMemory(this.json);
