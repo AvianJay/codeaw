@@ -207,7 +207,7 @@ class PermissionPreview extends StatelessWidget {
               ],
               if (companion)
                 SelectableText(_permissionText({
-                  if (input is Map) ...input else if (input != null) '輸入': input,
+                  if (input is Map) ...input else '輸入': ?input,
                   if (tool['locations'] != null) '位置': tool['locations'],
                   if (tool['content'] != null) '內容': tool['content'],
                   if (input == null) '摘要': ?detail,

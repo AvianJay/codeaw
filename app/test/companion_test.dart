@@ -209,6 +209,7 @@ void main() {
         expect(find.textContaining('I checked the notes.', findRichText: true), findsOneWidget);
       }
       await tester.pumpWidget(const SizedBox());
+      await c.persist();
     });
   }
 
@@ -245,6 +246,7 @@ void main() {
     expect(find.textContaining('項工具'), findsNothing);
     expect(find.textContaining('internal_output', findRichText: true), findsNothing);
     await tester.pumpWidget(const SizedBox());
+    await c.persist();
   });
 
   for (final platform in [TargetPlatform.iOS, TargetPlatform.android]) {
