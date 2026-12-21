@@ -13,6 +13,7 @@ class LocalNotifier {
       : _plugin = plugin ?? FlutterLocalNotificationsPlugin();
 
   final void Function(String sessionId) onOpenSession;
+  void Function(String bridgeId, String sessionId)? onOpenBridgeSession;
   final FlutterLocalNotificationsPlugin _plugin;
   final _lastState = <String, String>{};
   bool _ready = false;
@@ -63,7 +64,13 @@ class LocalNotifier {
   }
 
   void _open(String id) {
-    onOpenSession(id);
+    final owner = RegExp(r'^(b_[0-9a-f]{32})/').firstMatch(id);
+    if (owner != null) {
+      onOpenBridgeSession?.call(owner[1]!, id.substring(owner.end));
+    } else {
+      // Notifications delivered before the bridgeId upgrade.
+      onOpenSession(id);
+    }
     if (defaultTargetPlatform == TargetPlatform.windows || defaultTargetPlatform == TargetPlatform.macOS) {
       unawaited(const MethodChannel('tw.codeaw/desktop').invokeMethod<void>('activate').catchError((_) {}));
     }
@@ -129,16 +136,20 @@ class LocalNotifier {
     _lastState.clear();
   }
 
-  Future<void> _show(String sessionId, String title, String body, {String slot = ''}) => _plugin.show(
-    id: '$sessionId$slot'.hashCode & 0x7fffffff,
-    title: title,
-    body: body,
-    notificationDetails: const NotificationDetails(
-      android: _channel, iOS: DarwinNotificationDetails(), macOS: DarwinNotificationDetails(),
-      linux: LinuxNotificationDetails(), windows: WindowsNotificationDetails(),
-    ),
-    payload: sessionId,
-  ).catchError((_) { _ready = false; });
+  Future<void> _show(String sessionId, String title, String body, {String slot = ''}) {
+    final host = _client?.host;
+    final payload = host?.bridgeId == null ? sessionId : '${host!.bridgeId}/$sessionId';
+    return _plugin.show(
+      id: '$payload$slot'.hashCode & 0x7fffffff,
+      title: host?.bridgeId == null ? title : '${host!.name} · $title',
+      body: body,
+      notificationDetails: const NotificationDetails(
+        android: _channel, iOS: DarwinNotificationDetails(), macOS: DarwinNotificationDetails(),
+        linux: LinuxNotificationDetails(), windows: WindowsNotificationDetails(),
+      ),
+      payload: payload,
+    ).catchError((_) { _ready = false; });
+  }
 
   void dispose() => unwatch();
 }

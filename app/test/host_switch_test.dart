@@ -129,6 +129,22 @@ void main() {
 
   setUp(() => FlutterSecureStorage.setMockInitialValues({}));
 
+  test('notification taps resolve only on their saved originating bridge', () async {
+    final opened = <String>[];
+    final state = AppState(HostStore(), openSession: opened.add, createClient: _Client.new);
+    addTearDown(state.dispose);
+    final first = _host('first').withUrls(['ws://first/acp'], bridgeId: 'first');
+    await state.setHost(first);
+    await state.setHost(_host('second').withUrls(['ws://second/acp'], bridgeId: 'second'));
+    await state.openBridgeSession('first', 'fake:one');
+    expect(state.host, first);
+    expect(opened, ['fake:one']);
+    await state.forget();
+    await state.openBridgeSession('first', 'fake:one');
+    expect(state.host?.bridgeId, 'second');
+    expect(opened, ['fake:one']);
+  });
+
   test(
     'existing single-computer pairing loads and survives adding a second computer',
     () async {

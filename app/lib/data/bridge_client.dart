@@ -128,6 +128,7 @@ class BridgeClient extends ChangeNotifier {
   String? activeUrl;
   List<AgentInfo> agents = const [];
   String? bridgeHost;
+  bool supportsSubbridges = false;
   bool supportsProjectless = false;
   bool supportsInbox = false;
   bool supportsRunActivity = false;
@@ -316,6 +317,15 @@ class BridgeClient extends ChangeNotifier {
           return null;
         }
         final meta = (init['_meta'] as Map?)?['codeaw'] as Map?;
+        final bridgeId = meta?['bridgeId'] as String?;
+        supportsSubbridges = bridgeId != null && bridgeId.isNotEmpty;
+        if ((supportsSubbridges || host.importedFrom != null) &&
+            host.bridgeId != null && host.bridgeId != bridgeId) {
+          throw RpcError(-32000, 'Bridge 識別碼不符，請確認網址及配對');
+        }
+        if (supportsSubbridges && host.bridgeId == null) {
+          host = host.withUrls(host.urls, bridgeId: bridgeId);
+        }
         agents = ((meta?['agents'] as List?) ?? const [])
             .whereType<Map<String, dynamic>>()
             .map(AgentInfo.fromJson)

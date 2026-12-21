@@ -119,6 +119,8 @@ class _TerminalPageState extends State<TerminalPage> {
 
   Widget _buildPage(BuildContext context) {
     final c = _shell;
+    final state = AppScope.of(context);
+    final owner = state.showBridgeOwner ? state.bridgeLabel(_client.host) : null;
     final compact = c != null &&
         MediaQuery.sizeOf(context).height - MediaQuery.viewInsetsOf(context).bottom < 260;
     return Scaffold(
@@ -126,7 +128,8 @@ class _TerminalPageState extends State<TerminalPage> {
         title: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Text('終端機'),
+            Text(owner == null ? '終端機' : '終端機 · $owner',
+              maxLines: 1, overflow: TextOverflow.ellipsis),
             Text(
               c == null ? '選擇電腦上的工作目錄' : c.cwd,
               maxLines: 1,
@@ -179,6 +182,8 @@ class _TerminalPageState extends State<TerminalPage> {
       body: Column(
         children: [
           if (compact) SizedBox(height: MediaQuery.paddingOf(context).top),
+          if (compact && owner != null)
+            Text(owner, maxLines: 1, overflow: TextOverflow.ellipsis),
           const ConnectionBanner(),
           if (!compact && _hub.controllers.isNotEmpty) _tabs(context),
           if (_hub.error != null)

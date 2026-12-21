@@ -18,6 +18,7 @@ import 'ui/files/files_page.dart';
 import 'ui/files/git_page.dart';
 import 'ui/pair/pair_page.dart';
 import 'ui/settings/settings_page.dart';
+import 'ui/settings/subbridges_page.dart';
 import 'ui/settings/update_page.dart';
 import 'ui/settings/update_prompt.dart';
 import 'ui/terminal/terminal_page.dart';
@@ -113,6 +114,7 @@ GoRouter createAppRouter(
           builder: (_, s) => CompanionManagePage(key: ValueKey(s.uri.toString()), tab: s.uri.queryParameters['tab'], schedule: s.uri.queryParameters['schedule']),
         ),
         GoRoute(path: '/settings', builder: (_, _) => const SettingsPage()),
+        GoRoute(path: '/subbridges', builder: (_, _) => const SubbridgesPage()),
         GoRoute(path: '/runs', builder: (_, s) => RunActivityPage(key: ValueKey(s.uri.toString()),
           session: s.uri.queryParameters['session'], runId: s.uri.queryParameters['run'], promptId: s.uri.queryParameters['prompt'])),
         GoRoute(path: '/usage', builder: (_, _) => const CpaUsagePage()),
@@ -170,6 +172,7 @@ class _CodeawAppState extends State<CodeawApp> {
     widget.state.liveActivity.foreground = foreground;
     _foreground = foreground;
     widget.state.client?.setForeground(foreground, activeSessionId: _viewing);
+    widget.state.subbridges?.foreground(foreground);
     if (foreground) unawaited(widget.state.liveActivity.refresh());
     if (!foreground) unawaited(widget.state.hub?.persist() ?? Future.value());
     if (!foreground) {
@@ -193,12 +196,13 @@ class _CodeawAppState extends State<CodeawApp> {
     widget.state.notifier.viewingInbox = uri?.path == '/';
     widget.state.androidLiveActivity.viewing = viewing;
     if (viewing == _viewing && identical(_presenceClient, widget.state.client)) return;
-    _presenceClient = widget.state.client;
     // The bridge skips an agent's notification for the chat that is on screen.
-    if (viewing != null && viewing == _noticeSession) {
+    if (!identical(_presenceClient, widget.state.client) ||
+        (viewing != null && viewing == _noticeSession)) {
       _notice?.close();
       _notice = null;
     }
+    _presenceClient = widget.state.client;
     _viewing = viewing;
     widget.state.client?.setForeground(_foreground, activeSessionId: viewing);
   }
@@ -206,6 +210,7 @@ class _CodeawAppState extends State<CodeawApp> {
   /// An agent's `notify` while the app is open on another screen.
   void _showNotice(String sessionId, String title, String body) {
     _notice?.close();
+    final source = widget.state.client;
     _noticeSession = sessionId;
     final notice = _notice = _messenger.currentState?.showSnackBar(
       SnackBar(
@@ -222,7 +227,11 @@ class _CodeawAppState extends State<CodeawApp> {
         ),
         action: SnackBarAction(
           label: '查看',
-          onPressed: () => widget.router.go(widget.state.routeForSession(sessionId)),
+          onPressed: () {
+            if (identical(source, widget.state.client)) {
+              widget.router.go(widget.state.routeForSession(sessionId));
+            }
+          },
         ),
       ),
     );

@@ -151,7 +151,7 @@ class _SessionsPageState extends State<SessionsPage> {
                   tileColor: scheme.surfaceContainer,
                   leading: Icon(Icons.computer_rounded, color: scheme.primary),
                   title: Text(
-                    client.bridgeHost ?? state.host?.name ?? '電腦',
+                    state.activeBridgeLabel ?? '電腦',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: const TextStyle(
@@ -461,7 +461,7 @@ class _SessionsPageState extends State<SessionsPage> {
                     const SizedBox(width: 6),
                     Flexible(
                       child: Text(
-                        '${client.bridgeHost ?? state.host?.name ?? ''} · ${client.status == ConnStatus.online
+                        '${state.activeBridgeLabel ?? ''} · ${client.status == ConnStatus.online
                             ? '已連線'
                             : client.status == ConnStatus.connecting
                             ? '連線中'

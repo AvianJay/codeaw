@@ -8,7 +8,7 @@ import 'data_saver.dart';
 
 /// A paired bridge: where to reach it and the device token it issued.
 class HostConfig {
-  HostConfig({required this.name, required this.urls, required this.token, required this.deviceId, required this.deviceName});
+  HostConfig({required this.name, required this.urls, required this.token, required this.deviceId, required this.deviceName, this.bridgeId, this.importedFrom});
 
   final String name;
 
@@ -17,8 +17,15 @@ class HostConfig {
   final String token;
   final String deviceId;
   final String deviceName;
+  final String? bridgeId;
 
-  Map<String, Object?> toJson() => {'name': name, 'urls': urls, 'token': token, 'deviceId': deviceId, 'deviceName': deviceName};
+  /// The locally paired bridge which authorized this credential, if any.
+  final String? importedFrom;
+
+  Map<String, Object?> toJson() => {
+    'name': name, 'urls': urls, 'token': token, 'deviceId': deviceId, 'deviceName': deviceName,
+    'bridgeId': ?bridgeId, 'importedFrom': ?importedFrom,
+  };
 
   factory HostConfig.fromJson(Map<String, dynamic> j) => HostConfig(
         name: j['name'] as String? ?? 'bridge',
@@ -26,12 +33,18 @@ class HostConfig {
         token: j['token'] as String,
         deviceId: j['deviceId'] as String? ?? '',
         deviceName: j['deviceName'] as String? ?? '',
+        bridgeId: j['bridgeId'] as String?,
+        importedFrom: j['importedFrom'] as String?,
       );
 
-  HostConfig withUrls(List<String> urls) => HostConfig(name: name, urls: urls, token: token, deviceId: deviceId, deviceName: deviceName);
+  HostConfig withUrls(List<String> urls, {String? bridgeId}) => HostConfig(
+    name: name, urls: urls, token: token, deviceId: deviceId, deviceName: deviceName,
+    bridgeId: bridgeId ?? this.bridgeId, importedFrom: importedFrom,
+  );
 
-  /// Pairing again issues a new device ID, so match computers by their endpoints.
+  /// Old clients and bridges can only identify a computer by its endpoints.
   bool sameComputer(HostConfig other) {
+    if (bridgeId != null && other.bridgeId != null) return bridgeId == other.bridgeId;
     final origins = urls.map((url) => httpBase(url).origin).toSet();
     return other.urls.any((url) => origins.contains(httpBase(url).origin));
   }
@@ -57,11 +70,13 @@ String bridgeWebSocketUrl(String input, {bool secure = false}) {
 
 /// All saved pairings and the computer selected for the next app launch.
 class HostLibrary {
-  HostLibrary({List<HostConfig> hosts = const [], this.activeIndex = 0})
-    : hosts = List.unmodifiable(hosts);
+  HostLibrary({List<HostConfig> hosts = const [], this.activeIndex = 0, Set<String> hidden = const {}})
+    : hosts = List.unmodifiable(hosts), hidden = Set.unmodifiable(hidden);
 
   final List<HostConfig> hosts;
   final int activeIndex;
+  /// Explicitly forgotten hosts must not be re-added by the next refresh.
+  final Set<String> hidden;
 
   HostConfig? get activeHost => hosts.isEmpty
       ? null
@@ -70,6 +85,7 @@ class HostLibrary {
   Map<String, Object?> toJson() => {
     'hosts': hosts.map((host) => host.toJson()).toList(),
     'activeIndex': activeIndex,
+    if (hidden.isNotEmpty) 'hidden': hidden.toList(),
   };
 
   factory HostLibrary.fromJson(Map<String, dynamic> json) {
@@ -82,7 +98,50 @@ class HostLibrary {
           .map((host) => HostConfig.fromJson(host as Map<String, dynamic>))
           .toList(),
       activeIndex: json['activeIndex'] as int? ?? 0,
+      hidden: (json['hidden'] as List? ?? const []).whereType<String>().toSet(),
     );
+  }
+
+  HostLibrary select(HostConfig host) {
+    final prior = hosts.where(host.sameComputer).firstOrNull;
+    final replacing = prior != null && prior.token != host.token && prior.bridgeId != null;
+    final next = [
+      for (final item in hosts)
+        if (!replacing || item.importedFrom != prior.bridgeId)
+          if (identical(item, prior)) host else item,
+      if (prior == null) host,
+    ];
+    return HostLibrary(hosts: next, activeIndex: next.indexOf(host), hidden: {...hidden}..remove(host.bridgeId));
+  }
+
+  HostLibrary forgetCurrent() {
+    final current = activeHost;
+    if (current == null) return this;
+    return HostLibrary(
+      hosts: [
+        for (final item in hosts)
+          if (item != current && (current.bridgeId == null || item.importedFrom != current.bridgeId)) item,
+      ],
+      hidden: {...hidden, ?current.bridgeId},
+    );
+  }
+
+  /// A refresh may update only the grants owned by this source. An unreachable
+  /// peer remains authorized even though it could not issue a fresh grant.
+  HostLibrary reconcile(String source, Set<String> authorized, Map<String, HostConfig> grants) {
+    if (activeHost?.bridgeId != source || activeHost?.importedFrom != null) return this;
+    final next = <HostConfig>[];
+    for (final host in hosts) {
+      if (host.importedFrom != source) {
+        next.add(host);
+      } else if (authorized.contains(host.bridgeId)) {
+        next.add(grants[host.bridgeId] ?? host);
+      }
+    }
+    for (final grant in grants.values) {
+      if (!hidden.contains(grant.bridgeId) && !next.any(grant.sameComputer)) next.add(grant);
+    }
+    return HostLibrary(hosts: next, activeIndex: next.indexOf(activeHost!), hidden: hidden);
   }
 }
 
@@ -118,6 +177,9 @@ class HostStore {
 
   Future<HostLibrary> load() async {
     try {
+      // A connection may have just installed or revoked a grant. Never
+      // restore a pre-refresh snapshot while its replacement is in flight.
+      await _pendingWrite;
       final raw = await _storage.read(key: _key);
       if (raw == null) return HostLibrary();
       return HostLibrary.fromJson(jsonDecode(raw) as Map<String, dynamic>);
@@ -197,7 +259,8 @@ Future<HostConfig> pairWithBridge(PairingLink link, String deviceName, {HostConf
     for (final url in link.urls) {
       final uri = HostConfig.httpBase(url).replace(path: '/api/pair');
       try {
-        if (existingHost != null && existingHost.urls.any((saved) => HostConfig.httpBase(saved).origin == uri.origin)) {
+        if (existingHost != null && existingHost.importedFrom == null &&
+            existingHost.urls.any((saved) => HostConfig.httpBase(saved).origin == uri.origin)) {
           try {
             final check = await client.get(uri.replace(path: '/api/device'), headers: {'Authorization': 'Bearer ${existingHost.token}'})
                 .timeout(const Duration(seconds: 4));
@@ -223,6 +286,7 @@ Future<HostConfig> pairWithBridge(PairingLink link, String deviceName, {HostConf
           token: json['token'] as String,
           deviceId: json['deviceId'] as String? ?? '',
           deviceName: deviceName,
+          bridgeId: bridge['bridgeId'] as String?,
         );
       } on PairingException {
         rethrow;

@@ -260,6 +260,14 @@ class _SettingsPageState extends State<SettingsPage> {
                         title: Text('這台裝置：${host.deviceName}'),
                         subtitle: Text('裝置 ID ${host.deviceId}'),
                       ),
+                      if (client.supportsSubbridges || host.bridgeId != null)
+                        ListTile(
+                          leading: const Icon(Icons.hub_outlined),
+                          title: const Text('Subbridge'),
+                          subtitle: const Text('管理遠端電腦、裝置授權與代理委派'),
+                          trailing: const Icon(Icons.chevron_right_rounded),
+                          onTap: () => context.push('/subbridges'),
+                        ),
                     ]),
                     if (client.agents.isNotEmpty) ...[
                       const _Section('Agents'),
@@ -517,7 +525,9 @@ class _SettingsPageState extends State<SettingsPage> {
                             builder: (ctx) => AlertDialog(
                               title: const Text('取消配對？'),
                               content: Text(
-                                '這台裝置會忘記「${host.name}」的連線資訊，之後需要重新配對。其他電腦的配對會保留。',
+                                host.importedFrom != null
+                                    ? '這台裝置會忘記「${host.name}」。可在管理電腦的 Subbridge 頁面恢復連線。'
+                                    : '這台裝置會忘記「${host.name}」和從它同步的 Subbridge。其他獨立配對會保留。',
                               ),
                               actions: [
                                 TextButton(
