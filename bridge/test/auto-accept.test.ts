@@ -302,7 +302,57 @@ describe("bridge-side auto-accept end-to-end", () => {
     expect(cleared).toEqual({ sessionId: s2.sessionId, mode: null, effective: "tools" });
   });
 
-  it("never auto-approves Codeaw MCP confirmation prompts even when autoAccept is all", async () => {
+  it("uses the source ACP chat's all mode for allowed folders and advertised settings, not forms", async () => {
+    const tb = await startTestBridge({ mcpHttp: true, mcp: { conversations: true }, autoAccept: { default: "all" } });
+    bridges.push(tb);
+    const c = await connect(tb);
+    const source = (await newFakeSession(c, tb.home)).sessionId;
+    const cwd = path.join(tb.home, "another project");
+    fs.mkdirSync(cwd);
+    const target = (await newFakeSession(c, cwd, { autoAccept: "off" })).sessionId;
+    c.permissionAnswer = () => ({ outcome: { outcome: "selected", optionId: "reject" } });
+    const send = (name: string, args: object) => c.request("session/prompt", promptText(source, `mcp ${name} ${JSON.stringify(args)}`));
+    await send("list_conversations", { cwd: path.dirname(tb.home) });
+    expect(c.text(source)).toContain("outside the allowed workspaces");
+    await send("list_conversations", { cwd: tb.loaded.dataDir });
+    expect(c.text(source)).toContain("not Codeaw's own data");
+    await send("list_conversations", { cwd });
+    expect(c.text(source)).toContain(target);
+    await send("create_conversation", { cwd }); // grant is reused
+    await send("set_conversation_setting", { sessionId: target, configId: "mode", value: "not-advertised" });
+    expect(c.text(source)).toContain("Choose an advertised setting");
+    await send("set_conversation_setting", { sessionId: target, configId: "mode", value: "code" });
+    expect(tb.bridge.manager.mcpGetSettings(source, target).configOptions).toContainEqual(expect.objectContaining({ id: "mode", currentValue: "code" }));
+    expect(c.received.filter(r => r.method === "session/request_permission")).toHaveLength(0);
+    expect(c.events(source, "permission_request")).toHaveLength(2);
+    expect(c.events(source, "permission_resolved").map(p => p.event)).toEqual(Array(2).fill(
+      expect.objectContaining({ by: "Bridge 自動接受", outcome: { outcome: "selected", optionId: "confirm" } })));
+    c.elicitationAnswer = () => ({ action: "accept", content: { answer: "manual" } });
+    await send("ask_user", { question: "Which?" });
+    expect(c.text(source)).toContain('"answer":"manual"');
+  });
+
+  it("keeps folder and setting confirmations in tools mode and withdraws them on upgrade to all", async () => {
+    const tb = await startTestBridge({ mcpHttp: true, mcp: { conversations: true }, autoAccept: { default: "all" } });
+    bridges.push(tb);
+    const c = await connect(tb);
+    const sessionId = (await newFakeSession(c, tb.home, { autoAccept: "tools" })).sessionId;
+    const cwd = path.join(tb.home, "fresh");
+    fs.mkdirSync(cwd);
+    const prompts = [`mcp create_conversation ${JSON.stringify({ cwd })}`, 'mcp set_conversation_setting {"configId":"mode","value":"code"}'];
+    for (const [index, prompt] of prompts.entries()) {
+      await c.request("_codeaw/session/auto_accept", { sessionId, mode: "tools" });
+      const turn = c.request("session/prompt", promptText(sessionId, prompt));
+      await c.waitFor(() => c.permissionSignals.length === index + 1);
+      await c.request("_codeaw/session/auto_accept", { sessionId, mode: "all" });
+      await turn;
+      expect(c.permissionSignals.at(-1)?.aborted).toBe(true);
+      expect(c.events(sessionId, "permission_resolved").at(-1).event.by).toBe("Bridge 自動接受");
+    }
+    expect(c.text(sessionId).match(/tool-ok:/g)).toHaveLength(2);
+  });
+
+  it("still requires a human to grant delegated approvals even when autoAccept is all", async () => {
     const tb = await startTestBridge({ mcp: { enabled: true, conversations: true }, autoAccept: { default: "all" } });
     bridges.push(tb);
     const c = await connect(tb, "phone");

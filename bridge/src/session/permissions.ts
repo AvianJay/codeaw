@@ -4,6 +4,8 @@ import { codeawMeta, withCodeawMeta, type CodeawEvent } from "./types.js";
 import type { BridgeSession, ClientHandle, Turn } from "./manager.js";
 import { digest, type Approval, type Controls } from "../runtime/controls.js";
 
+export type McpConfirmation = "folder" | "setting" | "delegation";
+
 export interface PendingRequest {
   approval: Approval;
   signal: AbortSignal;
@@ -18,7 +20,7 @@ export interface PendingRequest {
   title?: string;
   resolvedOnDesktop?: boolean;
   turn?: Turn;
-  interaction?: boolean;
+  interaction?: McpConfirmation | "question";
   reviewable?: boolean;
   reported?: acp.ToolCall;
   removeAbort?: () => void;
@@ -57,7 +59,7 @@ export class Permissions {
       event: (requestId: string) => CodeawEvent;
       title?: string;
       signal: AbortSignal;
-      interaction?: boolean;
+      interaction?: PendingRequest["interaction"];
       autoAllow?: string;
       autoAllowBy?: string;
       reviewable?: boolean;

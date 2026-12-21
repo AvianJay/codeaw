@@ -8,7 +8,7 @@ import { readJson, writeFileAtomic } from "../util/paths.js";
  * - `off`: forward every permission request to paired clients (default)
  * - `edits`: auto-accept non-shell read/search/edit/move/think/fetch tools
  * - `tools`: auto-accept all tool permissions except mode/plan switches
- * - `all`: auto-accept every agent `session/request_permission` request
+ * - `all`: also accept mode changes and Codeaw ACP folder/setting confirmations
  */
 export const AUTO_ACCEPT_MODES = ["off", "edits", "tools", "all"] as const;
 export type AutoAcceptMode = (typeof AUTO_ACCEPT_MODES)[number];
@@ -172,7 +172,7 @@ function asObject(value: unknown): Record<string, any> {
 /**
  * Decides whether bridge-side auto-accept answers this `session/request_permission` request,
  * and returns the option to select (`allow_once`, falling back to `allow_always`).
- * Never touches `elicitation/create` or Codeaw MCP confirmations.
+ * Codeaw MCP confirmations have a separate, bridge-owned policy in SessionManager.
  */
 export function autoAcceptOption(
   mode: AutoAcceptMode,

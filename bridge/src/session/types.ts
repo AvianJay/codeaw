@@ -91,7 +91,7 @@ export interface SessionMeta {
   shared?: string[];
   /** Per-chat bridge-side permission auto-accept override; omitted inherits agent/global default. */
   autoAccept?: AutoAcceptMode;
-  /** Other folders a device confirmed this chat's conversation tools may reach, oldest first. */
+  /** Other folders granted to this chat's conversation tools, oldest first. */
   conversationDirs?: string[];
 }
 

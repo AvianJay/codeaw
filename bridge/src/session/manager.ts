@@ -3,7 +3,7 @@ import { digest } from "../runtime/controls.js";
 import { TurnControl } from "./turn-control.js";
 import { ClientRegistry } from "./clients.js";
 import { QuotaRecovery, quotaError, cpaProvider } from "./quota.js";
-import { Permissions, type PendingRequest } from "./permissions.js";
+import { Permissions, type McpConfirmation, type PendingRequest } from "./permissions.js";
 import { highEffort, providerFailure, RuntimeDenied, type Policy } from "../runtime/budget.js";
 import { RunContext } from "../runtime/context.js";
 import { RunLedger } from "../runtime/runs.js";
@@ -692,10 +692,11 @@ export class SessionManager implements AgentHandlers, McpHost {
     const mode = this.effectiveAutoAccept(s);
     if (mode === "off" || s.pending.size === 0) return;
     for (const pr of [...s.pending.values()]) {
-      if (pr.settled || pr.kind !== "permission" || pr.interaction || !pr.reviewable) continue;
-      const option = autoAcceptOption(mode, pr.params as acp.RequestPermissionRequest, pr.reported);
-      if (option) {
-        this.permissions.settle(s, pr, { outcome: { outcome: "selected", optionId: option.optionId } }, undefined, "Bridge 自動接受");
+      if (pr.settled || pr.kind !== "permission") continue;
+      const optionId = pr.interaction ? this.autoConfirmMcp(s, pr.interaction)
+        : pr.reviewable ? autoAcceptOption(mode, pr.params as acp.RequestPermissionRequest, pr.reported)?.optionId : undefined;
+      if (optionId) {
+        this.permissions.settle(s, pr, { outcome: { outcome: "selected", optionId } }, undefined, "Bridge 自動接受");
       }
     }
   }
@@ -1038,7 +1039,7 @@ export class SessionManager implements AgentHandlers, McpHost {
     return s;
   }
 
-  /** This chat's own folder, or one a device let its conversation tools reach. */
+  /** This chat's own folder, or one granted to its conversation tools. */
   private reachableFolder(source: BridgeSession, cwd: string): boolean {
     return samePath(cwd, source.meta.cwd) || !!source.meta.conversationDirs?.some(dir => samePath(dir, cwd));
   }
@@ -1050,7 +1051,7 @@ export class SessionManager implements AgentHandlers, McpHost {
 
   /**
    * The folder a conversation tool call names, defaulting to this chat's. A folder it cannot
-   * reach yet must pass the devices' workspace rules and be confirmed on a device first.
+   * reach yet must pass the devices' workspace rules and the source chat's confirmation policy.
    */
   private async conversationFolder(source: string, cwd: string | undefined, title: string, details: string): Promise<string> {
     const s = this.conversationSource(source);
@@ -1066,7 +1067,7 @@ export class SessionManager implements AgentHandlers, McpHost {
     if (this.reachableFolder(s, dir)) return dir;
     if (isInside(path.resolve(this.store.dataDir), dir)) throw new ToolError("cwd: Choose a project folder, not Codeaw's own data");
     this.conversationSource(source, true);
-    await this.confirmMcpAction(s, title, `資料夾：${dir}\n${details}\n\n確認後，這個對話也能列出、查看並傳訊息給該資料夾裡的 Codeaw 對話。`);
+    await this.confirmMcpAction(s, "folder", title, `資料夾：${dir}\n${details}\n\n確認後，這個對話也能列出、查看並傳訊息給該資料夾裡的 Codeaw 對話。`);
     if (this.conversationSource(source, true) !== s) throw new ToolError("This chat changed; try again");
     const dirs = (s.meta.conversationDirs ?? []).filter(d => !samePath(d, dir));
     s.meta.conversationDirs = [...dirs, dir].slice(-MAX_CONVERSATION_DIRS);
@@ -1117,7 +1118,7 @@ export class SessionManager implements AgentHandlers, McpHost {
   async startDelegatedConversation(source: string, target: string, message: string, permissions: DelegatedPermissions = "user", captureAnswer = true) {
     const check = () => {
       const chat = this.conversationTarget(this.conversationSource(source, true), target);
-      if (chat.state !== "idle" || chat.queue.length || chat.mcpSettingInProgress) throw new ToolError("That chat is busy; follow it instead of sending another prompt");
+      if (chat.state !== "idle" || chat.queue.length || chat.mcpSettingInProgress) throw new ToolError("That chat is busy; use follow_conversation to check whether you can steer_conversation instead");
       if (chat.stale) throw new ToolError("That chat changed outside Codeaw; reopen it in the app before continuing");
       return chat;
     };
@@ -1126,7 +1127,7 @@ export class SessionManager implements AgentHandlers, McpHost {
     const parentTurn = parent.turn;
     if (permissions !== "user") {
       const targetName = chat.meta.title || this.registry.get(chat.meta.agentId).config.name;
-      await this.confirmMcpAction(parent, `${permissions === "review" ? "讓主 Agent 逐筆審查工具" : "自動允許工具請求（不解除沙箱）"}，只限一回合`, `目標：${targetName.slice(0, 100)}（${chat.id}）\n\n${message}`);
+      await this.confirmMcpAction(parent, "delegation", `${permissions === "review" ? "讓主 Agent 逐筆審查工具" : "自動允許工具請求（不解除沙箱）"}，只限一回合`, `目標：${targetName.slice(0, 100)}（${chat.id}）\n\n${message}`);
     }
     await this.ensureActive(chat);
     if (check() !== chat || parent.turn !== parentTurn || parentTurn?.cancelled) throw new ToolError("The authorized turn is no longer active");
@@ -1165,6 +1166,65 @@ export class SessionManager implements AgentHandlers, McpHost {
     return { sessionId: chat.id, runId, promptId, cursor, permissions, state: chat.state, budget: this.runs.budget(runId), done };
   }
 
+  /** Inspect live state only: steering must never activate or resume the target. */
+  private conversationSteering(source: BridgeSession, chat: BridgeSession) {
+    if (this.shuttingDown || source.turn?.cancelled || source.turn?.delegation || source.turn?.task) {
+      return "The source turn cannot steer another conversation";
+    }
+    const turn = chat.turn;
+    if (!turn?.runId || turn.cancelled || !turn.dispatched || chat.state !== "running" || chat.stale || chat.mcpSettingInProgress) {
+      return "The target must have a running turn that is not waiting for user action";
+    }
+    if (turn.delegation && turn.delegation.source !== source.id) return "Only the delegating chat can steer this turn";
+    const run = this.runs.get(turn.runId);
+    if (run?.kind !== (turn.delegation ? "delegated" : "interactive") || run.state !== "running") {
+      return "Only interactive turns and your own delegated turns can be steered";
+    }
+    const agent = this.registry.get(chat.meta.agentId);
+    if (!agent.running || !agent.supportsSteering || chat.backendGen !== agent.generation) {
+      return "The active agent does not support steering; wait for it to finish";
+    }
+    return { agent, turn, runId: turn.runId };
+  }
+
+  async mcpSteerConversation(source: string, target: string, message: string, expectedPromptId?: string) {
+    const check = () => {
+      const parent = this.conversationSource(source, true);
+      const chat = this.conversationTarget(parent, target);
+      const live = this.conversationSteering(parent, chat);
+      if (typeof live === "string") throw new ToolError(live);
+      if (expectedPromptId !== undefined && expectedPromptId !== live.turn.promptId) {
+        throw new ToolError("The target turn changed; check follow_conversation again");
+      }
+      return { parent, chat, ...live };
+    };
+    const { parent, chat, turn, agent, runId } = check();
+    // The original grant covered a specific task, not a later change of instructions.
+    if (turn.delegation && turn.delegation.permissions !== "user") {
+      await this.confirmMcpAction(parent, "delegation", "插入訊息到已授權的回合",
+        `目標：${(chat.meta.title ?? chat.meta.agentId).slice(0, 100)}（${chat.id}）\n沿用本回合的授權：${turn.delegation.permissions}\n\n${message}`);
+      if (check().turn !== turn) throw new ToolError("The authorized turn is no longer active");
+    }
+    const promptId = crypto.randomUUID();
+    const blocks: acp.ContentBlock[] = [{ type: "text", text: message }];
+    this.logUserMessage(chat, blocks, promptId, { sourceSessionId: source, queued: true, steered: false });
+    this.receipt(chat, promptId, "received");
+    const cursor = `${chat.meta.epoch}:${this.ensureEntries(chat).length}:0`;
+    const outcome = await this.steerPrompt(chat, agent, runId, promptId, blocks).catch(() => {
+      this.logUserMessage(chat, [{ type: "text", text: "" }], promptId, { queued: false });
+      throw new ToolError("Delivery was not confirmed. Check follow_conversation before sending again; nothing was queued.");
+    });
+    if (outcome !== "injected") {
+      if (outcome === "promptRequired") {
+        this.appendEvent(chat, { type: "dequeued", promptId, cancelled: true });
+        this.receipt(chat, promptId, "failed");
+      }
+      throw new ToolError("The agent did not accept the insertion. No turn was started or queued.");
+    }
+    this.showCard(source, { kind: "conversation", sessionId: chat.id, title: chat.meta.title ?? chat.meta.agentId });
+    return { sessionId: chat.id, runId, turnPromptId: turn.promptId, promptId, cursor, steered: true, state: chat.state };
+  }
+
   async mcpFollowConversation(source: string, target: string, cursor?: string, waitMs = 0) {
     const initial = this.conversationTarget(this.conversationSource(source), target);
     const active = initial.turn;
@@ -1172,7 +1232,8 @@ export class SessionManager implements AgentHandlers, McpHost {
       // The provider's terminal callback wakes the caller; never start a new model turn to poll.
       await active.control?.wait(waitMs);
     }
-    const chat = this.conversationTarget(this.conversationSource(source), target);
+    const parent = this.conversationSource(source);
+    const chat = this.conversationTarget(parent, target);
     const turn = chat.turn;
     const permissions = turn && !turn.cancelled && turn.delegation?.source === source && turn.delegation.permissions === "review"
       ? [...chat.pending.values()].filter(pr => pr.kind === "permission" && pr.turn === turn && pr.reviewable && !pr.settled).slice(0, 10).map(pr => {
@@ -1182,6 +1243,7 @@ export class SessionManager implements AgentHandlers, McpHost {
               o.kind === "allow_once" ? ["allow"] : o.kind === "reject_once" ? ["reject"] : []) };
         }) : undefined;
     return { sessionId: chat.id, state: chat.state, stopReason: chat.stopReason, activePromptId: turn?.promptId, permissions,
+      canSteer: typeof this.conversationSteering(parent, chat) !== "string",
       ...transcriptPage(this.ensureEntries(chat), chat.meta.epoch, cursor) };
   }
 
@@ -1204,7 +1266,13 @@ export class SessionManager implements AgentHandlers, McpHost {
     return s.turn;
   }
 
-  private async confirmMcpAction(s: BridgeSession, title: string, details?: string): Promise<void> {
+  // Use the bridge's own interaction type, never a provider-supplied title or metadata.
+  private autoConfirmMcp(s: BridgeSession, interaction: PendingRequest["interaction"]): string | undefined {
+    return (interaction === "folder" || interaction === "setting") && s.meta.agentId !== "companion" &&
+      this.effectiveAutoAccept(s) === "all" ? "confirm" : undefined;
+  }
+
+  private async confirmMcpAction(s: BridgeSession, action: McpConfirmation, title: string, details?: string): Promise<void> {
     const turn = this.activeInteraction(s);
     const toolCall: acp.ToolCallUpdate = { toolCallId: `codeaw-${crypto.randomUUID()}`, title, kind: "switch_mode", _meta: { codeaw: { mcpConfirmation: true } },
       ...(details ? { content: [{ type: "content", content: { type: "text", text: details } }] } : {}) };
@@ -1215,7 +1283,8 @@ export class SessionManager implements AgentHandlers, McpHost {
     const { outcome } = await this.permissions.open<acp.RequestPermissionResponse>(s, {
       kind: "permission", method: "session/request_permission", params: { sessionId: s.id, toolCall, options },
       cancelValue: { outcome: { outcome: "cancelled" } }, event: requestId => ({ type: "permission_request", requestId, toolCall, options }),
-      signal: AbortSignal.timeout(120_000), interaction: true,
+      signal: AbortSignal.timeout(120_000), interaction: action,
+      autoAllow: this.autoConfirmMcp(s, action), autoAllowBy: "Bridge 自動接受",
     });
     if (outcome.outcome !== "selected" || outcome.optionId !== "confirm" || s.turn !== turn || turn.cancelled) {
       throw new ToolError("The user did not confirm the requested change; nothing was applied");
@@ -1234,7 +1303,7 @@ export class SessionManager implements AgentHandlers, McpHost {
     const answer = await this.permissions.open<acp.CreateElicitationResponse>(s, {
       kind: "elicitation", method: "elicitation/create", params: request, cancelValue: { action: "cancel" },
       event: requestId => ({ type: "elicitation_request", requestId, request }), title: question,
-      signal: AbortSignal.timeout(120_000), interaction: true,
+      signal: AbortSignal.timeout(120_000), interaction: "question",
     });
     if (answer.action !== "accept") return { action: answer.action };
     const value = (answer.content as Record<string, unknown> | undefined)?.answer;
@@ -1272,10 +1341,10 @@ export class SessionManager implements AgentHandlers, McpHost {
     };
     const setting = current();
     if ((setting.legacy ? chat.meta.modes?.currentModeId : setting.config?.currentValue) === value) return this.mcpGetSettings(source, target);
-    // Only model/effort are applied without an additional device acknowledgement.
+    // Only model/effort skip the confirmation policy entirely.
     const confirm = setting.config?.type !== "select" || !["model", "thought_level", "reasoning_effort"].includes(id);
     if (confirm) {
-      await this.confirmMcpAction(s, `變更對話設定：${(setting.config?.name ?? id).slice(0, 70)} → ${setting.label.slice(0, 100)}`,
+      await this.confirmMcpAction(s, "setting", `變更對話設定：${(setting.config?.name ?? id).slice(0, 70)} → ${setting.label.slice(0, 100)}`,
         `目標：${(chat.meta.title ?? chat.meta.agentId).slice(0, 100)}（${chat.id}）\n${id} = ${value}`);
     }
     const agent = await this.ensureActive(chat);
@@ -2566,6 +2635,34 @@ export class SessionManager implements AgentHandlers, McpHost {
     return { stopReason: cancelled ? "cancelled" : "end_turn", _meta: { codeaw: { duplicate: true, promptId } } };
   }
 
+  /** Share the ACP acknowledgement and run bookkeeping. Only device prompts may fall back to a queue. */
+  private async steerPrompt(s: BridgeSession, agent: AgentBackend, runId: string, promptId: string, blocks: acp.ContentBlock[]) {
+    s.steering.add(promptId);
+    try {
+      const r = await agent.request<{ outcome?: string }>("_session/steering", {
+        sessionId: s.meta.backendId,
+        prompt: this.withImageData(blocks),
+        _meta: { steering: { idleBehavior: "promptRequired" }, codeaw: { promptId } },
+      });
+      if (r?.outcome === "cancelled" && agent.cancelSteering) {
+        if (!this.dequeueStates(s).get(promptId)?.cancelled) this.appendEvent(s, { type: "dequeued", promptId, cancelled: true });
+        return "cancelled";
+      }
+      if (r?.outcome === "promptRequired") return "promptRequired";
+      if (r?.outcome !== "injected") throw new Error("Agent did not confirm steering");
+      this.runs.steer(runId, promptId);
+      this.logUserMessage(s, [{ type: "text", text: "" }], promptId, { queued: false, steered: true });
+      this.receipt(s, promptId, "read");
+      return "injected";
+    } catch (err) {
+      // No acknowledgement is not a rejection. Resending could execute twice.
+      this.receipt(s, promptId, "failed");
+      throw err;
+    } finally {
+      s.steering.delete(promptId);
+    }
+  }
+
   async prompt(c: ClientHandle, params: acp.PromptRequest, externalAccepted?: () => void): Promise<acp.PromptResponse> {
     const s = this.requireLoaded(params.sessionId);
     if (!externalAccepted && !s.subscribers.has(c)) await this.attach(c, s);
@@ -2604,31 +2701,9 @@ export class SessionManager implements AgentHandlers, McpHost {
     externalAccepted?.();
     if (steering) {
       const targetTurn = s.turn;
-      s.steering.add(promptId);
-      try {
-        const r = await agent.request<any>("_session/steering", {
-          sessionId: s.meta.backendId,
-          prompt: this.withImageData(blocks),
-          _meta: { steering: { idleBehavior: "promptRequired" }, codeaw: { promptId } },
-        });
-        if (r?.outcome === "cancelled" && agent.cancelSteering) {
-          if (!this.dequeueStates(s).get(promptId)?.cancelled) this.appendEvent(s, { type: "dequeued", promptId, cancelled: true });
-          return { stopReason: "cancelled" };
-        }
-        if (r?.outcome !== "injected" && r?.outcome !== "promptRequired") throw new Error("Agent did not confirm steering");
-        if (r.outcome === "injected") {
-          this.runs.steer(steerTarget, promptId);
-          this.logUserMessage(s, [{ type: "text", text: "" }], promptId, { queued: false, steered: true });
-          this.receipt(s, promptId, "read");
-          return targetTurn ? targetTurn.done : { stopReason: "end_turn" };
-        }
-      } catch (err) {
-        // No acknowledgement is not a rejection. Resending could execute twice.
-        this.receipt(s, promptId, "failed");
-        throw err;
-      } finally {
-        s.steering.delete(promptId);
-      }
+      const outcome = await this.steerPrompt(s, agent, steerTarget, promptId, blocks);
+      if (outcome === "cancelled") return { stopReason: "cancelled" };
+      if (outcome === "injected") return targetTurn ? targetTurn.done : { stopReason: "end_turn" };
       this.logUserMessage(s, [{ type: "text", text: "" }], promptId, { queued: true, steered: false });
     }
     const runId = initialRun ?? create();

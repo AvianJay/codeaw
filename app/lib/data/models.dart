@@ -199,7 +199,7 @@ enum AutoAcceptMode {
   off('off', '手動批准', '手動', '每次權限請求都由你確認'),
   edits('edits', '讀寫與檔案', '讀寫', '自動接受讀取、搜尋與編輯檔案，指令與刪除仍詢問'),
   tools('tools', '所有工具', '工具', '自動接受所有工具請求，切換模式與計畫審核仍詢問'),
-  all('all', '全部接受', '全部', '自動接受所有 Agent 權限請求（不含提問與授權確認）');
+  all('all', '全部接受', '全部', '自動接受所有 Agent 權限請求，含跨資料夾與變更對話設定。提問與委派審批授權仍需確認');
 
   const AutoAcceptMode(this.id, this.label, this.shortLabel, this.description);
   final String id;

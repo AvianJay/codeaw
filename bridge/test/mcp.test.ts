@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { PassThrough } from "node:stream";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { transcriptPage } from "../src/mcp/conversations.js";
 import { mcpToolNote } from "../src/mcp/instructions.js";
 import { resolveMcpServers } from "../src/mcp/server.js";
@@ -562,6 +562,7 @@ it("only advertises and accepts conversation tools when enabled", async () => {
   expect((await callTool(s.sessionId, "list_conversations", {})).error).toMatchObject({ code: -32602 });
   expect(isOwnToolCall({ title: "mcp__codeaw__create_conversation" })).toBe(false);
   expect(isOwnToolCall({ rawInput: { server: "codeaw", tool: "continue_conversation" } })).toBe(false);
+  expect(isOwnToolCall({ title: "mcp__codeaw__steer_conversation" })).toBe(false);
 });
 
 it("creates, follows and continues another ACP agent without crossing working directories", async () => {
@@ -579,12 +580,14 @@ it("creates, follows and continues another ACP agent without crossing working di
   const tools = (await rpc(s.sessionId, "tools/list")).result.tools;
   expect(tools.map((t: any) => t.name)).toEqual(c.init._meta.codeaw.agentTools);
   expect(tools.find((t: any) => t.name === "continue_conversation").annotations).toMatchObject({ readOnlyHint: false, openWorldHint: true });
+  expect(tools.find((t: any) => t.name === "steer_conversation").annotations).toMatchObject({ readOnlyHint: false, openWorldHint: true });
   expect(await success("list_conversations", {})).toMatchObject({
     currentAgentId: "fake", agents: [{ agentId: "fake", name: "Fake" }, { agentId: "reviewer" }], conversations: [], nextOffset: null,
   });
   for (const id of [privateChat.sessionId, s.sessionId, "reviewer:unknown"]) {
     expect((await invoke("follow_conversation", { sessionId: id })).result.isError).toBe(true);
     expect((await invoke("continue_conversation", { sessionId: id, message: "echo private" })).result.isError).toBe(true);
+    expect((await invoke("steer_conversation", { sessionId: id, message: "private" })).result.isError).toBe(true);
   }
   expect((await invoke("create_conversation", { agentId: "missing" })).result.isError).toBe(true);
 
@@ -615,6 +618,103 @@ it("creates, follows and continues another ACP agent without crossing working di
   expect(c.text(s.sessionId)).toContain("permission=reject");
   await c.request("session/delete", { sessionId });
   expect((await success("list_conversations", {})).conversations).toEqual([]);
+});
+
+it("inserts one message into the original delegated run, without waiting for completion or granting other chats access", async () => {
+  tb = await startTestBridge({ mcpHttp: true, mcp: { conversations: true }, steering: true });
+  const c = await connect();
+  const source = (await newFakeSession(c, tb.home)).sessionId;
+  const stranger = (await newFakeSession(c, tb.home)).sessionId;
+  const sessionId = (await newFakeSession(c, tb.home)).sessionId;
+  const steer = async (id: string, extra = {}) =>
+    (await callTool(id, "steer_conversation", { sessionId, message: "補充", ...extra })).result;
+  expect((await steer(source)).isError).toBe(true); // idle
+  const started = JSON.parse((await callTool(source, "continue_conversation", { sessionId, message: "slow 40" })).result.content[0].text);
+  await c.waitFor(() => c.text(sessionId).length > 0);
+  const follow = async (id: string, cursor?: string) =>
+    JSON.parse((await callTool(id, "follow_conversation", { sessionId, cursor })).result.content[0].text);
+  expect(await follow(source)).toMatchObject({ activePromptId: started.promptId, canSteer: true });
+  expect((await follow(stranger)).canSteer).toBe(false);
+  expect((await steer(stranger)).isError).toBe(true);
+  for (const extra of [{ promptId: "expired" }, { message: "  " }, { permissions: "auto_approve" }]) {
+    expect((await steer(source, extra)).isError).toBe(true);
+  }
+  const result = JSON.parse((await steer(source, { promptId: started.promptId })).content[0].text);
+  expect(result).toMatchObject({ sessionId, steered: true, runId: started.runId, turnPromptId: started.promptId, state: "running" });
+  await c.waitFor(() => c.text(sessionId).includes("[steer:補充]"));
+  const inserted = c.updates(sessionId).filter(u => u.update._meta?.codeaw?.promptId === result.promptId);
+  expect(inserted[0].update._meta.codeaw.sourceSessionId).toBe(source);
+  expect(inserted.at(-1).update._meta.codeaw).toMatchObject({ steered: true, queued: false });
+  expect(c.text(sessionId, "user_message_chunk")).toBe("slow 40補充");
+  expect(c.events(sessionId, "prompt_receipt").filter(p => p.event.promptId === result.promptId).map(p => p.event.status)).toEqual(["received", "read"]);
+  expect(c.events(source, "card").at(-1).event.card).toMatchObject({ kind: "conversation", sessionId });
+  expect((await follow(source, result.cursor)).chunks).toContainEqual(expect.objectContaining({ role: "assistant", text: "[steer:補充]" }));
+  const manager = tb.bridge.manager;
+  expect(manager.listRuns({ sessionId }).runs).toHaveLength(1);
+  expect(manager.runEvents({ sessionId, runId: started.runId }).events.filter(e => e.type === "run.steered"))
+    .toMatchObject([{ payload: { promptId: result.promptId } }]);
+  await c.notify("session/cancel", { sessionId });
+  await c.waitFor(() => c.events(sessionId, "state").at(-1)?.event.state === "idle");
+});
+
+it("steers an interactive turn but never queues a rejected or uncertain MCP insertion", async () => {
+  tb = await startTestBridge({ mcpHttp: true, mcp: { conversations: true }, steering: true });
+  const c = await connect();
+  const source = (await newFakeSession(c, tb.home)).sessionId;
+  const sessionId = (await newFakeSession(c, tb.home)).sessionId;
+  const first = ask(c, sessionId, "slow 25");
+  await c.waitFor(() => c.text(sessionId).length > 0);
+  const steer = async (message: string) => (await callTool(source, "steer_conversation", { sessionId, message })).result;
+  const spy = vi.spyOn(tb.bridge.registry.get("fake"), "request");
+  spy.mockResolvedValueOnce({ outcome: "promptRequired" });
+  expect((await steer("echo declined")).isError).toBe(true);
+  spy.mockRejectedValueOnce(new Error("lost acknowledgement"));
+  expect(await steer("echo uncertain")).toMatchObject({ isError: true, content: [{ text: expect.stringContaining("not confirmed") }] });
+  expect((await steer("correction")).isError).toBeUndefined();
+  await first;
+  expect(c.text(sessionId)).toContain("[steer:correction]");
+  expect(spy.mock.calls.map(([method]) => method)).toEqual(Array(3).fill("_session/steering"));
+  expect(tb.bridge.manager.listRuns({ sessionId }).runs).toHaveLength(1);
+});
+
+it("does not send a prompt to an agent without steering support", async () => {
+  tb = await startTestBridge({ mcpHttp: true, mcp: { conversations: true } });
+  const c = await connect();
+  const source = (await newFakeSession(c, tb.home)).sessionId;
+  const sessionId = (await newFakeSession(c, tb.home)).sessionId;
+  const first = ask(c, sessionId, "slow 12");
+  await c.waitFor(() => c.text(sessionId).length > 0);
+  expect((await callTool(source, "steer_conversation", { sessionId, message: "echo never" })).result)
+    .toMatchObject({ isError: true, content: [{ text: expect.stringContaining("does not support steering") }] });
+  await first;
+  expect(c.text(sessionId, "user_message_chunk")).toBe("slow 12");
+});
+
+it("requires fresh consent to steer an elevated turn and never carries it over to a replacement turn", async () => {
+  tb = await startTestBridge({ mcpHttp: true, mcp: { conversations: true }, steering: true });
+  const c = await connect();
+  const source = (await newFakeSession(c, tb.home, { autoAccept: "all" })).sessionId;
+  const sessionId = (await newFakeSession(c, tb.home)).sessionId;
+  const confirm = { outcome: { outcome: "selected", optionId: "confirm" } };
+  c.permissionAnswer = () => confirm;
+  await ask(c, source, `mcp continue_conversation ${JSON.stringify({ sessionId, message: "slow 100", permissions: "review" })}`);
+  await c.waitFor(() => c.text(sessionId).length > 0);
+  const insert = (message: string) => ask(c, source, `mcp steer_conversation ${JSON.stringify({ sessionId, message })}`);
+  await insert("approved");
+  await c.waitFor(() => c.text(sessionId).includes("[steer:approved]"));
+  expect(c.permissionSignals).toHaveLength(2);
+  let allow!: () => void;
+  c.permissionAnswer = () => new Promise(resolve => { allow = () => resolve(confirm); });
+  const pending = insert("late");
+  await c.waitFor(() => !!allow);
+  await c.notify("session/cancel", { sessionId });
+  await c.waitFor(() => c.events(sessionId, "state").at(-1)?.event.state === "idle");
+  const next = ask(c, sessionId, "slow 15");
+  await c.waitFor(() => c.events(sessionId, "state").at(-1)?.event.state === "running");
+  allow();
+  await Promise.all([pending, next]);
+  expect(c.text(source)).toContain("tool-error");
+  expect(c.text(sessionId, "user_message_chunk")).not.toContain("late");
 });
 
 it("reaches another folder's conversations only after a device confirms that folder for the chat", async () => {

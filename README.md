@@ -180,17 +180,22 @@ mcp:
 
 在 `~/.codeaw/config.yaml` 的 `mcp:` 區塊加上 `conversations: true`，再重新啟動 bridge。啟用後，受信任的 agent 預設只能操作**同一工作目錄**內已由 Codeaw 管理的 ACP 對話；不會掃描其他專案或匯入任意原生聊天紀錄。
 
-`list_conversations` 和 `create_conversation` 可用 `cwd` 指定另一個資料夾（絕對路徑，必須已存在，且是手機本來就能開的資料夾：`workspaces`、已知對話的工作目錄，或已開啟 `filesystem.allowAllPaths`）。每個對話第一次碰到新資料夾時，Codeaw 會在原對話請你確認；確認後，這個對話之後就能列出、查看、建立並傳訊息給該資料夾的對話，其他對話不受影響。
+`list_conversations` 和 `create_conversation` 可用 `cwd` 指定另一個資料夾（絕對路徑，必須已存在，且是手機本來就能開的資料夾：`workspaces`、已知對話的工作目錄，或已開啟 `filesystem.allowAllPaths`）。每個對話第一次碰到新資料夾時，Codeaw 會在原對話確認一次。確認後，這個對話就能列出、查看、建立並傳訊息給該資料夾的對話，其他對話不受影響。
+
+原 ACP 對話的 **Bridge 自動接受** 設為或繼承「全部接受」時，Bridge 會自動確認新資料夾與對話設定變更，並在原對話留下紀錄。這不會放寬工作目錄限制、代答表單或自動授予委派審批權。
 
 | 工具 | 用途 |
 |---|---|
 | `list_conversations` | 查詢可用的 ACP agent 和同工作目錄（或 `cwd` 指定資料夾）的其他對話 |
 | `create_conversation` | 在指定 agent 開一個空對話；未指定時沿用目前 agent。可用 `cwd` 開在另一個資料夾 |
 | `continue_conversation` | 對另一個空閒的對話送出一則訊息；在原對話放可點開的入口 |
-| `follow_conversation` | 用游標追蹤對話文字與狀態；已授權主 Agent 審查時，也會列出待審項目 |
+| `steer_conversation` | 把補充訊息插入另一個進行中的回合，不排隊、不另開回合 |
+| `follow_conversation` | 用游標追蹤對話文字、狀態和能否插入訊息（`canSteer`）；已授權主 Agent 審查時，也會列出待審項目 |
 | `respond_conversation_permission` | 主 Agent 逐筆批准或拒絕已授權回合的工具請求 |
 | `ask_user` | 在聊天中顯示選擇題或文字表單，等待你回答，不會代替權限確認 |
 | `get_conversation_settings` / `set_conversation_setting` | 讀取和調整目前或指定對話的模型、思考等級及其他由 ACP 提供的底部選單設定 |
+
+目標 Agent 支援插入且 `follow_conversation` 回傳 `canSteer: true` 時，可用 `steer_conversation` 傳送 `sessionId`、`message`，並把 `activePromptId` 當作 `promptId` 傳入，避免誤送到下一回合。委派回合只有原對話能插入，若已授予 `review` 或 `auto_approve`，變更指示時須再確認。
 
 `continue_conversation` 會啟動新的 AI 回合，可能消耗額度或執行工具。已有回合在跑時不會插隊，目標 Agent 也不能在受委派的回合再轉派。
 
@@ -198,7 +203,7 @@ mcp:
 - **主 Agent 審查（`review`）**：你先在原對話授權這個回合。主 Agent 之後可以逐筆選「允許一次」或「拒絕一次」；你也仍可在目標對話處理。
 - **自動批准（`auto_approve`）**：你先在原對話授權這個回合。只會自動選目標 Agent 提供的「允許一次」，不會選「永遠允許」、解除沙箱、改變系統權限或回答表單。
 
-設定工具只接受 Agent 有提供的選項，不改成新對話的預設。切換模型後可重新讀取可用思考等級；權限或模式變更會先請你在 App 確認。
+設定工具只接受 Agent 有提供的選項，不改成新對話的預設。切換模型後可重新讀取可用思考等級；除「全部接受」外，權限或模式變更會先請你在 App 確認。
 
 這個 MCP 伺服器只聽 `127.0.0.1` 的隨機埠，不會出現在 Tailscale 位址上；每個對話有自己的 token，和裝置配對的 token 互不通用。
 
