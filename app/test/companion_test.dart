@@ -32,17 +32,25 @@ class _Client extends BridgeClient {
   _Client() : super(HostConfig(name: 'PC', urls: ['ws://localhost/acp'], token: 't', deviceId: 'phone', deviceName: 'phone'));
 
   final decisions = <Map<String, dynamic>>[];
+  Map<String, dynamic> workflowSettings = {};
+  bool rejectConfigure = false;
 
   @override
   Future<dynamic> request(String method, [Map<String, dynamic>? params]) async {
     switch (method) {
       case '_codeaw/companion/get':
         return {
+          ...workflowSettings,
           'channels': [
             {'kind': 'telegram', 'state': 'ready', 'inbound': true, 'reactions': true},
             {'kind': 'discord', 'state': 'retrying', 'inbound': true, 'reactions': true},
           ],
         };
+      case '_codeaw/companion/configure':
+        final settings = (params!['settings'] as Map).cast<String, dynamic>();
+        decisions.add(settings);
+        if (rejectConfigure) throw StateError('Save rejected');
+        return {...workflowSettings, ...settings};
       case 'session/set_config_option':
         decisions.add(params!);
         return {'configOptions': <Map<String, dynamic>>[]};
@@ -96,8 +104,8 @@ class _Client extends BridgeClient {
   }
 }
 
-Future<_Client> _manage(WidgetTester tester, String tab) async {
-  final client = _Client();
+Future<_Client> _manage(WidgetTester tester, String tab, {_Client? bridge}) async {
+  final client = bridge ?? _Client();
   final state = AppState(HostStore(), openSession: (_) {})..companion = CompanionApi(client);
   addTearDown(() {
     state.dispose();
@@ -114,6 +122,55 @@ void main() {
     expect(CompanionBrief.fromJson({'supported': true, 'name': '  '})?.name, 'Orchestrator');
     expect(CompanionInfo({}).name, 'Orchestrator');
     expect(CompanionInfo({'name': 'Old bridge name', 'persona': {'name': 'My Bot'}}).name, 'My Bot');
+  });
+
+  testWidgets('Orchestrator preset uses a neutral avatar and saves workflow settings', (tester) async {
+    final client = await _manage(tester, 'settings', bridge: _Client()..workflowSettings = {
+      'persona': {'name': 'Custom bot'},
+      'orchestratorMode': true,
+      'autoApproveMemory': false,
+    });
+    final preset = find.widgetWithText(ActionChip, 'Orchestrator');
+    final mode = find.widgetWithText(SwitchListTile, 'Orchestrator 模式');
+    final memory = find.widgetWithText(SwitchListTile, '自動儲存記憶');
+    expect(tester.widget<SwitchListTile>(mode).value, isTrue);
+    expect(tester.widget<SwitchListTile>(memory).value, isFalse);
+    expect(find.widgetWithText(ActionChip, '暖心貓咪'), findsNothing);
+    expect(find.byIcon(Icons.smart_toy_outlined), findsOneWidget);
+    expect(find.text('🐱'), findsNothing);
+    await tester.tap(mode);
+    await tester.tap(memory);
+    await tester.tap(preset);
+    await tester.pumpAndSettle();
+    expect(client.decisions, isEmpty);
+
+    final save = find.widgetWithText(FilledButton, '儲存');
+    await tester.scrollUntilVisible(save, 300, scrollable: find.descendant(
+      of: find.byType(CompanionSettingsForm), matching: find.byType(Scrollable),
+    ).first);
+    await tester.pumpAndSettle();
+    client.rejectConfigure = true;
+    await tester.tap(save);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Save rejected'), findsOneWidget);
+    client.rejectConfigure = false;
+    await tester.tap(save);
+    await tester.pumpAndSettle();
+    expect(client.decisions, hasLength(2));
+    expect(client.decisions.last, containsPair('orchestratorMode', false));
+    expect(client.decisions.last, containsPair('autoApproveMemory', true));
+    expect(client.decisions.last, containsPair('personaPreset', 'orchestrator'));
+    expect(client.decisions.last['persona'], allOf(
+      containsPair('name', 'Orchestrator'),
+      containsPair('personality', orchestratorPersonality),
+      containsPair('petId', null),
+    ));
+  });
+
+  testWidgets('older bridges do not show unsupported workflow switches', (tester) async {
+    await _manage(tester, 'settings');
+    expect(find.text('Orchestrator 模式'), findsNothing);
+    expect(find.text('自動儲存記憶'), findsNothing);
   });
 
   test('reads sanitized channel statuses and tolerates older bridges', () {

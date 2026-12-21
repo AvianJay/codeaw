@@ -148,6 +148,8 @@ void main() {
         ),
       );
       expect(find.byType(PetSprite), findsNothing);
+      expect(find.byIcon(Icons.smart_toy_outlined), findsOneWidget);
+      expect(find.byIcon(Icons.pets_rounded), findsNothing);
     },
   );
   for (final (agent, saver) in [('claude', false), ('claude', true), ('companion', false), ('companion', true)]) {

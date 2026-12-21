@@ -218,6 +218,11 @@ class AgentAvatar extends StatelessWidget {
     final text = (label ?? agentId).trim();
     final id = agentId.trim().toLowerCase();
     if (id == 'companion') {
+      final fallback = Icon(
+        Icons.smart_toy_outlined,
+        size: size,
+        color: Theme.of(context).colorScheme.onSurfaceVariant,
+      );
       final app = context.dependOnInheritedWidgetOfExactType<AppScope>()?.notifier;
       final api = app?.companion;
       if (api != null) {
@@ -232,11 +237,11 @@ class AgentAvatar extends StatelessWidget {
                 child: ExcludeSemantics(child: PetSprite(key: ObjectKey(api), petId: pet, size: size, animate: false)),
               );
             }
-            return Icon(Icons.pets_rounded, size: size, color: c);
+            return fallback;
           },
         );
       }
-      return Icon(Icons.pets_rounded, size: size, color: c);
+      return fallback;
     }
     final asset = switch (id) {
       'grok' || 'xai' => 'assets/agents/grok.svg',

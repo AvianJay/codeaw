@@ -16,7 +16,7 @@ import { COMPANION_AGENT_ID, CompanionBackend, chatModel } from "./backend.js";
 import { ProviderCredentials } from "./providers.js";
 import { ResponsesClient } from "./llm.js";
 import { imageChoices } from "./image-tool.js";
-import { personaRevision } from "./persona.js";
+import { hasLegacyCompanionIdentity, personaRevision } from "./persona.js";
 import { imageEndpoint, isAnimation, isPortrait, portraitFile, withPortrait } from "./portraits.js";
 import type { AnimationPlayback } from "./animation.js";
 import { ArtInbox, artTtl, skillSummaries, type ArtContext, type ArtDraft } from "./skills.js";
@@ -483,15 +483,24 @@ export class CompanionService {
     const original = fs.readFileSync(this.loaded.file, "utf8");
     const doc = YAML.parseDocument(original);
     if (doc.errors.length) throw new Error("The bridge config contains invalid YAML");
+    const storedConfig = doc.toJSON()?.companion ?? {};
+    const stored = CompanionSchema.safeParse(storedConfig);
     if ("personaRevision" in patch) {
       // The phone or the PC may have edited the role after a model turn or
       // a settings form started. Check the actual document before writing.
-      const stored = CompanionSchema.safeParse(doc.toJSON()?.companion ?? {});
       if (!stored.success || patch.personaRevision !== previousPersona || patch.personaRevision !== personaRevision(stored.data.persona)) {
         throw new Error("角色檔案已變更，請重新載入後再編輯。");
       }
     }
     if (!doc.has("companion")) doc.set("companion", doc.createNode({ enabled: true }));
+    if (stored.success && hasLegacyCompanionIdentity(storedConfig.persona)) {
+      const { persona, personaPreset } = stored.data;
+      doc.setIn(["companion", "personaPreset"], personaPreset);
+      for (const key of ["name", "personality", "style"] as const) {
+        doc.setIn(["companion", "persona", key], persona[key]);
+      }
+      doc.deleteIn(["companion", "persona", "petId"]);
+    }
     if (typeof patch.imageModel === "string" && ([this.config.apiKey, patch.apiKey].some(key =>
         typeof key === "string" && key.length >= 8 && patch.imageModel.includes(key)) ||
         /(?:^|\/)(?:sk-|codeaw_|tako_)[\w-]{8,}/i.test(patch.imageModel))) {
