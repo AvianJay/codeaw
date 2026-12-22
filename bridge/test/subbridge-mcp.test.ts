@@ -129,9 +129,28 @@ it("binds run and single-use grants; expired, replaced and unlinked grants conve
   await expect(invoke("list_conversations", { bridgeId: b.bridgeId })).rejects.toThrow("not enabled");
 }, 40000);
 
-it("refunds an authenticated rejection, distinguishes lost replies, and reconciles without another execution", async () => {
+it("reconciles lost replies past older unresolved receipts without another execution", async () => {
   const { main, worker, phone, source, invoke, create, a, bridgeId } = await pair();
   const { sessionId } = await create();
+  const manager = main.bridge.manager;
+  clearInterval(manager["reconcileTimer"]); // Advance the background sweep explicitly below.
+  const ledger = manager["runs"];
+  const generation = a.list().find(peer => peer.bridgeId === bridgeId)!.generation;
+  const oldest = randomUUID(), fingerprint = "f".repeat(64);
+  // Keep one reachable unknown receipt and enough retired links to fill a page.
+  const oldSource = { id: "fake:historical", agentId: "fake", backendId: "historical" };
+  const oldReservations = Array.from({ length: 64 }, (_, i) => {
+    const prompt = randomUUID();
+    const parent = ledger.create(oldSource, prompt, "interactive")!;
+    ledger.start(parent, prompt);
+    const key = `${bridgeId}/${i === 0 ? oldest : randomUUID()}`;
+    ledger.reservePeerChild(parent, key, "digest", fingerprint, undefined, i === 0 ? generation : "retired");
+    ledger.transition(parent, "completed");
+    return { key, parent };
+  });
+  const lookup = [bridgeId, { lookup: oldest, fingerprint }, generation];
+  const peerSend = a.call.bind(a);
+  const peerCall = vi.spyOn(a, "call");
   const send = (mutationId: string) => invoke("continue_conversation", { sessionId, mutationId, message: "perm" });
   const admission = async (mutationId: string) => {
     const { runs } = await phone.request("_codeaw/runs/list", { sessionId: source });
@@ -143,9 +162,8 @@ it("refunds an authenticated rejection, distinguishes lost replies, and reconcil
     throw new Error("Missing admission");
   };
   const dropNext = () => {
-    const send = a.call.bind(a);
-    vi.spyOn(a, "call").mockImplementationOnce(async (...args) => {
-      await send(...args).catch(() => undefined);
+    peerCall.mockImplementationOnce(async (...args) => {
+      await peerSend(...args).catch(() => undefined);
       throw new Error("simulated lost response");
     });
   };
@@ -159,9 +177,22 @@ it("refunds an authenticated rejection, distinguishes lost replies, and reconcil
   dropNext();
   await expect(send(uncertain)).rejects.toThrow("not confirmed");
   expect(await admission(uncertain)).toEqual({ status: "uncertain", children: 1 });
-  await main.bridge.manager.reconcilePeerAdmissions();
+  peerCall.mockClear();
+  await manager.reconcilePeerAdmissions();
+  expect(peerCall.mock.calls).toEqual([lookup]);
+  expect(await admission(ok)).toEqual({ status: "uncertain", children: 1 });
+
+  await manager.reconcilePeerAdmissions();
   expect(await admission(ok)).toEqual({ status: "admitted", children: 1 });
   expect(await admission(uncertain)).toEqual({ status: "rejected", children: 0 });
+
+  peerCall.mockClear();
+  await manager.reconcilePeerAdmissions();
+  expect(peerCall.mock.calls).toEqual([lookup]);
+  for (const { key, parent } of oldReservations) {
+    expect(ledger.related(ledger.get(parent)!)?.peerChildren).toMatchObject([{ request: key, status: "uncertain" }]);
+    expect(ledger.budget(parent)?.children).toBe(1);
+  }
   await expect(send(uncertain)).rejects.toThrow("definitively rejected");
   expect((await send(ok)).duplicate).toBe(true);
   expect(worker.bridge.manager.listRuns({ sessionId: sessionId.slice(35) }).runs).toHaveLength(1);

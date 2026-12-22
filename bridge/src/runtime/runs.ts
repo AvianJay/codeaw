@@ -6,6 +6,8 @@ import type { SessionMeta } from "../session/types.js";
 import { migrate, openDatabase, transaction, type Database } from "./sqlite.js";
 
 const log = logger("runs");
+const PEER_CHILD_PAGE_SIZE = 64;
+export interface PeerChildCursor { after: number; through: number }
 type Kind = "interactive" | "scheduled" | "background" | "delegated" | "observed";
 type State = "queued" | "running" | "waiting" | "paused" | "cancelling" | "completed" | "failed" | "cancelled" | "interrupted";
 type Reason = ReturnType<typeof providerFailure> | "budget" | "timeout" | "approval" | "input" | "quota" | "blocked" | "superseded" | "shutdown" | "restart" | "disconnected";
@@ -297,10 +299,19 @@ export class RunLedger {
     });
   }
 
-  pendingPeerChildren(policyId?: string) {
-    return this.access(db => db.prepare(`SELECT id, fingerprint, child, status, policy, generation FROM peer_children
-      WHERE fingerprint IS NOT NULL AND (status='uncertain' OR (status='admitted' AND policy IS NOT NULL))
-      AND (?='' OR policy=?) ORDER BY rowid LIMIT 64`).all(policyId ?? "", policyId ?? ""));
+  pendingPeerChildren(policyId?: string, cursor?: PeerChildCursor) {
+    return this.access(db => {
+      // A fixed upper bound lets the scan wrap and retry older rows even as new work arrives.
+      const through = cursor?.through ?? Number(db.prepare("SELECT MAX(rowid) AS last FROM peer_children").get()?.last ?? 0);
+      const rows = db.prepare(`SELECT rowid AS ordinal, id, fingerprint, generation FROM peer_children
+        WHERE rowid>? AND rowid<=? AND fingerprint IS NOT NULL
+        AND (status='uncertain' OR (status='admitted' AND policy IS NOT NULL))
+        AND (?='' OR policy=?) ORDER BY rowid LIMIT ?`)
+        .all(cursor?.after ?? 0, through, policyId ?? "", policyId ?? "", PEER_CHILD_PAGE_SIZE + 1);
+      const next: PeerChildCursor | undefined = rows.length > PEER_CHILD_PAGE_SIZE
+        ? { after: Number(rows[PEER_CHILD_PAGE_SIZE - 1].ordinal), through } : undefined;
+      return { rows: rows.slice(0, PEER_CHILD_PAGE_SIZE), next };
+    });
   }
 
   /** Charge the initiating root for a child even if contact is lost during admission.

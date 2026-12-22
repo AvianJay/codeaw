@@ -6,7 +6,7 @@ import { QuotaRecovery, quotaError, cpaProvider } from "./quota.js";
 import { Permissions, type McpConfirmation, type PendingRequest } from "./permissions.js";
 import { highEffort, providerFailure, RuntimeDenied, type Policy } from "../runtime/budget.js";
 import { RunContext } from "../runtime/context.js";
-import { RunLedger } from "../runtime/runs.js";
+import { RunLedger, type PeerChildCursor } from "../runtime/runs.js";
 import { allowedWorkspace, authorizeCommand, authorizeTarget, policyInput, type Delegation, type DelegationEvent } from "../runtime/delegation.js";
 import { extId, parseExtId } from "./identity.js";
 export { extId, parseExtId } from "./identity.js";
@@ -260,6 +260,8 @@ export class SessionManager implements AgentHandlers, McpHost {
   private readonly recovered = new Map<string, string | null>();
   private sweepTimer?: NodeJS.Timeout;
   private reconcileTimer?: NodeJS.Timeout;
+  private peerAdmissionCursor?: PeerChildCursor;
+  private reconcilingPeerPage = false;
   private readonly reconciling = new Map<string, Promise<void>>();
   private followTimer?: NodeJS.Timeout;
   private following = false;
@@ -1106,27 +1108,37 @@ export class SessionManager implements AgentHandlers, McpHost {
   async reconcilePeerAdmissions(policyId?: string) {
     const peers = this.peers;
     if (this.shuttingDown || !peers || !this.runs.available) return;
-    const pending = this.runs.pendingPeerChildren(policyId);
-    if (!pending?.length) return;
-    const linked = peers.list();
-    await Promise.all(pending.map(row => {
-      const key = String(row.id);
-      const [bridgeId, lookup] = key.split("/");
-      if (!linked.some(p => p.bridgeId === bridgeId && (p.generation ?? "legacy") === row.generation &&
-          p.capabilities?.includes("delegatePolicy"))) return;
-      if (!this.reconciling.has(key)) {
-        this.reconciling.set(key, peers.call(bridgeId, { lookup, fingerprint: row.fingerprint }, String(row.generation)).then(raw => {
-          if (this.shuttingDown || !raw || typeof raw !== "object" || !("outcome" in raw)) return;
-          if (raw.outcome === "rejected") this.runs.rejectPeerChild(key);
-          if ((raw.outcome === "settled" || raw.outcome === "admitted") && "sessionId" in raw &&
-              typeof raw.sessionId === "string" && raw.sessionId.startsWith(`${bridgeId}/`)) {
-            const receipt = peerAdmission(bridgeId, raw.sessionId.slice(bridgeId.length + 1), raw);
-            this.runs.acceptPeerChild(key, receipt.runId, receipt.sessionId, raw.outcome === "settled");
-          }
-        }).catch(() => { /* still uncertain */ }).finally(() => this.reconciling.delete(key)));
-      }
-      return this.reconciling.get(key);
-    }));
+    const background = policyId === undefined;
+    if (background && this.reconcilingPeerPage) return;
+    // Advance even when every row is skipped or remains unresolved. A policy's
+    // preflight is separate: its concurrency cap fits in one page.
+    const page = this.runs.pendingPeerChildren(policyId, background ? this.peerAdmissionCursor : undefined);
+    if (background) this.peerAdmissionCursor = page?.next;
+    if (!page?.rows.length) return;
+    if (background) this.reconcilingPeerPage = true;
+    try {
+      const linked = peers.list();
+      await Promise.all(page.rows.map(row => {
+        const key = String(row.id);
+        const [bridgeId, lookup] = key.split("/");
+        if (!linked.some(p => p.bridgeId === bridgeId && (p.generation ?? "legacy") === row.generation &&
+            p.capabilities?.includes("delegatePolicy"))) return;
+        if (!this.reconciling.has(key)) {
+          this.reconciling.set(key, peers.call(bridgeId, { lookup, fingerprint: row.fingerprint }, String(row.generation)).then(raw => {
+            if (this.shuttingDown || !raw || typeof raw !== "object" || !("outcome" in raw)) return;
+            if (raw.outcome === "rejected") this.runs.rejectPeerChild(key);
+            if ((raw.outcome === "settled" || raw.outcome === "admitted") && "sessionId" in raw &&
+                typeof raw.sessionId === "string" && raw.sessionId.startsWith(`${bridgeId}/`)) {
+              const receipt = peerAdmission(bridgeId, raw.sessionId.slice(bridgeId.length + 1), raw);
+              this.runs.acceptPeerChild(key, receipt.runId, receipt.sessionId, raw.outcome === "settled");
+            }
+          }).catch(() => { /* still uncertain */ }).finally(() => this.reconciling.delete(key)));
+        }
+        return this.reconciling.get(key);
+      }));
+    } finally {
+      if (background) this.reconcilingPeerPage = false;
+    }
   }
 
   /** Outbound calls take their identity from the local per-chat MCP token, never from arguments. */
