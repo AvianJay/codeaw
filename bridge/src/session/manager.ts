@@ -2,7 +2,7 @@ import type { Task, Attempt } from "../companion/tasks.js";
 import { digest } from "../runtime/controls.js";
 import { TurnControl } from "./turn-control.js";
 import { ClientRegistry } from "./clients.js";
-import { QuotaRecovery, quotaError, cpaProvider } from "./quota.js";
+import { QuotaRecovery, quotaError, cpaProvider, retryDelay, continuationBackoff } from "./quota.js";
 import { Permissions, type McpConfirmation, type PendingRequest } from "./permissions.js";
 import { highEffort, providerFailure, RuntimeDenied, type Policy } from "../runtime/budget.js";
 import { RunContext } from "../runtime/context.js";
@@ -255,6 +255,7 @@ export class SessionManager implements AgentHandlers, McpHost {
   private readonly quotaContinuations = new Map<string, Promise<void>>();
   private readonly recovery = new QuotaRecovery();
   private readonly quotaAvailable = new Set<string>();
+  private readonly quotaTimers = new Map<string, NodeJS.Timeout>();
   private readonly native = new NativeActivity();
   /** Activity times recovered from logs saved before `activityAt` existed; null = none found. */
   private readonly recovered = new Map<string, string | null>();
@@ -445,10 +446,14 @@ export class SessionManager implements AgentHandlers, McpHost {
     const metas = new Map<string, SessionMeta>();
     for (const meta of this.store.listMetas()) metas.set(meta.id, meta);
     for (const session of this.sessions.values()) metas.set(session.id, session.meta);
-    let found = false;
+    let found = false, next = Infinity;
     for (const meta of metas.values()) {
       if (meta.quotaBlocked?.provider !== provider || meta.connection === "desktop") continue;
       found = true;
+      // The provider's own retry time, or the backoff of a continuation that failed,
+      // outranks quota that may belong to another account than this chat's.
+      const retryAt = meta.quotaBlocked.retryAt ?? 0;
+      if (retryAt > Date.now()) { next = Math.min(next, retryAt); continue; }
       const s = this.sessions.get(meta.id) ?? this.fromDisk(meta.id);
       if (!s || s.turn || s.pending.size > 0 || s.queue.length > 0 || s.desktop?.connected) continue;
       const running = this.quotaContinuations.get(s.id);
@@ -459,6 +464,29 @@ export class SessionManager implements AgentHandlers, McpHost {
       if (!this.quotaAvailable.has(provider) || this.shuttingDown) break;
     }
     if (!found) this.quotaAvailable.delete(provider);
+    this.recheckQuota(provider, next);
+  }
+
+  /** A recovery signal comes once. Chats it found too early are looked at again when due. */
+  private recheckQuota(provider: string, at: number): void {
+    clearTimeout(this.quotaTimers.get(provider));
+    this.quotaTimers.delete(provider);
+    if (!Number.isFinite(at) || this.shuttingDown) return;
+    const timer = setTimeout(() => {
+      this.quotaTimers.delete(provider);
+      if (this.quotaAvailable.has(provider)) void this.continueQuotaBlocked(provider);
+    }, Math.min(Math.max(0, at - Date.now()), 2 ** 31 - 1));
+    timer.unref();
+    this.quotaTimers.set(provider, timer);
+  }
+
+  private blockQuota(s: BridgeSession, provider: string, promptId: string, message: string): void {
+    const at = Date.now(), wait = retryDelay(message);
+    this.quotaAvailable.delete(provider);
+    // The stated wait is rounded to seconds, and arriving a moment early costs a backoff.
+    s.meta.quotaBlocked = { provider, promptId, at, ...(wait ? { retryAt: at + wait + 5000 } : {}) };
+    this.cpa?.markProviderUnavailable(provider);
+    this.saveMeta(s, true);
   }
 
   /** Whether a chat exists in codeaw (and was not deleted). */
@@ -580,6 +608,14 @@ export class SessionManager implements AgentHandlers, McpHost {
     } catch {
       // runTurn records the error and re-arms quotaBlocked when it is another quota failure.
     }
+    const meta: SessionMeta = s.meta;
+    const again = meta.quotaBlocked;
+    if (again?.promptId !== promptId) return;
+    // The provider looked recovered and this chat still hit its limit. The same evidence
+    // would send this prompt again after every poll, so each failure in a row waits longer.
+    again.failures = (blocked.failures ?? 0) + 1;
+    again.retryAt = Math.max(again.retryAt ?? 0, Date.now() + continuationBackoff(again.failures));
+    this.saveMeta(s, true);
   }
 
   async shutdown(): Promise<void> {
@@ -587,6 +623,8 @@ export class SessionManager implements AgentHandlers, McpHost {
     if (this.sweepTimer) clearInterval(this.sweepTimer);
     if (this.reconcileTimer) clearInterval(this.reconcileTimer);
     if (this.followTimer) clearInterval(this.followTimer);
+    for (const timer of this.quotaTimers.values()) clearTimeout(timer);
+    this.quotaTimers.clear();
     for (const s of this.sessions.values()) {
       if (s.workTimer) clearTimeout(s.workTimer);
       s.turn?.control?.close();
@@ -1914,10 +1952,7 @@ export class SessionManager implements AgentHandlers, McpHost {
     if (s) {
       const provider = cpaProvider(s.meta);
       if (!s.turn?.cancelled && provider && quotaError(message)) {
-        this.quotaAvailable.delete(provider);
-        s.meta.quotaBlocked = { provider, promptId: s.turn?.promptId ?? crypto.randomUUID(), at: Date.now() };
-        this.cpa?.markProviderUnavailable(provider);
-        this.saveMeta(s, true);
+        this.blockQuota(s, provider, s.turn?.promptId ?? crypto.randomUUID(), message);
       }
       this.appendEvent(s, { type: "error", message });
     }
@@ -3095,11 +3130,8 @@ export class SessionManager implements AgentHandlers, McpHost {
         const message = errorMessage(error);
         const provider = cpaProvider(s.meta);
         if (!task && !turn.cancelled && provider && quotaError(message)) {
-          this.quotaAvailable.delete(provider);
           this.supersedeQuota(s);
-          s.meta.quotaBlocked = { provider, promptId, at: Date.now() };
-          this.cpa?.markProviderUnavailable(provider);
-          this.saveMeta(s, true);
+          this.blockQuota(s, provider, promptId, message);
         }
         if (s.meta.quotaBlocked?.promptId === promptId) this.runs.transition(runId, "paused", "quota");
         else this.runs.transition(runId, "failed", control.timedOut ? "timeout" : error instanceof RuntimeDenied ? "budget" : providerFailure(message));

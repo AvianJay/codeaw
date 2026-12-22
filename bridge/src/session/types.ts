@@ -86,7 +86,13 @@ export interface SessionMeta {
   /** Created by editing `messageId` of another chat; `promptId` deduplicates retried edits. */
   forkedFrom?: { sessionId: string; messageId: string; promptId: string };
   /** A provider quota error stopped this prompt; bridge can continue it after recovery. */
-  quotaBlocked?: { provider: string; promptId: string; at: number };
+  quotaBlocked?: {
+    provider: string; promptId: string; at: number;
+    /** No automatic continuation before this time, whatever the provider's quota shows. */
+    retryAt?: number;
+    /** Automatic continuations in a row that hit the limit again. */
+    failures?: number;
+  };
   /** Files the agent showed in this chat; paired devices may read them outside the workspaces. */
   shared?: string[];
   /** Per-chat bridge-side permission auto-accept override; omitted inherits agent/global default. */

@@ -7,6 +7,7 @@ import { providerFailure } from "../src/runtime/budget.js";
 import { RunLedger } from "../src/runtime/runs.js";
 import { openDatabase } from "../src/runtime/sqlite.js";
 import { extId, parseExtId } from "../src/session/identity.js";
+import { continuationBackoff, retryDelay } from "../src/session/quota.js";
 import { newFakeSession, promptText, startTestBridge, TestClient, type TestBridge } from "./helpers.js";
 
 const session = { id: "fake:opaque:1", agentId: "fake", backendId: "opaque:1" };
@@ -29,7 +30,26 @@ async function connect(opts: Parameters<typeof startTestBridge>[0] = {}) {
   c = await TestClient.connect(tb.url, tb.tokenFor("phone"));
   return { client: c, manager: tb.bridge.manager, sessionId: (await newFakeSession(c, tb.home, { agentId: opts.agentId ?? "fake" })).sessionId as string };
 }
+/** Makes the agent refuse the next `count` prompts as a provider would. */
+function failPrompts(count: number, message: string) {
+  const agent = tb!.bridge.registry.get("claude-acp");
+  const request = agent.request.bind(agent);
+  const seen = { prompts: 0 };
+  vi.spyOn(agent, "request").mockImplementation((method: string, ...rest: any[]) =>
+    method === "session/prompt" && seen.prompts++ < count ? Promise.reject(new Error(message)) : (request as any)(method, ...rest));
+  return seen;
+}
+let skew = 0;
+/** Moves the clock forward without stopping it. */
+function clock(ms: number) {
+  if (!skew) {
+    const now = Date.now.bind(Date);
+    vi.spyOn(Date, "now").mockImplementation(() => now() + skew);
+  }
+  skew += ms;
+}
 afterEach(async () => {
+  skew = 0;
   c?.close(); c = undefined;
   await tb?.stop(); tb = undefined;
   vi.restoreAllMocks();
@@ -285,6 +305,45 @@ describe("bridge run recording", () => {
     expect(manager.runDetails({ ...original }).budget).toMatchObject({ models: 1 });
   });
 
+  it("holds an automatic continuation until the provider's own retry time, past the time limit", async () => {
+    const { client, sessionId, manager } = await connect({ agentId: "claude-acp" });
+    const limited = failPrompts(1, "API Error: Request rejected (429) · This request would exceed your account's rate limit. Please try again later. (retry after 1h58m34s)");
+    await expect(client.request("session/prompt", promptText(sessionId, "echo work"))).rejects.toThrow();
+    const blocked = (manager as any).sessions.get(sessionId).meta.quotaBlocked;
+    expect(blocked.retryAt - blocked.at).toBe(7_114_000 + 5000);
+    // Another account of the same provider has quota. That proves nothing for this chat.
+    await manager.continueQuotaBlocked("claude");
+    expect(manager.listRuns({ sessionId }).runs).toMatchObject([{ state: "paused", reason: "quota", attempt: 1 }]);
+    expect(limited.prompts).toBe(1);
+    clock(7_100_000);
+    await manager.continueQuotaBlocked("claude");
+    expect(limited.prompts).toBe(1);
+    clock(20_000);
+    await manager.continueQuotaBlocked("claude");
+    expect(manager.listRuns({ sessionId }).runs).toMatchObject([{ state: "completed", attempt: 2 }]);
+    expect((manager as any).sessions.get(sessionId).meta.quotaBlocked).toBeUndefined();
+  });
+
+  it("waits longer after each automatic continuation that hits the limit again", async () => {
+    const { client, sessionId, manager } = await connect({ agentId: "claude-acp" });
+    const limited = failPrompts(3, "All credentials for model pinned/claude are cooling down (last error: rate_limit_error)");
+    const marker = () => (manager as any).sessions.get(sessionId).meta.quotaBlocked;
+    await expect(client.request("session/prompt", promptText(sessionId, "echo work"))).rejects.toThrow();
+    expect(marker()).not.toHaveProperty("retryAt");
+    for (const [minutes, prompts] of [[15, 2], [30, 3]]) {
+      await manager.continueQuotaBlocked("claude");
+      expect(limited.prompts).toBe(prompts);
+      expect(Math.round((marker().retryAt - marker().at) / 60_000)).toBe(minutes);
+      // The provider still looks recovered at every later poll.
+      await manager.continueQuotaBlocked("claude");
+      expect(limited.prompts).toBe(prompts);
+      clock(minutes * 60_000 + 1000);
+    }
+    await manager.continueQuotaBlocked("claude");
+    expect(manager.listRuns({ sessionId }).runs).toMatchObject([{ state: "completed", attempt: 4 }]);
+    expect(marker()).toBeUndefined();
+  });
+
   it("ignores desktop history and repeated snapshots, but records live native state", async () => {
     const { sessionId, manager } = await connect();
     const backend = parseExtId(sessionId).backendId;
@@ -304,6 +363,18 @@ describe("durable decisions and budgets", () => {
   it("separates quota failures from authentication, context and overload", () => {
     expect(["429", "RESOURCE_EXHAUSTED", "401 quota", "context_length_exceeded", "503 capacity", "offline"].map(providerFailure))
       .toEqual(["rate_limit", "quota", "auth", "context", "overload", "provider"]);
+  });
+
+  it("reads the wait a provider asks for, and nothing from a date or an unrelated number", () => {
+    expect([
+      "Request rejected (429) · Please try again later. (retry after 1h58m34s)", "Retry-After: 120", "retry after 120.",
+      "Please retry in 36.8s.", "try again in 5 minutes", "retry_after=500ms", "Retry after 1 h 2 min",
+    ].map(retryDelay)).toEqual([7_114_000, 120_000, 120_000, 36_800, 300_000, 500, 3_720_000]);
+    expect([
+      "Please try again later.", "retry after 2026-12-22T09:20:00Z", "try again at 5:20 PM", "retry after 12:30",
+      "retry after 3 attempts", "retry after 0s", "retry after 400d",
+    ].map(retryDelay)).toEqual(Array(7).fill(undefined));
+    expect([0, 1, 2, 3, 4, 9].map(continuationBackoff).map(ms => ms / 60_000)).toEqual([0, 15, 30, 60, 120, 120]);
   });
 
   it("reserves the last remaining model call for a queued child", () => {
@@ -408,11 +479,30 @@ describe("durable decisions and budgets", () => {
     ledger.close();
     const again = open(dir);
     again.start(root, "resume", "root");
-    expect(again.budget(root)).toEqual(before);
+    expect(again.budget(root)).toEqual({ ...before, deadline: expect.any(Number) });
     expect(before).toMatchObject({ tokens: 15, usage: "partial", models: 2, tools: 1, children: 1 });
     expect(() => again.consume(root, "tools")).toThrow(/exhausted/);
     expect(() => again.consume(root, "models")).toThrow(/exhausted/);
     expect(again.available).toBe(true);
+  });
+
+  it("gives a quota resume a new time limit but no new calls, and none to a cancelled root", () => {
+    const ledger = new RunLedger(home(), { modelCalls: 2, minutes: 30 });
+    ledgers.push(ledger);
+    const root = ledger.create(session, "root", "interactive")!, stopped = ledger.create(session, "stopped", "interactive")!;
+    for (const [id, prompt] of [[root, "root"], [stopped, "stopped"]]) {
+      ledger.start(id, prompt);
+      ledger.consume(id, "models");
+      ledger.transition(id, "paused", "quota");
+    }
+    ledger.cancelTree(stopped);
+    const { deadline } = ledger.budget(root)!;
+    clock(5 * 3_600_000);
+    expect(() => ledger.start(stopped, "again", "stopped")).toThrow(/cancelled/);
+    expect(ledger.start(root, "resume", "root")).toBe(root);
+    expect(Number(ledger.budget(root)!.deadline) - Number(deadline)).toBeGreaterThanOrEqual(5 * 3_600_000);
+    ledger.consume(root, "models");
+    expect(() => ledger.consume(root, "models")).toThrow(/exhausted/);
   });
 
   it("blocks unattended delegation and shares the daily cap across schedules", () => {

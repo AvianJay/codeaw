@@ -285,6 +285,7 @@ class UserMessageView extends StatelessWidget {
     }
     final badges = <String>[
       if (m.sourceSessionId != null) '來自 ${m.sourceSessionId!.split(':').first} 對話',
+      if (m.autoContinue) '額度恢復後自動接續',
       if (m.steered) '插入回合中',
       if (m.queued && m.dequeued == null) '排隊中',
       if (m.dequeued == 'cancelled') '已取消',

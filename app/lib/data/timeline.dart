@@ -57,6 +57,9 @@ class MessageItem extends TimelineItem {
 
   /// A companion wake-up (`{scheduleId, label, silentAllowed}`): the bridge sent this, not the user.
   Map<String, dynamic>? wakeup;
+
+  /// The bridge sent this after a quota pause; the user did not type it.
+  bool autoContinue = false;
   bool queued = false;
   bool steered = false;
   String? receipt;
@@ -756,6 +759,7 @@ class Timeline extends ChangeNotifier {
                 if (m.replyTurnId != null) 'replyTurnId': m.replyTurnId,
                 if (m.sourceSessionId != null) 'sourceSessionId': m.sourceSessionId,
                 if (m.wakeup != null) 'wakeup': m.wakeup,
+                if (m.autoContinue) 'autoContinue': true,
                 'queued': m.queued,
                 'steered': m.steered,
                 'receipt': m.receipt,
@@ -880,6 +884,7 @@ class Timeline extends ChangeNotifier {
                 ..replyTurnId = j['replyTurnId'] as String?
                 ..sourceSessionId = j['sourceSessionId'] as String?
                 ..wakeup = (j['wakeup'] as Map?)?.cast<String, dynamic>()
+                ..autoContinue = j['autoContinue'] == true
                 ..queued = j['queued'] == true
                 ..steered = j['steered'] == true
                 ..receipt = j['receipt'] as String?
@@ -1185,6 +1190,7 @@ class Timeline extends ChangeNotifier {
           item.replyTurnId ??= codeaw['turnPromptId'] as String?;
           item.sourceSessionId ??= codeaw['sourceSessionId'] as String?;
           item.wakeup ??= (codeaw['wakeup'] as Map?)?.cast<String, dynamic>();
+          if (codeaw['autoContinue'] == true) item.autoContinue = true;
           if (codeaw['queued'] is bool) item.queued = codeaw['queued'] as bool;
           if (codeaw['steered'] is bool) item.steered = codeaw['steered'] as bool;
           if (codeaw['receipt'] == 'read') item.receipt = 'read';

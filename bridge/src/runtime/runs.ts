@@ -223,7 +223,7 @@ export class RunLedger {
         if (run.kind === "delegated") throw new RuntimeDenied("Missing parent budget");
         reserve(db, run, undefined, this.policy);
       }
-      startAttempt(db, run, this.policy);
+      startAttempt(db, run, this.policy, !!retryOf);
       this.change(db, run, "running", undefined, false, retryOf ? prompt : undefined);
       return run.runId;
     }));

@@ -718,11 +718,15 @@ work is observed, not governed by these limits.
 `managedQuota: true` tells clients not to send a second automatic continuation.
 Recovery uses the bridge's saved CPA configuration and provider-level main
 windows, not proof of availability for a specific account. A cached success
-from before a failure is not recovery evidence. Authentication, context and
+from before a failure is not recovery evidence. A wait stated in the error
+(`retry after 1h58m34s`, `Retry-After: 120`) holds the continuation until it
+has passed, because the session's model may be pinned to one account or have a
+limit of its own. An automatic continuation that hits the limit again holds the
+next one for 15 minutes, doubling up to two hours. Authentication, context and
 overload errors do not trigger quota recovery. A supported paused root resumes
-with its original budget and a new attempt, not a new allowance. Delegated,
-scheduled, observed and uncertain work is not automatically retried. A new
-user prompt supersedes the pending marker.
+with the calls it already spent, a new attempt and a new time limit, not a new
+call allowance. Delegated, scheduled, observed and uncertain work is not
+automatically retried. A new user prompt supersedes the pending marker.
 
 ## Prompts
 
@@ -1589,7 +1593,8 @@ replenishment: clients keep the received percentage until refreshed.
 The bridge polls its saved CPA configuration every 30 seconds, including when no
 client is connected. If a session ends with a recognizable provider quota error,
 the bridge records that session and, for eligible runs, sends a `繼續` prompt after the provider's
-reported main windows recover. A deliberate user prompt replaces the pending
+reported main windows recover and any wait the error itself stated has passed. The
+logged prompt carries `_meta.codeaw.autoContinue: true`. A deliberate user prompt replaces the pending
 automatic continuation. The app still shares one CPA controller between chat and
 usage screens; its foreground polling remains as a display refresh and skips
 overlapping automatic requests. Each provider/window is averaged independently,

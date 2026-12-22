@@ -99,6 +99,42 @@ void main() {
     expect(c.quotaContinuationPending, isFalse);
   });
 
+  testWidgets(
+    'marks a continuation the bridge sent as not typed by the user, also from the cache',
+    (tester) async {
+      final t = Timeline()
+        ..apply('session/update', {
+          'update': {
+            'sessionUpdate': 'user_message_chunk',
+            'content': {'type': 'text', 'text': '繼續'},
+            '_meta': {
+              'codeaw': {'mid': 'u-p1', 'promptId': 'p1', 'autoContinue': true},
+            },
+          },
+        })
+        ..apply('session/update', {
+          'update': {
+            'sessionUpdate': 'user_message_chunk',
+            'content': {'type': 'text', 'text': '繼續'},
+            '_meta': {
+              'codeaw': {'mid': 'u-p2', 'promptId': 'p2'},
+            },
+          },
+        });
+      final restored = Timeline.fromSnapshot(t.toSnapshot());
+      final [auto, typed] = restored.items.whereType<MessageItem>().toList();
+      expect([auto.autoContinue, typed.autoContinue], [true, false]);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Column(children: [UserMessageView(auto), UserMessageView(typed)]),
+          ),
+        ),
+      );
+      expect(find.text('額度恢復後自動接續'), findsOneWidget);
+    },
+  );
+
   test(
     'full replay keeps authoritative order and unconfirmed sends at the bottom',
     () {

@@ -106,11 +106,15 @@ export function budgetView(db: Database, id: string) {
     usage: !reports ? "unknown" : unknown || Number(reports) < Number(models) ? "partial" : "reported" };
 }
 
-export function startAttempt(db: Database, run: Run, policy: Policy) {
+export function startAttempt(db: Database, run: Run, policy: Policy, resumed = false) {
   const row = current(db, run.runId), max = profile(row);
-  if (row.cancelled || (row.deadline && Number(row.deadline) <= Date.now())) throw new RuntimeDenied("Root budget expired or cancelled");
+  // Waiting for a provider's quota is not work. A paused root comes back with the calls
+  // it already spent and a new time limit: under the old one, no wait longer than the
+  // limit itself could ever resume.
+  const renew = resumed && run.rootRunId === run.runId;
+  if (row.cancelled || (!renew && row.deadline && Number(row.deadline) <= Date.now())) throw new RuntimeDenied("Root budget expired or cancelled");
   if (row.worker) capacity(db, run.runId, !!row.high, policy, String(row.id), max);
-  if (!row.deadline) db.prepare("UPDATE budgets SET deadline=? WHERE id=?").run(Date.now() + max.minutes * 60_000, String(row.id));
+  if (renew || !row.deadline) db.prepare("UPDATE budgets SET deadline=? WHERE id=?").run(Date.now() + max.minutes * 60_000, String(row.id));
 }
 
 /** Called immediately before each observable model dispatch or native tool invocation. */
