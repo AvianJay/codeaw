@@ -48,8 +48,8 @@ export function isUnavailable(error: unknown): boolean {
   return ["ENOENT", "ECONNREFUSED", "ECONNRESET", "EPIPE"].includes((error as NodeJS.ErrnoException).code ?? "");
 }
 
-export async function runningStatus(file: string): Promise<any | undefined> {
-  try { return await requestControl(file, { command: "status" }, 1500); }
+export async function runningStatus(file: string, timeout = 1500): Promise<any | undefined> {
+  try { return await requestControl(file, { command: "status" }, timeout); }
   catch (err) { if (isUnavailable(err)) return undefined; throw err; }
 }
 

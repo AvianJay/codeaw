@@ -50,6 +50,7 @@ $ErrorActionPreference = 'Stop'
 $utf8 = [Text.UTF8Encoding]::new($false)
 $installerProcess = $null
 $restart = $true
+$exitCode = 1
 function Save-Attempt([string]$State, [int]$Code) {
     # A late watcher must never overwrite the receipt of a newer attempt.
     $current = [IO.File]::ReadAllText($receiptFile) | ConvertFrom-Json
@@ -60,6 +61,30 @@ function Save-Attempt([string]$State, [int]$Code) {
     $temporary = $receiptFile + '.' + $PID + '.tmp'
     [IO.File]::WriteAllText($temporary, ($attempt | ConvertTo-Json -Compress), $utf8)
     [IO.File]::Replace($temporary, $receiptFile, [NullString]::Value)
+}
+function Start-Tray {
+    $start = [Diagnostics.ProcessStartInfo]::new()
+    $start.FileName = Join-Path $installDirectory 'codeaw-bridge.exe'
+    $start.Arguments = $restartArguments
+    $start.WorkingDirectory = $installDirectory
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    # The short-lived tray CLI waits for the native ready file. If it fails
+    # after starting the bridge, retry only that CLI to attach to the same profile.
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    foreach ($delay in 0, 1000, 3000) {
+        if ($delay) { Start-Sleep -Milliseconds $delay }
+        $remaining = 60000 - $watch.ElapsedMilliseconds
+        if ($remaining -le 0) { break }
+        try { $process = [Diagnostics.Process]::Start($start) } catch { continue }
+        try {
+            # Never race a still-running CLI or kill its background bridge.
+            if (-not $process.WaitForExit([int]$remaining)) { break }
+            if ($process.ExitCode -eq 0) { return }
+            [Console]::Error.WriteLine('[updater] tray command exited (' + $process.ExitCode + ').')
+        } finally { $process.Dispose() }
+    }
+    throw 'Tray startup failed'
 }
 try {
     $mutex = [Threading.Mutex]::new($false, $mutexName)
@@ -92,36 +117,31 @@ try {
     $start.CreateNoWindow = $true
     $installerProcess = [Diagnostics.Process]::Start($start)
     if (-not $installerProcess.WaitForExit($installTimeout)) { throw 'Install timed out' }
-    $code = $installerProcess.ExitCode
-    if ($code -ne 0) { Save-Attempt 'failed' $code }
-    else { Save-Attempt 'installed' 0 }
-    [Console]::WriteLine('[updater] installer exited (' + $code + ').')
+    $exitCode = $installerProcess.ExitCode
+    [Console]::WriteLine('[updater] installer exited (' + $exitCode + ').')
 } catch {
     # Fixed diagnostics only: process errors can otherwise reproduce command lines.
     if ($installerProcess -and -not $installerProcess.HasExited) {
         try { $installerProcess.Kill(); $restart = $installerProcess.WaitForExit(5000) } catch { $restart = $false }
     }
-    try { Save-Attempt 'failed' 1 } catch {}
     [Console]::Error.WriteLine('[updater] installation failed; automatic retry paused.')
 } finally {
     if ($installerProcess) { $installerProcess.Dispose() }
+    if ($restart) {
+        try {
+            Start-Tray
+            [Console]::WriteLine('[updater] tray ready.')
+        } catch {
+            [Console]::Error.WriteLine('[updater] bridge restart failed; launch the installed shortcut.')
+            if ($exitCode -eq 0) { $exitCode = 1 }
+        }
+    }
+    try {
+        if ($exitCode -eq 0) { Save-Attempt 'installed' 0 }
+        else { Save-Attempt 'failed' $exitCode }
+    } catch { [Console]::Error.WriteLine('[updater] could not save update result.') }
     if ($owned) { $mutex.ReleaseMutex() }
     if ($mutex) { $mutex.Dispose() }
-}
-if ($restart) {
-    try {
-        $start = [Diagnostics.ProcessStartInfo]::new()
-        $start.FileName = Join-Path $installDirectory 'codeaw-bridge.exe'
-        $start.Arguments = $restartArguments
-        $start.WorkingDirectory = $installDirectory
-        $start.UseShellExecute = $false
-        $start.CreateNoWindow = $true
-        $process = [Diagnostics.Process]::Start($start)
-        $process.Dispose()
-    } catch {
-        try { Save-Attempt 'failed' 1 } catch {}
-        [Console]::Error.WriteLine('[updater] bridge restart failed; launch the installed shortcut.')
-    }
 }
 `;
 }

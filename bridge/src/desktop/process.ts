@@ -84,13 +84,19 @@ export function bridgeInvocation(): { executable: string; args: string[] } {
     source ? entry.replace(/\.js$/, ".ts") : entry] };
 }
 
+const BACKGROUND_START_TIMEOUT = 10_000;
+
 export async function startBackground(file: string, options: { port?: number; tray?: boolean; debug?: boolean } = {}) {
-  for (let attempt = 0; attempt < 100; attempt++) {
-    const existing = await runningStatus(file);
+  // The control pipe opens before synchronous startup work finishes. Give a
+  // connected probe the remaining startup budget, not the short CLI status timeout.
+  const existingDeadline = Date.now() + BACKGROUND_START_TIMEOUT;
+  for (;;) {
+    const remaining = existingDeadline - Date.now();
+    if (remaining <= 0) throw new Error("Existing bridge did not finish starting or stopping");
+    const existing = await runningStatus(file, remaining);
     if (!existing) break;
     if (existing.state === "running") return existing;
     if (existing.state === "error") throw new Error("Bridge is in an error state. Fix the config and run codeaw-bridge restart.");
-    if (attempt === 99) throw new Error("Existing bridge did not finish starting or stopping");
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
   const home = path.dirname(file);
@@ -120,13 +126,15 @@ export async function startBackground(file: string, options: { port?: number; tr
       child.unref();
     } finally { fs.closeSync(fd); }
   }
-  for (let attempt = 0; attempt < 100; attempt++) {
+  const startupDeadline = Date.now() + BACKGROUND_START_TIMEOUT;
+  for (;;) {
     if (error) throw error;
-    const status = await runningStatus(file);
+    const remaining = startupDeadline - Date.now();
+    if (remaining <= 0) throw new Error(`Background bridge startup timed out. See ${logFile}`);
+    const status = await runningStatus(file, remaining);
     if (status?.state === "running") return status;
     if (childPid) { try { process.kill(childPid, 0); } catch { exited = true; } }
     if (exited) throw new Error(`Background bridge could not start. See ${logFile}`);
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
-  throw new Error(`Background bridge startup timed out. See ${logFile}`);
 }
