@@ -1,11 +1,11 @@
 import 'dart:async';
-import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:file_selector/file_selector.dart';
 import 'package:http/http.dart' as http;
 
 import 'upload_progress.dart';
+import 'tls_io.dart';
 
 Future<http.Response> uploadBytes(
   Uri uri,
@@ -46,14 +46,18 @@ Future<http.Response> _uploadStream(
   UploadProgressCallback? onProgress,
   required Duration timeout,
 }) async {
-  final client = HttpClient();
+  final pin = headers['X-Codeaw-Local-Pin'];
+  if (pin != null && uri.scheme != 'https') throw StateError('TLS required');
+  final client = deviceClient(pin);
   try {
     return await (() async {
       final request = await client.postUrl(uri);
       request.contentLength = length;
       request.bufferOutput = false;
       request.followRedirects = false;
-      headers.forEach((key, value) => request.headers.set(key, value));
+      headers.forEach((key, value) {
+        if (key != 'X-Codeaw-Local-Pin') request.headers.set(key, value);
+      });
       onProgress?.call(0, length);
       const chunkSize = 64 * 1024;
       var sent = 0;

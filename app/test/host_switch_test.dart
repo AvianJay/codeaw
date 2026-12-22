@@ -129,6 +129,41 @@ void main() {
 
   setUp(() => FlutterSecureStorage.setMockInitialValues({}));
 
+  test('a stale switcher row cannot re-add a forgotten device grant', () async {
+    final main = _host('first').withUrls(['wss://primary/acp'], bridgeId: 'main');
+    final grant = HostConfig(
+      name: 'worker', urls: ['wss://worker/acp'], deviceId: 'worker-phone',
+      deviceName: 'test', token: 'test-worker', bridgeId: 'peer', importedFrom: 'main',
+    );
+    final store = HostStore();
+    await store.save(HostLibrary(hosts: [main, grant]));
+    final state = _state(store: store);
+    addTearDown(state.dispose);
+    await state.load();
+    await state.setHost(grant);
+    await state.forget();
+    await expectLater(state.setHost(grant), throwsStateError);
+    expect(await state.activateInboxHost(grant), isFalse);
+    expect((await store.load()).hosts.single.bridgeId, 'main');
+    expect((await store.load()).hidden, {'peer'});
+  });
+
+  test('notification taps resolve only on their saved originating bridge', () async {
+    final opened = <String>[];
+    final state = AppState(HostStore(), openSession: opened.add, createClient: _Client.new);
+    addTearDown(state.dispose);
+    final first = _host('first').withUrls(['ws://first/acp'], bridgeId: 'first');
+    await state.setHost(first);
+    await state.setHost(_host('second').withUrls(['ws://second/acp'], bridgeId: 'second'));
+    await state.openBridgeSession('first', 'fake:one');
+    expect(state.host, first);
+    expect(opened, ['fake:one']);
+    await state.forget();
+    await state.openBridgeSession('first', 'fake:one');
+    expect(state.host?.bridgeId, 'second');
+    expect(opened, ['fake:one']);
+  });
+
   test(
     'existing single-computer pairing loads and survives adding a second computer',
     () async {

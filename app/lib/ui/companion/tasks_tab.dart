@@ -25,8 +25,9 @@ const _status = {
 };
 
 class TasksTab extends StatefulWidget {
-  const TasksTab({super.key, required this.api});
+  const TasksTab({super.key, required this.api, this.taskId});
   final CompanionApi api;
+  final String? taskId;
   @override
   State<TasksTab> createState() => _TasksTabState();
 }
@@ -89,6 +90,11 @@ class _TasksTabState extends State<TasksTab> {
       final data = s.data!;
       final paused = data['paused'] == true;
       final tasks = _rows(data['tasks']).reversed.toList();
+      final selected = tasks.where((t) => t['id'] == widget.taskId).firstOrNull;
+      if (selected != null) {
+        tasks.remove(selected);
+        tasks.insert(0, selected);
+      }
       if (s.connectionState == ConnectionState.done &&
           tasks.any(
             (t) => _rows(t['history']).firstOrNull?['status'] == 'running',
@@ -142,6 +148,7 @@ class _TasksTabState extends State<TasksTab> {
             ),
             if (paused) const Text('對話與排程已暫停，進行中的回合會繼續。'),
             const SizedBox(height: 8),
+            if (widget.taskId != null && selected == null) const Text('找不到指定的任務'),
             FilledButton.tonalIcon(
               onPressed: busy ? null : () => add(data),
               icon: const Icon(Icons.add),
@@ -151,6 +158,7 @@ class _TasksTabState extends State<TasksTab> {
               tile(t, paused, tasks),
             if (tasks.any((t) => t['state'] == 'archived'))
               ExpansionTile(
+                initiallyExpanded: selected?['state'] == 'archived',
                 title: const Text('已封存'),
                 children: [
                   for (final t in tasks.where((t) => t['state'] == 'archived'))
@@ -177,6 +185,7 @@ class _TasksTabState extends State<TasksTab> {
     final last = history.firstOrNull?['status'];
     return ExpansionTile(
       key: PageStorageKey(t['id']),
+      initiallyExpanded: t['id'] == widget.taskId,
       title: Text(t['label']),
       subtitle: Text(
         [

@@ -197,6 +197,25 @@ Widget _wrap(AppState state, Widget child) => AppScope(
 );
 
 void main() {
+  test('inbox links attach only the selected tab; a stale ID never starts a shell', () async {
+    final client = _TerminalClient();
+    addTearDown(client.dispose);
+    for (final id in ['a', 'b']) {
+      await client.request('_codeaw/terminal/open', {'creationId': id, 'cwd': _cwd});
+    }
+    final requested = client.sessions.keys.first;
+    expect(client.activeId, isNot(requested));
+    client.opens.clear();
+    final hub = TerminalHub(client);
+    addTearDown(hub.dispose);
+    await hub.show(terminalId: requested);
+    expect(hub.active!.terminalId, requested);
+    expect(client.opens.single['terminalId'], requested);
+    await hub.show(terminalId: 'gone', cwd: _cwd);
+    expect(hub.active, isNull);
+    expect(hub.error, isNotNull);
+    expect(client.opens, hasLength(1));
+  });
   testWidgets(
     'selects a workspace, sends shortcuts and disables input offline at phone width',
     (tester) async {

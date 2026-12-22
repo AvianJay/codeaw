@@ -410,6 +410,16 @@ void main() {
       payload: plugin.session,
     ));
     expect(opened, ['fake:one']);
+    final bridgeId = 'b_${'a' * 32}';
+    client.host = client.host.withUrls(client.host.urls, bridgeId: bridgeId);
+    notifier.onOpenBridgeSession = (owner, session) => opened.add('$owner/$session');
+    client.onNotice!({'sessionId': 'fake:one', 'message': 'Test'});
+    expect(plugin.session, '$bridgeId/fake:one');
+    plugin.tapped(NotificationResponse(
+      notificationResponseType: NotificationResponseType.selectedNotification,
+      payload: plugin.session,
+    ));
+    expect(opened, ['fake:one', '$bridgeId/fake:one']);
   });
 
   test('shows an agent notice in the app, and reports whether it could', () {

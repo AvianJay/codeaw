@@ -9,6 +9,8 @@ import 'package:http/http.dart' as http;
 import 'package:web_socket_channel/web_socket_channel.dart';
 
 import 'host.dart';
+import 'secure_transport.dart';
+import 'bridge_socket.dart';
 
 enum DesktopMode {
   balanced('一般'),
@@ -92,10 +94,7 @@ class RemoteDesktopController extends ChangeNotifier {
   Future<void> _incoming = Future.value();
   final _candidates = <RTCIceCandidate>[];
   final http.Client _http;
-  Map<String, String> get _headers => {
-    'Authorization': 'Bearer ${host.token}',
-    'Content-Type': 'application/json',
-  };
+  BridgeRoute? _route;
   bool get canInput => active && !loading && _socket != null;
   bool get modeAutomatic => preferredMode == null;
   bool get fpsAutomatic => preferredFps == null;
@@ -115,11 +114,11 @@ class RemoteDesktopController extends ChangeNotifier {
   ]) async {
     if (_url == null) throw StateError('電腦未連線');
     final uri = host.httpUri(_url!, path);
-    final response = await switch (method) {
-      'POST' => _http.post(uri, headers: _headers, body: jsonEncode(data)),
-      'DELETE' => _http.delete(uri, headers: _headers),
-      _ => _http.get(uri, headers: _headers),
-    }.timeout(const Duration(seconds: 20));
+    final route = await verifyRoute(host, _url!, _http);
+    final request = http.Request(method, uri)..headers['Content-Type'] = 'application/json';
+    if (method == 'POST') request.body = jsonEncode(data);
+    final response = await route.send(request, _http, token: host.token).timeout(const Duration(seconds: 20));
+    if (method == 'POST') _route = route;
     final result = response.bodyBytes.isEmpty
         ? <String, dynamic>{}
         : jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>;
@@ -235,12 +234,12 @@ class RemoteDesktopController extends ChangeNotifier {
       _sessionId = session['sessionId'] as String;
       _sessionOptions = sessionOptions;
       _socketAuthenticated = false;
-      final base = HostConfig.httpBase(_url!);
-      final socket = WebSocketChannel.connect(
+      final base = _route!.origin;
+      final socket = desktopSocket(
         base.replace(
           scheme: base.scheme == 'https' ? 'wss' : 'ws',
           path: session['socketPath'] as String,
-        ),
+        ), _route!.pin,
       );
       _socket = socket;
       _subscription = socket.stream.listen(

@@ -687,7 +687,7 @@ class _ToolCallCardState extends State<ToolCallCard> {
     };
     final exit = t.exitCode;
     final mcp = t.mcp;
-    final arguments = mcp?.arguments ?? objectMap(t.rawInput);
+    final arguments = toolArguments(mcp, t.rawInput, t.kind);
     final command = mcp == null && (t.kind == 'execute' || arguments['command'] != null);
     final inputTitle = argumentTitle(arguments) ?? (command ? commandPurpose(arguments) : null);
     final sourceTitle = toolTitle(title: t.title, name: t.name, metadata: t.meta);
@@ -822,7 +822,7 @@ class _ToolDetails extends StatelessWidget {
     final scheme = Theme.of(context).colorScheme;
     final children = <Widget>[];
     final input = t.rawInput;
-    final arguments = showInput && t.bareTitle ? (t.mcp?.arguments ?? objectMap(input)) : const {};
+    final arguments = showInput && t.bareTitle ? toolArguments(t.mcp, input, t.kind) : const {};
     if (arguments.isNotEmpty) {
       children.add(CodeBlock(code: const JsonEncoder.withIndent('  ').convert(arguments), language: 'json', maxHeight: 200));
     }

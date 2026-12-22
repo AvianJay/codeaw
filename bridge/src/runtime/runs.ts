@@ -1,16 +1,23 @@
 import { RuntimeDenied, reserve, budgetView, startAttempt, charge, report, type Policy, type providerFailure } from "./budget.js";
 import { Controls, reconcileLost } from "./controls.js";
+import { Delegations, audit, type Delegation } from "./delegation.js";
 import { logger } from "../util/log.js";
 import type { SessionMeta } from "../session/types.js";
 import { migrate, openDatabase, transaction, type Database } from "./sqlite.js";
 
 const log = logger("runs");
+const PEER_CHILD_PAGE_SIZE = 64;
+export interface PeerChildCursor { after: number; through: number }
 type Kind = "interactive" | "scheduled" | "background" | "delegated" | "observed";
 type State = "queued" | "running" | "waiting" | "paused" | "cancelling" | "completed" | "failed" | "cancelled" | "interrupted";
 type Reason = ReturnType<typeof providerFailure> | "budget" | "timeout" | "approval" | "input" | "quota" | "blocked" | "superseded" | "shutdown" | "restart" | "disconnected";
 type Session = Pick<SessionMeta, "id" | "agentId" | "backendId">;
 interface Links {
   parentRunId?: string;
+  /** A qualified parent on another Bridge. Not a local FK or a local authority. */
+  peerSourceSessionId?: string;
+  delegationPolicyId?: string;
+  delegationDeadline?: number;
   originRunId?: string;
   scheduleId?: string;
   taskId?: string;
@@ -71,6 +78,7 @@ export class RunLedger {
   get available(): boolean { return !!this.db; }
 
   readonly controls = new Controls(fn => this.access(db => transaction(db, () => fn(db))));
+  readonly delegations = new Delegations(fn => this.access(db => transaction(db, () => fn(db))));
 
   constructor(dataDir: string, private readonly policy: Policy = {}) {
     try {
@@ -145,19 +153,34 @@ export class RunLedger {
     db.prepare("INSERT INTO events VALUES (?,?,?)").run(runId, revision, JSON.stringify(event));
   }
 
-  create(session: Session, promptId: string, kind: Kind, links: Links = {}, high?: boolean, source?: string): string | undefined {
+  create(session: Session, promptId: string, kind: Kind, links: Links = {}, high?: boolean, source?: string,
+    peer?: { bridgeId: string; key: string }): string | undefined {
     return this.access(db => transaction(db, () => {
       const existing = this.input(db, session.id, promptId);
       if (existing) return existing.runId;
-      const parent = links.parentRunId ? this.read(db, links.parentRunId) : undefined;
+      if (links.peerSourceSessionId && (kind !== "delegated" || !links.parentRunId ||
+        !/^b_[0-9a-f]{32}\/[0-9a-f-]{36}$/.test(links.parentRunId) ||
+        !links.peerSourceSessionId.startsWith(links.parentRunId.slice(0, 35)))) {
+        throw new RuntimeDenied("Invalid remote parent");
+      }
+      const parent = links.parentRunId && !links.peerSourceSessionId ? this.read(db, links.parentRunId) : undefined;
       const runId = crypto.randomUUID(), now = Date.now();
       const run: Run = {
-        ...links, schemaVersion: 1, ownerRuntimeId: this.owner, runId, rootRunId: parent?.rootRunId ?? runId,
+        ...links, schemaVersion: 1, ownerRuntimeId: this.owner, runId,
+        rootRunId: parent?.rootRunId ?? (links.peerSourceSessionId ? links.parentRunId : undefined) ?? runId,
         sessionId: session.id, agentId: session.agentId, backendId: session.backendId, promptId, kind,
         attempt: 0, revision: 0, state: "queued", createdAt: now, updatedAt: now,
       };
       this.write(db, run, "run.created", promptId);
       reserve(db, run, parent, this.policy, high, source);
+      if (peer) {
+        // The admission receipt and the run commit together. A crash before the
+        // transcript cursor is written must never lose proof of execution.
+        const receipt = { bridgeId: peer.bridgeId, runId: `${peer.bridgeId}/${runId}`,
+          sessionId: `${peer.bridgeId}/${session.id}`, promptId, parentRunId: links.parentRunId };
+        if (!db.prepare("UPDATE peer_requests SET receipt=? WHERE id=? AND receipt IS NULL RETURNING id")
+          .get(JSON.stringify(receipt), peer.key)) throw new RuntimeDenied("Missing or duplicate admission");
+      }
       return runId;
     }));
   }
@@ -221,12 +244,137 @@ export class RunLedger {
     this.access(db => transaction(db, () => {
       db.prepare("DELETE FROM approvals WHERE sessionId=?").run(session);
       db.prepare("DELETE FROM operations WHERE sessionId=? AND status!='unknown'").run(session);
+      const expired = db.prepare("UPDATE delegation_policies SET revoked=1 WHERE source=? AND revoked=0 RETURNING id").all(session);
+      for (const p of expired) audit(db, { event: "source-deleted", policyId: String(p.id), sourceSessionId: session });
       db.prepare("DELETE FROM runs WHERE session=?").run(session);
       db.exec("DELETE FROM budgets WHERE id NOT LIKE 'legacy:%' AND NOT EXISTS (SELECT 1 FROM allocations WHERE budget=budgets.id)");
     }));
   }
 
   get(id: string) { return this.access(db => this.read(db, id)); }
+
+  latest(session: string): Run | undefined {
+    return this.access(db => {
+      const row = db.prepare("SELECT snapshot FROM runs WHERE session=? ORDER BY ordinal DESC LIMIT 1").get(session);
+      return row ? JSON.parse(String(row.snapshot)) : undefined;
+    });
+  }
+
+  /** Commit BEFORE dispatch. Ambiguous outcomes stay reserved even across restarts. */
+  beginPeerRequest(id: string, hash: string) {
+    return this.access(db => transaction(db, () => {
+      const previous = db.prepare("SELECT digest,receipt FROM peer_requests WHERE id=?").get(id);
+      if (previous) {
+        if (previous.digest !== hash) throw new RuntimeDenied("Remote mutationId reused for different arguments");
+        if (!previous.receipt) throw new RuntimeDenied("Remote request already attempted; inspect before retrying");
+        return { receipt: JSON.parse(String(previous.receipt)) as Record<string, unknown> };
+      }
+      db.prepare("INSERT INTO peer_requests(id,digest) VALUES (?,?)").run(id, hash);
+      return { receipt: undefined };
+    }));
+  }
+
+  completePeerRequest(id: string, receipt: Record<string, unknown>) {
+    return this.access(db => {
+      db.prepare("UPDATE peer_requests SET receipt=? WHERE id=?").run(JSON.stringify(receipt), id);
+      return true;
+    });
+  }
+
+  rejectPeerRequest(id: string, reason: string) {
+    return this.access(db => !!db.prepare(`UPDATE peer_requests SET receipt=?
+      WHERE id=? AND receipt IS NULL RETURNING id`).get(JSON.stringify({ rejected: reason }), id));
+  }
+
+  peerReceipt(id: string, fingerprint: string) {
+    return this.access(db => {
+      const row = db.prepare("SELECT receipt FROM peer_requests WHERE id=? AND digest=?").get(id, fingerprint);
+      if (!row?.receipt) return { outcome: "uncertain" };
+      const receipt = JSON.parse(String(row.receipt));
+      if (receipt.rejected) return { outcome: "rejected" };
+      if (!receipt.runId || !receipt.parentRunId) return { outcome: "uncertain" };
+      const run = this.read(db, receipt.runId.slice(receipt.bridgeId.length + 1));
+      const finished = !run || transitions[run.state].length === 0 || run.state === "paused";
+      return { ...receipt, outcome: finished ? "settled" : "admitted" };
+    });
+  }
+
+  pendingPeerChildren(policyId?: string, cursor?: PeerChildCursor) {
+    return this.access(db => {
+      // A fixed upper bound lets the scan wrap and retry older rows even as new work arrives.
+      const through = cursor?.through ?? Number(db.prepare("SELECT MAX(rowid) AS last FROM peer_children").get()?.last ?? 0);
+      const rows = db.prepare(`SELECT rowid AS ordinal, id, fingerprint, generation FROM peer_children
+        WHERE rowid>? AND rowid<=? AND fingerprint IS NOT NULL
+        AND (status='uncertain' OR (status='admitted' AND policy IS NOT NULL))
+        AND (?='' OR policy=?) ORDER BY rowid LIMIT ?`)
+        .all(cursor?.after ?? 0, through, policyId ?? "", policyId ?? "", PEER_CHILD_PAGE_SIZE + 1);
+      const next: PeerChildCursor | undefined = rows.length > PEER_CHILD_PAGE_SIZE
+        ? { after: Number(rows[PEER_CHILD_PAGE_SIZE - 1].ordinal), through } : undefined;
+      return { rows: rows.slice(0, PEER_CHILD_PAGE_SIZE), next };
+    });
+  }
+
+  /** Charge the initiating root for a child even if contact is lost during admission.
+   * Concurrency, time and actual model/tool consumption belong to the executing node. */
+  reservePeerChild(parent: string, id: string, hash: string, fingerprint?: string, policy?: Delegation, generation = "legacy") {
+    return this.access(db => transaction(db, () => {
+      const prior = db.prepare("SELECT parent,digest,status,policy,generation FROM peer_children WHERE id=?").get(id);
+      if (prior) {
+        if (prior.digest !== hash) throw new RuntimeDenied("Remote mutationId already used");
+        if (prior.generation !== generation) throw new RuntimeDenied("Peer link changed; inspect the previous request");
+        if (prior.status === "rejected") throw new RuntimeDenied("Remote request definitively rejected; use a new mutationId");
+        if ((prior.policy || undefined) !== policy?.id) throw new RuntimeDenied("Policy changed; inspect the previous request");
+        return String(prior.parent);
+      }
+      const run = this.read(db, parent);
+      if (!run || run.kind !== "interactive" || !["running", "waiting"].includes(run.state)) {
+        throw new RuntimeDenied("Expected an active interactive root");
+      }
+      const max = this.policy.children ?? 3;
+      if (policy) {
+        const counts = db.prepare(`SELECT COUNT(*) AS used, SUM(status IN ('uncertain','admitted')) AS active
+          FROM peer_children WHERE policy=? AND status!='rejected'`).get(policy.id)!;
+        if (Number(counts.used) >= policy.maxTasks) throw new RuntimeDenied("Delegation policy task limit reached");
+        if (Number(counts.active) >= policy.maxConcurrency) throw new RuntimeDenied("Delegation policy concurrency limit reached");
+      }
+      if (this.policy.workers === 0 || !db.prepare(`UPDATE budgets SET children=children+1
+          WHERE id=? AND children<? AND cancelled=0 AND deadline>? RETURNING id`).get(parent, max, Date.now())) {
+        throw new RuntimeDenied("Root child budget exhausted, disabled or expired");
+      }
+      db.prepare("INSERT INTO peer_children(id,digest,parent,policy,fingerprint,generation) VALUES (?,?,?,NULLIF(?,''),NULLIF(?,''),?)")
+        .run(id, hash, parent, policy?.id ?? "", fingerprint ?? "", generation);
+      return parent;
+    }));
+  }
+
+  rejectPeerChild(id: string) {
+    return this.access(db => transaction(db, () => {
+      const released = db.prepare(`UPDATE peer_children SET status='rejected' WHERE id=? AND status='uncertain'
+        AND child IS NULL RETURNING parent,policy`).get(id);
+      if (!released) return false;
+      if (!db.prepare("UPDATE budgets SET children=children-1 WHERE id=? AND children>0 RETURNING id")
+        .get(String(released.parent))) throw new RuntimeDenied("Missing child reservation");
+      const [bridgeId, mutationId] = id.split("/");
+      audit(db, { event: "rejected", bridgeId, mutationId, parentRunId: String(released.parent),
+        policyId: released.policy ? String(released.policy) : undefined });
+      return true;
+    }));
+  }
+
+  acceptPeerChild(id: string, runId: string, sessionId: string, settled = false) {
+    return this.access(db => transaction(db, () => {
+      const status = settled ? "settled" : "admitted";
+      const row = db.prepare(`UPDATE peer_children SET child=?,session=?,status=? WHERE id=?
+        AND (status='uncertain' OR (status='admitted' AND child=? AND session=? AND ?='settled'))
+        RETURNING parent,policy`).get(runId, sessionId, status, id, runId, sessionId, status);
+      if (row) {
+        const [bridgeId, mutationId] = id.split("/");
+        audit(db, { event: status, bridgeId, mutationId, parentRunId: String(row.parent),
+          policyId: row.policy ? String(row.policy) : undefined });
+      }
+      return true;
+    }));
+  }
 
   budget(id: string) { return this.access(db => budgetView(db, id)); }
 
@@ -253,7 +401,9 @@ export class RunLedger {
       const origin = run.originRunId ? this.read(db, run.originRunId) : undefined;
       const children = db.prepare(`SELECT snapshot FROM runs JOIN allocations ON allocations.run=runs.id
         WHERE parent=? ORDER BY ordinal`).all(run.runId).map((row): Run => JSON.parse(String(row.snapshot)));
-      return { parent, origin, children };
+      const peerChildren = db.prepare(`SELECT id AS request,child AS runId,session AS sessionId,status,policy AS policyId
+        FROM peer_children WHERE parent=?`).all(run.runId);
+      return { parent, origin, children, ...(peerChildren.length && { peerChildren }) };
     });
   }
 

@@ -4,6 +4,8 @@
 
 - 電腦上跑 **bridge**（Node/TypeScript）：用 [ACP](https://agentclientprotocol.com) 或 AGY 官方 NDJSON 串流驅動本機 agent，**直接沿用你本機的設定**。用 `~/.claude/settings.json` 或 `~/.codex/config.toml` 設定的自訂 API 照樣能用，不需要 claude.ai／ChatGPT 帳號登入。
 - 手機上用 **App**（Flutter，Android／iOS），或在手機、電腦上開啟 **Web**：串流顯示對話、工具呼叫、diff 與終端輸出，可以批准或拒絕權限、切換模式、模型與推理強度，也能附加圖片、用 `@` 提及專案檔案、瀏覽專案檔案、看 git diff。
+- **[Subbridge](docs/subbridge.md)**（選用）：從設定透過 SSH 安裝、維護獨立的 Linux Bridge。核對指紋並選擇雙向授權後，從[所有電腦](docs/subbridge-inbox.md)直接開啟對話、待核准項目、背景工作與終端機。可設定[跨電腦委派授權與預算](docs/subbridge-mcp.md)，Linux 亦可啟用 [tmux 常駐終端機](docs/subbridge-terminals.md)。管理電腦離線不影響已授權的直接連線。
+  - 使用 Tailscale 原生連線請先更新 Bridge，再用新版 QR code 配對。App 會驗證 Bridge 並使用憑證鎖定的 TLS 連線，不再僅憑 IP 或網域判斷安全性。若只開放單一連接埠，請使用 HTTPS。
 - **[在 Tako 唯讀查看工作](docs/connected-mode.md)**（選用）：只分享在線狀態與逐筆指定的 Run 進度，不上傳對話、檔案或記憶，不開放遠端操作。需支援此功能且已啟用的 Den 和 Tako App。
 - **斷線不中斷**：手機斷線或 App 被關掉時，agent 照樣工作，權限請求會等你回來。重新連上後只補傳漏掉的部分；同一個對話可以同時開在多台裝置上。
 - **取消待送訊息**：訊息旁的「取消待送訊息」可移除排隊中或送達待確認的單則訊息，不會停止正在執行的 AI 回合或其他排隊訊息。需連上已更新的 bridge；若訊息已開始處理，會保留它並告知無法取消待送。重開 bridge 後遺留的排隊訊息會標記已取消，不會偷偷重新傳送。

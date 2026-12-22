@@ -77,10 +77,10 @@ export function samePath(a: string, b: string): boolean {
 }
 
 /** Writes via a temp file + rename so readers never see a half-written file. */
-export function writeFileAtomic(file: string, data: string): void {
+export function writeFileAtomic(file: string, data: string, mode?: number): void {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmp, data);
+  fs.writeFileSync(tmp, data, { mode });
   fs.renameSync(tmp, file);
 }
 

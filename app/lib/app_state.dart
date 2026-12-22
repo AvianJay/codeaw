@@ -15,6 +15,7 @@ import 'data/notifications.dart';
 import 'data/live_activity.dart';
 import 'data/session_controller.dart';
 import 'data/sessions_model.dart';
+import 'data/subbridges.dart';
 import 'data/terminal_controller.dart';
 import 'data/remote_desktop_controller.dart';
 
@@ -33,7 +34,9 @@ class AppState extends ChangeNotifier {
        updater = updater ?? AppUpdater(),
        liveActivity = liveActivity ?? LiveActivityController(),
        androidLiveActivity = androidLiveActivity ?? LiveActivityTracker(),
-       _createClient = createClient ?? BridgeClient.new;
+       _createClient = createClient ?? BridgeClient.new {
+    notifier.onOpenBridgeSession = (id, session) => unawaited(openBridgeSession(id, session));
+  }
 
   final HostStore store;
   final LocalNotifier notifier;
@@ -43,11 +46,25 @@ class AppState extends ChangeNotifier {
   final LiveActivityTracker androidLiveActivity;
   final MobileNetworkMonitor network;
   final BridgeClient Function(HostConfig) _createClient;
-  List<HostConfig> _hosts = const [];
+  HostLibrary _library = HostLibrary();
   bool _changingHost = false;
-  List<HostConfig> get hosts => List.unmodifiable(_hosts);
+  Future<void>? _syncWrite;
+  List<HostConfig> get hosts => _library.hosts;
   HostConfig? host;
+
+  /// Host names are not unique (e.g. a fleet of identical Linux images).
+  String bridgeLabel(HostConfig item) {
+    final name = identical(item, host) ? client?.bridgeHost ?? item.name : item.name;
+    final id = item.bridgeId;
+    if (id == null || !hosts.any((h) => h.bridgeId != id && h.name == name)) return name;
+    return '$name · ${id.length > 6 ? id.substring(id.length - 6) : id}';
+  }
+
+  String? get activeBridgeLabel => host == null ? null : bridgeLabel(host!);
+  bool get showBridgeOwner => hosts.length > 1 || host?.importedFrom != null;
+
   BridgeClient? client;
+  SubbridgeController? subbridges;
   SessionHub? hub;
   SessionsModel? sessions;
   TerminalHub? terminals;
@@ -144,7 +161,7 @@ class AppState extends ChangeNotifier {
     themeMode =
         ThemeMode.values.where((mode) => mode.name == appearance).firstOrNull ??
         ThemeMode.system;
-    _hosts = library.hosts;
+    _library = library;
     final h = library.activeHost;
     if (h != null) _bind(h);
     loaded = true;
@@ -161,18 +178,22 @@ class AppState extends ChangeNotifier {
 
   Future<void> setHost(HostConfig h) async {
     if (identical(host, h)) return;
-    final next = [..._hosts];
-    var index = next.indexWhere((saved) => saved.sameComputer(h));
-    if (index < 0) {
-      index = next.length;
-      next.add(h);
-    } else {
-      next[index] = h;
-    }
+    if (_changingHost) throw StateError('正在切換電腦');
     _changingHost = true;
     try {
-      await store.save(HostLibrary(hosts: next, activeIndex: index));
-      _hosts = next;
+      // A completed revocation must win over a stale row from a host sheet.
+      // Wait only for a keyring write, never for a remote network request.
+      if (_syncWrite != null) await _syncWrite;
+      if (h.importedFrom != null) {
+        final current = hosts.where((item) => item.bridgeId == h.bridgeId &&
+            item.deviceId == h.deviceId && item.importedFrom == h.importedFrom &&
+            item.token == h.token).firstOrNull;
+        if (current == null) throw StateError('裝置授權已改變');
+        h = current;
+      }
+      final next = _library.select(h);
+      await store.save(next);
+      _library = next;
       _unbind();
       _bind(h);
       notifyListeners();
@@ -181,18 +202,57 @@ class AppState extends ChangeNotifier {
     }
   }
 
+  /// A notification may outlive the connection that delivered it. Never open
+  /// its local session ID against a different (or now forgotten) computer.
+  Future<void> openBridgeSession(String bridgeId, String sessionId) async {
+    final saved = hosts.where((h) => h.bridgeId == bridgeId).firstOrNull;
+    if (saved == null || _changingHost || sessionId.isEmpty) return;
+    try {
+      await setHost(saved);
+    } catch (_) {
+      return;
+    }
+    if (host?.bridgeId == bridgeId) notifier.onOpenSession(sessionId);
+  }
+
+  /// The inbox never owns a live client. Resolve against current secure
+  /// storage state, then wait for initialize before opening a host-local ID.
+  Future<bool> activateInboxHost(HostConfig owner) async {
+    final saved = hosts.where((h) => h.bridgeId == owner.bridgeId &&
+        h.deviceId == owner.deviceId && h.token == owner.token).firstOrNull;
+    if (saved == null || saved.bridgeId == null || _changingHost) return false;
+    try {
+      await setHost(saved);
+      final selected = client;
+      if (selected == null || selected.host.bridgeId != owner.bridgeId) return false;
+      if (!selected.isOnline) {
+        selected.reconnectNow();
+        await selected.connected.first.timeout(const Duration(seconds: 15));
+      }
+      return client == selected && selected.isOnline &&
+          selected.supportsSubbridges && selected.host.bridgeId == owner.bridgeId;
+    } catch (_) {
+      return false;
+    }
+  }
+
   Future<void> forget() async {
     final current = host;
     if (current == null) return;
-    final next = _hosts.where((saved) => !saved.sameComputer(current)).toList();
+    if (_changingHost) throw StateError('正在切換電腦');
     _changingHost = true;
     try {
-      await store.save(HostLibrary(hosts: next));
-      _hosts = next;
+      if (_syncWrite != null) await _syncWrite;
+      final next = _library.forgetCurrent();
+      final removed = hosts.where((h) => !next.hosts.contains(h)).toList();
+      await store.save(next);
+      _library = next;
       _unbind();
       host = null;
-      await HistoryCache(current).clear();
-      if (next.isNotEmpty) _bind(next.first);
+      for (final item in removed) {
+        await HistoryCache(item).clear();
+      }
+      if (next.activeHost case final h?) _bind(h);
       notifyListeners();
     } finally {
       _changingHost = false;
@@ -210,6 +270,24 @@ class AppState extends ChangeNotifier {
     host = h;
     final c = _createClient(h)..start();
     client = c;
+    subbridges = SubbridgeController(c, () => _library, (next) async {
+      if (_changingHost || client != c || next.activeHost != host) return;
+      final previous = _library;
+      final write = _syncWrite = store.save(next);
+      try {
+        await write;
+        if (client != c || previous != _library) return;
+        _library = next;
+        notifyListeners();
+      } finally {
+        if (identical(write, _syncWrite)) _syncWrite = null;
+      }
+      for (final removed in previous.hosts) {
+        if (!next.hosts.any((h) => h.token == removed.token)) {
+          await HistoryCache(removed).clear();
+        }
+      }
+    });
     hub = SessionHub(c, dataSaver: () => dataSaver);
     sessions = SessionsModel(c, cache: hub!.cache);
     liveActivity.bind(c);
@@ -236,27 +314,21 @@ class AppState extends ChangeNotifier {
     // Remember which URL worked so the next start tries it first.
     c.addListener(() {
       if (_changingHost ||
+          _syncWrite != null ||
           !identical(client, c) ||
           !c.isOnline ||
           identical(host, c.host)) {
         return;
       }
       host = c.host;
-      _hosts = [
-        for (final saved in _hosts)
-          if (saved.sameComputer(c.host)) c.host else saved,
-      ];
-      unawaited(
-        store
-            .save(
-              HostLibrary(hosts: _hosts, activeIndex: _hosts.indexOf(c.host)),
-            )
-            .catchError((Object _) {}),
-      );
+      _library = _library.select(c.host);
+      unawaited(store.save(_library).catchError((Object _) {}));
     });
   }
 
   void _unbind() {
+    subbridges?.dispose();
+    subbridges = null;
     liveActivity.unbind();
     androidLiveActivity.unbind();
     notifier.unwatch();

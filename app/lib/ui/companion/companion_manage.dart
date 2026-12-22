@@ -19,8 +19,9 @@ import '../usage/run_activity.dart';
 
 /// Memory, schedules, activity and settings of the companion.
 class CompanionManagePage extends StatelessWidget {
-  const CompanionManagePage({super.key, this.tab, this.schedule});
+  const CompanionManagePage({super.key, this.tab, this.schedule, this.task});
   final String? schedule;
+  final String? task;
   final String? tab;
 
   static const _tabs = ['memory', 'schedules', 'tasks', 'activity', 'tools', 'settings', 'channels'];
@@ -48,7 +49,7 @@ class CompanionManagePage extends StatelessWidget {
         body: TabBarView(children: [
           _MemoryTab(api: api),
           _SchedulesTab(api: api),
-          TasksTab(api: api),
+          TasksTab(api: api, taskId: task),
           _ActivityTab(api: api, schedule: schedule),
           ToolCatalog(api: api),
           CompanionSettingsForm(key: ObjectKey(api), api: api),

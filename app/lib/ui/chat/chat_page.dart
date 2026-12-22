@@ -123,6 +123,7 @@ class _ChatPageState extends State<ChatPage> {
         final summary = state.sessions?.byId(c.sessionId);
         final title = c.timeline.title ?? summary?.title ?? c.displayLocation;
         final agentName = c.agent?.name ?? c.agentId;
+        final owner = state.showBridgeOwner ? '${state.bridgeLabel(c.client.host)} · ' : '';
         return LayoutBuilder(
           builder: (context, constraints) {
             final wide = constraints.maxWidth >= 1000;
@@ -151,7 +152,7 @@ class _ChatPageState extends State<ChatPage> {
                 titleSpacing: useWideLayout(context) ? 20 : 0,
                 title: ChatHeaderTitle(
                   title: title,
-                  subtitle: '$agentName · ${c.displayLocation}${c.desktopSync ? (c.desktopConnected ? ' · 桌面同步' : ' · 桌面未連線') : ''}',
+                  subtitle: '$owner$agentName · ${c.displayLocation}${c.desktopSync ? (c.desktopConnected ? ' · 桌面同步' : ' · 桌面未連線') : ''}',
                   agentId: c.agentId,
                   agentName: agentName,
                   model: c.modelFamily,

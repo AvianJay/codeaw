@@ -20,6 +20,7 @@ import { AutoAcceptStore, baseAutoAcceptFromConfig } from "./session/auto-accept
 import { logger } from "./util/log.js";
 import { tailscaleIPv4 } from "./util/tailscale.js";
 import { TerminalManager } from "./terminal/manager.js";
+import { terminalDirectory } from "./terminal/tmux.js";
 import { CpaUsageService, FileCpaSettingsStore } from "./server/cpa.js";
 import { findWebRoot } from "./server/web.js";
 import { UPLOAD_TIMEOUT_MS } from "./server/uploads.js";
@@ -35,6 +36,8 @@ import { McpServer } from "./mcp/server.js";
 import { credentialDirectory } from "./companion/providers.js";
 import { CompanionService } from "./companion/service.js";
 import { COMPANION_AGENT_ID } from "./companion/backend.js";
+import { Subbridges } from "./subbridge/network.js";
+import { peerDirectory } from "./subbridge/identity.js";
 
 const log = logger("bridge");
 
@@ -63,6 +66,7 @@ export interface BridgeOptions {
 }
 
 export interface Bridge {
+  subbridges: Subbridges;
   webRoot?: string;
   manager: SessionManager;
   den: DenPublisher;
@@ -87,6 +91,14 @@ export async function startBridge(loaded: LoadedConfig, opts: BridgeOptions = {}
   const devices = new DeviceStore(home);
   // The registry and the manager reference each other through the handler interface.
   let manager!: SessionManager;
+  const subbridges = new Subbridges(home, devices, {
+    describe: () => ({
+      agents: registry.describe(), activeSessions: manager.activeSessionCount,
+      delegate: config.mcp.enabled && config.mcp.conversations && !!manager.mcp,
+    }),
+    delegate: (id, payload) => manager.peerConversation(id, payload),
+    revoked: id => manager.revokeDelegationsTo(id),
+  });
   const companion = new CompanionService(loaded, os.hostname(), opts.fetchImpl);
   // The companion runs inside the bridge; it is never written to `agents` in the config.
   const agentConfigs = CompanionService.wanted(loaded) && !config.agents[COMPANION_AGENT_ID]
@@ -120,6 +132,7 @@ export async function startBridge(loaded: LoadedConfig, opts: BridgeOptions = {}
     runtime: config.runtime,
     autoAccept,
   });
+  manager.peers = subbridges;
   const cpa = new CpaUsageService(opts.fetchImpl, Date.now, new FileCpaSettingsStore(dataDir));
   manager.cpa = cpa;
   cpa.onQuotaRecovered = (provider) => { void manager.continueQuotaBlocked(provider); };
@@ -147,12 +160,17 @@ export async function startBridge(loaded: LoadedConfig, opts: BridgeOptions = {}
   const pruneUploads = setInterval(() => uploads.prune(), 12 * 60 * 60_000);
   pruneUploads.unref();
   const guard = new PathGuard(() => config.workspaces, () => manager.knownCwds(), () => config.filesystem.allowAllPaths, () => [uploads.dir],
-    (file) => manager.isShared(file), [pairingDirectory(realPath(home)), credentialDirectory(realPath(home))]);
+    (file) => manager.isShared(file), [pairingDirectory(realPath(home)), credentialDirectory(realPath(home)),
+      ...["devices.json", "pairing.json"].map(file => realPath(path.join(home, file))),
+      peerDirectory(realPath(home)), terminalDirectory(realPath(home))]);
   manager.pathGuard = guard;
-  const terminals = new TerminalManager(guard);
+  const terminals = new TerminalManager(guard, config.terminal?.tmux ? {
+    home, bridgeId: subbridges.bridgeId, authorized: id => devices.list().some(device => device.id === id),
+  } : undefined);
   const desktop = new DesktopManager({ devices, enabled: () => config.remoteDesktop.enabled,
     backendFactory: opts.desktopBackendFactory, ...(opts.desktopBackendFactory ? { available: () => true } : {}) });
-  const handlers = createHttpHandlers({ manager, registry, guard, notifier, terminals, cpa, devices, store, uploads, hostName: os.hostname(), webRoot, desktop, bridgeUpdater: opts.updater, companion });
+  const handlers = createHttpHandlers({ manager, registry, guard, notifier, terminals, cpa, devices, store, uploads, hostName: os.hostname(), webRoot, desktop, bridgeUpdater: opts.updater, companion,
+    subbridges, advertise: () => ({ port, url: config.subbridgeUrl }) });
 
   const servers = new Map<string, PrivateHttpListener>();
   const draining = new Set<PrivateHttpListener>();
@@ -187,6 +205,7 @@ export async function startBridge(loaded: LoadedConfig, opts: BridgeOptions = {}
   };
 
   const stop = (): Promise<void> => stopping ??= (async () => {
+    subbridges.stop();
     if (retry) clearInterval(retry);
     clearInterval(pruneUploads);
     den.stop();
@@ -279,9 +298,11 @@ export async function startBridge(loaded: LoadedConfig, opts: BridgeOptions = {}
 
   // Tailscale may come up after us (boot, VPN reconnect): keep trying to bind its address.
   startRetry();
+  subbridges.start();
   void den.refresh();
 
   return {
+    subbridges,
     den,
     webRoot,
     manager,

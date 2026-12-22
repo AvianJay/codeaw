@@ -49,7 +49,23 @@ class _HostSheetState extends State<_HostSheet> {
   @override
   Widget build(BuildContext context) {
     final state = AppScope.of(context);
+    if (state.subbridges == null) return _sheet(context, state);
+    return ListenableBuilder(
+      listenable: Listenable.merge([state.client, state.subbridges]),
+      builder: (context, _) => _sheet(context, state),
+    );
+  }
+
+  Widget _sheet(BuildContext context, AppState state) {
     final scheme = Theme.of(context).colorScheme;
+    String description(HostConfig host) {
+      final address = HostConfig.httpBase(host.urls.first).authority;
+      final peer = state.subbridges?.peers
+          .where((p) => p.bridgeId == host.bridgeId)
+          .firstOrNull;
+      if (peer == null || state.client?.isOnline != true) return address;
+      return '${peer.online ? "線上" : "離線"} · $address';
+    }
     return SafeArea(
       top: false,
       child: Column(
@@ -66,15 +82,16 @@ class _HostSheetState extends State<_HostSheet> {
               children: [
                 for (final host in state.hosts)
                   ListTile(
-                    leading: const Icon(Icons.computer_rounded),
+                    leading: Icon(host.importedFrom == null
+                        ? Icons.computer_rounded : Icons.dns_outlined),
                     title: Text(
-                      host.name,
+                      state.bridgeLabel(host),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                     ),
                     // The check mark already says which one is in use.
                     subtitle: Text(
-                      HostConfig.httpBase(host.urls.first).authority,
+                      description(host),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                     ),
@@ -94,6 +111,30 @@ class _HostSheetState extends State<_HostSheet> {
             ),
           ),
           const Divider(height: 1),
+          if (state.hosts.any((h) => h.bridgeId != null))
+            ListTile(
+              leading: const Icon(Icons.all_inbox_outlined),
+              title: const Text('所有電腦 · All Bridges'),
+              onTap: _switching == null
+                  ? () {
+                      final router = GoRouter.of(context);
+                      Navigator.pop(context);
+                      router.go('/all-bridges');
+                    }
+                  : null,
+            ),
+          if (state.host?.bridgeId != null || state.client?.supportsSubbridges == true)
+            ListTile(
+              leading: const Icon(Icons.hub_outlined),
+              title: const Text('管理 Subbridge'),
+              onTap: _switching == null
+                  ? () {
+                      final router = GoRouter.of(context);
+                      Navigator.pop(context);
+                      router.push('/subbridges');
+                    }
+                  : null,
+            ),
           ListTile(
             leading: const Icon(Icons.add_rounded),
             title: const Text('新增電腦'),

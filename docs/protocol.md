@@ -314,8 +314,10 @@ authoritative replacement when ready instead of blocking the initial load.
 Clients opting into `lazyHistory` receive transport projections for replayed tool
 updates over 4 KiB, or over `lazyHistoryBytes` (512 B–4 KiB) when given; the
 app's data saver uses 2 KiB. Small inputs (at most 1 KiB), bounded titles (256 characters),
-status, locations, parent attribution and lifecycle revisions remain inline;
-bulky inputs, content, raw output, duplicated Claude tool responses and terminal bytes
+status, locations, parent attribution and lifecycle revisions remain inline.
+For larger Codex MCP and dynamic tool inputs, a deferred row may carry a display-only
+`rawInput` preview with `arguments.title` and, for MCP, `server` and `tool`, within
+the same bounds. The full input, content, raw output, duplicated Claude tool responses and terminal bytes
 are replaced by `update._meta.codeaw.deferredTool =
 {seq, bytes, hasDiff, exitCode?}`. Collaboration identity/lifecycle reports remain
 inline. Ordinary live updates and the durable log are unchanged. Clients that
@@ -1494,8 +1496,8 @@ Setting `paused: true` blocks new companion turns, tasks and schedules without c
 | `_codeaw/fs/search` | `{cwd, query?, limit?}` | `{cwd, files: [{path, relative, type: "file"\|"dir"}], truncated}` — best matches first; `relative` uses `/` |
 | `_codeaw/git/status` | `{cwd}` | `{root?, branch?, files: [{path, index, worktree, origPath?}]}` |
 | `_codeaw/git/diff` | `{cwd, path?, staged?}` | `{diff, truncated}` |
-| `_codeaw/terminal/list` | `{}` | `{terminals: [{terminalId, creationId?, cwd, shell, exited, exitCode?}], activeTerminalId?, maxTerminals}` |
-| `_codeaw/terminal/open` | `{cwd?, terminalId?, createNew?, creationId?, afterSeq?, cols?, rows?}` | `{terminalId, cwd, shell, exited, exitCode?, lastSeq, full, events}` |
+| `_codeaw/terminal/list` | `{}` | `{terminals: [{terminalId, creationId?, cwd, shell, backend?, exited, exitCode?}], activeTerminalId?, maxTerminals, tmuxAvailable?}` |
+| `_codeaw/terminal/open` | `{cwd?, terminalId?, createNew?, creationId?, afterSeq?, cols?, rows?}` | `{terminalId, cwd, shell, backend?, exited, exitCode?, lastSeq, full, events}` |
 | `_codeaw/terminal/write` | `{terminalId, data}` | `{}` |
 | `_codeaw/terminal/resize` | `{terminalId, cols, rows}` | `{}` |
 | `_codeaw/terminal/detach` | `{terminalId}` | `{}` |
@@ -1703,7 +1705,12 @@ or its sequence is outside the retained history.
 
 Leaving the screen detaches without stopping commands. Terminals survive socket
 reconnects, page reloads and closed browsers without an idle timeout. They remain
-until explicitly closed or the bridge stops; they do not survive bridge restarts.
+until explicitly closed or the bridge stops. Ordinary `backend: "pty"` shells
+do not survive a Bridge restart. With [managed tmux](subbridge-terminals.md)
+enabled on Linux, `backend: "tmux"` shells survive a Bridge restart. Existing
+methods and device ownership checks apply to both. A restored shell may send a
+full snapshot with a new sequence range; a tmux client exit does not report a
+shell exit code. Clients must not assume that sequence numbers start at one.
 About 512 Ki UTF-16 code units of recent output are
 retained in memory, with no terminal output written into the agent event log.
 `close` ends the shell and releases its slot; a later `open` starts a new shell.
@@ -1786,3 +1793,33 @@ Message text contains only the agent name and the kind of event unless
 An agent's `notify` call is published at once (see
 [Tools for agents](#tools-for-agents)) when no device confirmed showing it,
 connected or not, with the same rule for its text; `urgent` raises the priority.
+
+## Subbridge extensions
+
+`bridge.bridgeId` in pairing results and `_meta.codeaw.bridgeId` in ACP
+initialization identify the owner. Local session, task and terminal IDs are
+only meaningful on that Bridge. Remote conversation tools qualify references
+as `<bridgeId>/<localId>`. See [delegation policy and durable admission
+receipts](subbridge-mcp.md).
+
+Before sending a saved credential to a network discovery URL, verify the
+[device transport](subbridge.md#direct-device-transport). `POST /api/device/tls`
+uses a fresh 32-byte hex nonce. `X-Codeaw-Id` is the device ID or `pair`;
+`X-Codeaw-Nonce` is that nonce. `X-Codeaw-Proof` is the lowercase hex
+HMAC-SHA256 of UTF-8 `codeaw.tls.v1:client:<id>:<nonce>` with the binary
+SHA-256 of the UTF-8 bearer (or high-entropy QR bootstrap `k`) as key.
+No short pairing code, credential, SSH material or device bearer belongs
+in the challenge request. Failed authentication returns 401.
+
+The normal response contains `bridgeId`, `port`, `pin` (lowercase hex SHA-256
+of the DER certificate), and `mac` over
+`codeaw.tls.v1:server:<id>:<nonce>:<bridgeId>:<port>:<pin>`.
+Check both the proof and expected identity before dialing **the same host**
+on the returned TLS port, with that exact certificate pin. Behind a trusted
+HTTPS proxy or on a trusted same-origin web client, `X-Codeaw-Transport:
+origin` requests `bridgeId` and `mac` over
+`codeaw.tls.v1:origin:<id>:<nonce>:<bridgeId>` instead. Never accept this
+latter proof to downgrade a discovery URL to plaintext.
+
+`GET /api/subbridges/inbox` is a per-device snapshot, not a relay. Only
+the app performs [multi-host aggregation](subbridge-inbox.md).

@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 
 import '../../app_state.dart';
 import '../../data/companion.dart';
+import '../../data/bridge_image.dart';
 import 'pet_motion.dart';
 
 export 'pet_motion.dart' show PetMood;
@@ -15,8 +16,8 @@ final _animationId = RegExp(r'^codeaw-animation-[0-9a-f]{64}$');
 bool isSavedPortrait(String? id) => id != null && _portraitId.hasMatch(id);
 bool isSavedAnimation(String? id) => id != null && _animationId.hasMatch(id);
 
-NetworkImage petProvider(CompanionApi api, String id) =>
-    NetworkImage(api.petUri(id).toString(), headers: api.client.authHeaders);
+ImageProvider petProvider(CompanionApi api, String id) =>
+    bridgeImage(api.petUri(id), api.client.authHeaders);
 
 /// One sprite renderer for the live companion, the static list avatar and
 /// unsaved, in-memory artwork. Never tick per video frame for a 1–12 fps pet.

@@ -155,6 +155,8 @@ export const CompanionSchema = z.object({
 export type CompanionConfig = z.infer<typeof CompanionSchema>;
 
 export const ConfigSchema = z.object({
+  /** Direct Bridge origin advertised to trusted peers instead of Tailscale auto-discovery. */
+  subbridgeUrl: z.string().max(512).optional(),
   listen: z
     .object({
       /** `auto` = this machine's Tailscale IPv4 (if any) + 127.0.0.1. Or a list of addresses. */
@@ -168,6 +170,8 @@ export const ConfigSchema = z.object({
   filesystem: z.object({ allowAllPaths: z.boolean().default(false) }).default({ allowAllPaths: false }),
   /** Local opt-in. Desktop access uses the existing paired-device trust. */
   remoteDesktop: z.object({ enabled: z.boolean().default(false) }).default({ enabled: false }),
+  /** Keep Linux terminal shells in per-tab tmux servers across Bridge restarts. */
+  terminal: z.object({ tmux: z.boolean().default(false) }).default({ tmux: false }),
   agents: z.record(z.string().regex(/^[a-z0-9][a-z0-9_-]*$/), AgentConfigSchema),
   notifications: z.object({ ntfy: NtfySchema.optional(), liveActivity: LiveActivitySchema.optional() }).default({}),
   /** The bridge's own MCP server for presentation and optional ACP conversation tools. */

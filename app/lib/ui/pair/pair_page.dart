@@ -74,7 +74,7 @@ class _PairPageState extends State<PairPage> {
     final urls = kIsWeb ? [bridgeWebSocketUrl(Uri.base.origin)] : link.urls;
     _url.text = urls.first;
     _code.text = link.code;
-    _pending = PairingLink(urls, link.code, link.hostName, openSession: link.openSession);
+    _pending = PairingLink(urls, link.code, link.hostName, openSession: link.openSession, bootstrap: link.bootstrap);
   }
 
   PairingLink? _pending;
@@ -110,7 +110,8 @@ class _PairPageState extends State<PairPage> {
       return;
     }
     final pending = _pending;
-    final link = PairingLink([withPath, if (pending != null) ...pending.urls.where((u) => u != withPath)], code, pending?.hostName);
+    final link = PairingLink([withPath, if (pending != null) ...pending.urls.where((u) => u != withPath)], code, pending?.hostName,
+        bootstrap: pending?.bootstrap);
     setState(() {
       _busy = true;
       _error = null;

@@ -4,6 +4,9 @@ import net from "node:net";
 import type { Duplex } from "node:stream";
 import os from "node:os";
 import { DeviceStore } from "../server/auth.js";
+import { DeviceTls } from "../server/device-tls.js";
+import { bridgeId, peerDirectory } from "../subbridge/identity.js";
+import path from "node:path";
 import { serveWeb } from "../server/web.js";
 import { VERSION } from "../version.js";
 import { tailscaleIPv4 } from "../util/tailscale.js";
@@ -30,6 +33,14 @@ export async function startDesktopGateway(manifest: GatewayManifest, overrides: 
   const request: http.RequestListener = (req, res) => {
     const url = new URL(req.url ?? "/", "http://localhost");
     void (async () => {
+      if (url.pathname === "/api/device/tls") return tls.handle(req, res);
+      // The private pipe obscures the inbound address and TLS state. Apply
+      // management transport policy here before forwarding to that pipe.
+      if (url.pathname.startsWith("/api/subbridges/") && url.pathname !== "/api/subbridges/rpc" &&
+          req.method === "POST" && !["127.0.0.1", "::1"].includes(req.socket.localAddress?.replace(/^::ffff:/, "") ?? "") &&
+          !("encrypted" in req.socket && req.socket.encrypted)) {
+        res.writeHead(403); res.end(); return;
+      }
       if (await desktop.onRequest(req, res, url)) return;
       if (req.method === "GET" && url.pathname === "/api/health") {
         res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
@@ -78,7 +89,9 @@ export async function startDesktopGateway(manifest: GatewayManifest, overrides: 
     server.once("error", (e) => { binding.delete(host); reject(e); });
     server.listen(port, host, () => { binding.delete(host); port = (server.address() as net.AddressInfo).port; servers.set(host, server); resolve(); });
   });
+  const tls = new DeviceTls(devices, () => bridgeId.parse(fs.readFileSync(path.join(peerDirectory(manifest.home), "id"), "utf8")), request, upgrade);
   const close = async () => { stopping = true; clearInterval(retry); agent.destroy(); await desktop.dispose(); for (const socket of tunnels) socket.destroy();
+    await tls.close();
     await Promise.all([...servers.values()].map((server) => new Promise<void>((resolve) => { server.closeAllConnections(); server.close(() => resolve()); }))); };
   const retry = setInterval(() => { if (!stopping) for (const host of wanted()) if (!servers.has(host) && !binding.has(host)) void listen(host).catch(() => undefined); }, 30_000); retry.unref();
   try { for (const host of wanted()) { try { await listen(host); } catch (e) { if (host === "127.0.0.1" || manifest.hosts !== "auto") throw e; } } }

@@ -19,14 +19,21 @@ interface BunRuntime {
     env: NodeJS.ProcessEnv;
     windowsHide: boolean;
     terminal: { cols: number; rows: number; data(terminal: BunTerminal, data: Uint8Array): void };
-  }): { terminal: BunTerminal; exited: Promise<number>; kill(): void };
+  }): { terminal: BunTerminal; exited: Promise<number>; kill(signal?: NodeJS.Signals): void };
+}
+
+export interface AttachCommand {
+  executable: string;
+  args: string[];
+  env: NodeJS.ProcessEnv;
 }
 
 /** Bun releases use its built-in PTY; Node uses the prebuilt node-pty adapter. */
-export function spawnShell(cwd: string, cols: number, rows: number, onData: (data: string) => void, onExit: (code: number) => void) {
-  const shell = process.platform === "win32" ? "powershell.exe" : process.env.SHELL || "/bin/sh";
-  const args = process.platform === "win32" ? ["-NoLogo", "-NoProfile"] : ["-i"];
-  const env = { ...process.env, TERM: "xterm-256color", COLORTERM: "truecolor" };
+export function spawnShell(cwd: string, cols: number, rows: number, onData: (data: string) => void,
+  onExit: (code: number) => void, attach?: AttachCommand) {
+  const shell = attach?.executable ?? (process.platform === "win32" ? "powershell.exe" : process.env.SHELL || "/bin/sh");
+  const args = attach?.args ?? (process.platform === "win32" ? ["-NoLogo", "-NoProfile"] : ["-i"]);
+  const env = { ...(attach?.env ?? process.env), TERM: "xterm-256color", COLORTERM: "truecolor" };
   const bun = (globalThis as typeof globalThis & { Bun?: BunRuntime }).Bun;
   let finish!: () => void;
   const closed = new Promise<void>((resolve) => { finish = resolve; });
@@ -47,7 +54,15 @@ export function spawnShell(cwd: string, cols: number, rows: number, onData: (dat
     pty = {
       write: (data) => { proc.terminal.write(data); },
       resize: (c, r) => proc.terminal.resize(c, r),
-      kill: () => proc.kill(),
+      kill: () => {
+        if (process.platform === "win32") return proc.kill();
+        // Interactive POSIX shells can ignore SIGTERM, leaving explicit close
+        // or service shutdown waiting forever. Detach never calls kill().
+        proc.kill("SIGHUP");
+        const fallback = setTimeout(() => proc.kill("SIGKILL"), 1500);
+        fallback.unref();
+        void closed.then(() => clearTimeout(fallback));
+      },
     };
   } else {
     const native = createRequire(import.meta.url)("@lydell/node-pty");
