@@ -12,7 +12,7 @@ const windowMs = 60_000;
 const packet = z.object({ from: bridgeId, nonce: z.string().regex(/^[a-f0-9]{48}$/), box: z.string().max(MAX_BOX) });
 const message = z.object({
   protocol: z.literal("codeaw.peer/1"), from: bridgeId, to: bridgeId, id: z.string().uuid(),
-  kind: z.enum(["request", "response"]), time: z.int(), body: z.unknown(),
+  kind: z.enum(["request", "response"]), generation: z.uuid().optional(), time: z.int(), body: z.unknown(),
 });
 type Message = z.infer<typeof message>;
 
@@ -20,7 +20,7 @@ function seal(identity: Identity, peer: Link, id: string, kind: Message["kind"],
   const nonce = crypto.randomBytes(nacl.box.nonceLength);
   const from = identity.bridgeId;
   const clear = Buffer.from(JSON.stringify({
-    protocol: "codeaw.peer/1", from, to: peer.bridgeId, id, kind, time: Date.now(), body,
+    protocol: "codeaw.peer/1", from, to: peer.bridgeId, id, kind, generation: peer.generation, time: Date.now(), body,
   }));
   if (clear.length > 1_500_000) throw new Error("Peer message too large");
   const bytes = nacl.box(clear, nonce, Buffer.from(peer.publicKey, "hex"), identity.keys.secretKey);
@@ -33,7 +33,7 @@ function open(identity: Identity, peer: Link, data: z.infer<typeof packet>, kind
     Buffer.from(peer.publicKey, "hex"), identity.keys.secretKey);
   if (!bytes) throw new Error("Unauthenticated");
   const value = message.parse(JSON.parse(Buffer.from(bytes).toString("utf8")));
-  if (value.kind !== kind || value.from !== peer.bridgeId || value.to !== identity.bridgeId ||
+  if (value.kind !== kind || value.from !== peer.bridgeId || value.to !== identity.bridgeId || value.generation !== peer.generation ||
       Math.abs(value.time - Date.now()) > windowMs) throw new Error("Invalid peer message");
   return value;
 }
@@ -52,9 +52,14 @@ function claim(identity: Identity, request: Message) {
 
 export async function receive(identity: Identity, input: unknown, dispatch: (peer: Link, body: unknown) => Promise<unknown>) {
   const data = packet.parse(input);
-  const peer = identity.find(data.from);
+  const current = identity.find(data.from);
+  const peer = current ?? identity.withdrawn(data.from);
   if (!peer) throw new Error("Untrusted");
   const request = open(identity, peer, data, "request");
+  if (!current) {
+    z.strictObject({ op: z.literal("unlink"), version: z.literal(1) }).parse(request.body);
+    return seal(identity, peer, request.id, "response", {});
+  }
   claim(identity, request);
   const result = await dispatch(peer, request.body);
   return seal(identity, peer, request.id, "response", result);

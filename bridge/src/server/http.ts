@@ -22,7 +22,8 @@ import { createExternalMcpMethods } from "../mcp/external-tools.js";
 import type { Subbridges } from "../subbridge/network.js";
 import { MAX_BOX, RPC_PATH } from "../subbridge/transport.js";
 import { AdminError, manage, type Advertise } from "../subbridge/admin.js";
-import { isTailscaleIPv4 } from "../util/tailscale.js";
+import { DeviceTls } from "./device-tls.js";
+import { bridgeInbox } from "../subbridge/inbox.js";
 
 const log = logger("http");
 const HEARTBEAT_MS = 20_000;
@@ -112,6 +113,7 @@ export function createHttpHandlers(deps: HttpDeps): HttpHandlers {
   const onRequest: http.RequestListener = async (req, res) => {
     const url = new URL(req.url ?? "/", "http://localhost");
     try {
+      if (tls && url.pathname === "/api/device/tls") return tls.handle(req, res);
       if (deps.subbridges && url.pathname === RPC_PATH && req.method === "POST") {
         // Peer authentication lives in the encrypted box, never a device token.
         try {
@@ -123,17 +125,33 @@ export function createHttpHandlers(deps: HttpDeps): HttpHandlers {
         const token = req.headers.authorization?.startsWith("Bearer ") ? bearer(req, url) : undefined;
         const device = deps.devices.authenticate(token);
         if (!token || !device) return sendJson(res, 401, { error: "Unauthorized" });
+        if (req.method === "GET" && url.pathname === "/api/subbridges/inbox") {
+          return sendJson(res, 200, bridgeInbox(deps, device.id, deps.subbridges.bridgeId));
+        }
+        if (req.method === "GET" && url.pathname === "/api/subbridges/policies") {
+          if (device.issuer) return sendJson(res, 403, { error: "Local pairing required" });
+          return sendJson(res, 200, deps.manager.delegationPolicies());
+        }
         if (req.method === "GET" && url.pathname === "/api/subbridges") {
           return sendJson(res, 200, deps.subbridges.management(device));
         }
         if (req.method !== "POST") return sendJson(res, 405, { error: "POST required" });
         const address = req.socket.localAddress?.replace(/^::ffff:/, "");
-        if (address && !["127.0.0.1", "::1"].includes(address) && !isTailscaleIPv4(address)) {
-          return sendJson(res, 403, { error: "Use loopback, Tailscale or a local TLS proxy" });
+        if (address && !["127.0.0.1", "::1"].includes(address) && !("encrypted" in req.socket && req.socket.encrypted)) {
+          return sendJson(res, 403, { error: "Use authenticated Bridge TLS or a local HTTPS proxy" });
         }
         try {
           const input = JSON.parse(await readBody(req, 64 * 1024));
           if (!deps.devices.authenticate(token)) return sendJson(res, 401, { error: "Unauthorized" });
+          if (url.pathname.startsWith("/api/subbridges/policies/")) {
+            if (device.issuer) return sendJson(res, 403, { error: "Local pairing required" });
+            if (url.pathname === "/api/subbridges/policies/grant") {
+              return sendJson(res, 200, await deps.manager.grantDelegation(input, device.id));
+            }
+            if (url.pathname === "/api/subbridges/policies/revoke") {
+              return sendJson(res, 200, await deps.manager.revokeDelegation(input?.id, device.id));
+            }
+          }
           return sendJson(res, 200, await manage(deps.subbridges, deps.devices, deps.advertise, device, token,
             url.pathname.slice("/api/subbridges/".length), input));
         } catch (err) {
@@ -302,9 +320,11 @@ export function createHttpHandlers(deps: HttpDeps): HttpHandlers {
     }
   };
 
+  const tls = deps.subbridges && new DeviceTls(deps.devices, () => deps.subbridges!.bridgeId, onRequest, onUpgrade);
   const close = async () => {
     clearInterval(checkDevices);
     for (const ws of sockets.keys()) ws.terminate();
+    await tls?.close();
     await acpServer.close();
   };
   return { onRequest, onUpgrade, close };

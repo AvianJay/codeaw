@@ -2,7 +2,8 @@ import { afterEach, expect, it, vi } from "vitest";
 import { startTestBridge, TestClient, type TestBridge } from "./helpers.js";
 import { api, credentials, link, terminalSmoke } from "./subbridge-fixture.js";
 import { endpoint } from "../src/subbridge/identity.js";
-import { RPC_PATH } from "../src/subbridge/transport.js";
+import { RPC_PATH, send } from "../src/subbridge/transport.js";
+import { randomUUID } from "node:crypto";
 import type { Subbridges } from "../src/subbridge/network.js";
 
 const nodes: TestBridge[] = [];
@@ -71,6 +72,7 @@ it("keeps working during a partition, then reconciles issuer revocation and drop
   await link(main, worker);
   const id = main.bridge.subbridges.bridgeId;
   const token = main.tokenFor("phone");
+  const origin = main.bridge.devices.authenticate(token)!.id;
   const { scoped, body } = credentials(token, worker.bridge.subbridges.bridgeId);
   expect((await api(main, token, "/grant", body)).status).toBe(200);
   const other = worker.tokenFor("other");
@@ -85,10 +87,61 @@ it("keeps working during a partition, then reconciles issuer revocation and drop
     await restored.bridge.subbridges.refresh();
     await worker.bridge.subbridges.refresh();
     expect((await api(worker, scoped)).status).toBe(401);
+    const delayed = await send(restored.bridge.subbridges, restored.bridge.subbridges.find(body.bridgeId)!,
+      { op: "grant", version: 1, deviceId: origin, name: "phone", tokenHash: body.tokenHash }, 3000, new AbortController().signal);
+    expect(delayed).toEqual({});
+    expect((await api(worker, scoped)).status).toBe(401);
     expect((await api(worker, other)).status).toBe(200);
     await client.waitFor(() => worker.bridge.manager.clientCount === 0);
     expect((await statusOf(worker, other)).peers[0].online).toBe(true);
   } finally { client.close(); }
+});
+
+it("acknowledges a lost unlink reply without reviving trust; stale unlink cannot tear down re-enrollment", async () => {
+  const a = await node(), b = await node();
+  const left = a.bridge.subbridges, right = b.bridge.subbridges;
+  const pair = () => {
+    const epoch = randomUUID();
+    left.link(right.descriptor(b.url), ["devices"], undefined, epoch);
+    right.link(left.descriptor(a.url), ["devices"], undefined, epoch);
+  };
+  pair();
+  const stale = left.find(right.bridgeId)!;
+  // Deliver exactly one authenticated packet before simulating loss. A stale
+  // pooled socket from another restarted fixture would instead test a lost
+  // *request*, not a lost acknowledgement.
+  const drop = vi.spyOn(globalThis, "fetch").mockImplementationOnce(async (_url, init) => {
+    await right.receive(JSON.parse(String(init?.body)));
+    throw new Error("Lost reply");
+  });
+  expect(await left.forget(right.bridgeId)).toBe(false);
+  drop.mockRestore();
+  expect(right.find(left.bridgeId)).toBeUndefined();
+  expect(left.pending()).toHaveLength(1);
+  await expect(send(left, stale, { op: "hello" }, 3000, new AbortController().signal)).rejects.toThrow();
+  await expect.poll(async () => { await left.refresh(); return left.pending().length; }, { timeout: 8000 }).toBe(0);
+  pair();
+  await expect(send(left, stale, { op: "unlink", version: 1 }, 3000, new AbortController().signal)).rejects.toThrow();
+  expect(await left.probe(right.bridgeId)).toBe(true);
+  left.retire(right.bridgeId);
+  left.confirm(stale);
+  expect(left.pending()).toHaveLength(1);
+});
+
+it("never issues a new credential through a partition; retries after connectivity returns", async () => {
+  const a = await node(), b = await node();
+  await link(a, b);
+  const left = a.bridge.subbridges;
+  await b.bridge.stop();
+  await left.refresh();
+  const token = a.tokenFor("new-phone");
+  const { body, scoped } = credentials(token, b.bridge.subbridges.bridgeId);
+  expect((await api(a, token, "/grant", body)).status).toBe(503);
+  const restored = await node(b);
+  expect((await api(restored, scoped)).status).toBe(401);
+  await left.refresh();
+  expect((await api(a, token, "/grant", body)).status).toBe(200);
+  expect((await api(restored, scoped)).status).toBe(200);
 });
 
 it("withdraws trust immediately and finishes an offline unlink when the remote returns", async () => {

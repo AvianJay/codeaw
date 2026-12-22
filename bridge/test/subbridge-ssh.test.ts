@@ -96,13 +96,17 @@ test("authenticates app provisioning over SSH and uses direct peer RPC after SSH
       const response = await api(main, token, "/ssh", options);
       expect(response.status).toBe(200);
       const result = await response.json();
-      expect(result).toMatchObject({ bridgeId: peer.bridgeId });
+      expect(result).toMatchObject({ bridgeId: peer.bridgeId, reachable: true });
       expect(JSON.stringify(result).includes(f.password)).toBe(false);
     }
     expect(main.bridge.subbridges.links()).toHaveLength(1);
     expect(peer.links()).toHaveLength(1);
     expect((await api(main, token, "/ssh", { ...options, bridgeId: peer.bridgeId, username: "different" })).status).toBe(409);
     expect((await api(main, token, "/ssh", { ...options, fingerprint: "SHA256:" + "A".repeat(43) })).status).toBe(409);
+    // A successful SSH command is not an authenticated readiness probe.
+    const unreachable = await api(main, token, "/ssh", { ...options, bridgeUrl: "ws://127.0.0.1:1/acp" });
+    expect(await unreachable.json()).toMatchObject({ reachable: false, output: expect.stringContaining("health check failed") });
+    expect(await (await api(main, token, "/ssh", options)).json()).toMatchObject({ reachable: true });
     await new Promise<void>(resolve => f.server.close(() => resolve()));
     const { scoped, body } = credentials(token, peer.bridgeId);
     expect((await api(main, token, "/grant", body)).status).toBe(200);
@@ -172,3 +176,61 @@ test.runIf(wsl || process.platform === "linux")("repeated provisioning, upgrade,
     shell(`rm -rf -- ${home}`);
   }
 }, 60_000);
+
+// Explicit opt-in only: exercise a *real* user manager and packaged Bridge.
+// The fixture redirects service start to a random, short-lived transient unit;
+// no existing service, user configuration, sshd or PAM session is modified.
+test.runIf((wsl || process.platform === "linux") && process.env.CODEAW_TEST_SSH_SYSTEMD === "1")(
+  "keeps an isolated systemd user Bridge healthy after its SSH transport closes", async () => {
+    function shell(script: string) {
+      const r = spawnSync(wsl ? "wsl.exe" : "sh", [...(wsl ? ["--exec", "sh"] : []), "-c", script], {
+        encoding: "utf8", timeout: 30_000, windowsHide: true,
+      });
+      return { status: r.status ?? -1, stdout: r.stdout ?? "" };
+    }
+    const home = shell("mktemp -d /tmp/codeaw-systemd.XXXXXXXX").stdout.trim();
+    if (!/^\/tmp\/codeaw-systemd\.[a-zA-Z0-9]{8}$/.test(home)) throw new Error("Could not isolate service test");
+    const unit = `codeaw-test-${randomBytes(16).toString("hex")}.service`;
+    const prefix = `set -eu
+      candidate=$PWD/dist/subbridge-test/codeaw-bridge
+      cd ${home}
+      export HOME=$PWD CODEAW_HOME=$PWD/.codeaw XDG_DATA_HOME=$PWD/.local/share
+      export PATH=$PWD/bin:/usr/bin:/bin TEST_UNIT=${unit}
+      app=$XDG_DATA_HOME/codeaw-bridge
+    `;
+    const f = await fixture(cmd => shell(prefix + cmd));
+    try {
+      const setup = readFileSync(new URL("fixtures/subbridge-systemd.sh", import.meta.url), "utf8").replaceAll("\r\n", "\n");
+      expect(shell(prefix + setup).status).toBe(0);
+      const result = await runSsh({ ...f.target, action: "start", password: f.password, fingerprint: f.fingerprint });
+      expect(result.output).toContain("succeeded");
+      await new Promise<void>(resolve => f.server.close(() => resolve()));
+      // No SSH connection remains. The PID and random loopback port come from
+      // the isolated Bridge's control socket and must match systemd's MainPID.
+      expect(shell(prefix + `
+        sleep 2
+        for attempt in 1 2; do
+          /usr/bin/systemctl --user is-active --quiet "$TEST_UNIT" || exit 40
+          pid=$(/usr/bin/systemctl --user show --property=MainPID --value "$TEST_UNIT")
+          [ "$pid" = "$(cat original-pid)" ] && [ "$pid" -gt 0 ] || exit 41
+          status=$("$app/codeaw-bridge" status)
+          case "$status" in *"PID $pid "*) ;; *) exit 42 ;; esac
+          port=$(printf '%s\\n' "$status" | sed -n 's/^127[.]0[.]0[.]1:\\([0-9][0-9]*\\)$/\\1/p')
+          [ "$port" -gt 0 ] || exit 43
+          curl -q -fsS --max-time 4 --noproxy '*' "http://127.0.0.1:$port/api/health" |
+            grep -q '"name":"codeaw-bridge"' || exit 44
+          sleep 1
+        done
+      `).status).toBe(0);
+    } finally {
+      if (f.server.address()) f.server.close();
+      expect(shell(prefix + `
+        if [ -f original-pid ] && /usr/bin/systemctl --user is-active --quiet "$TEST_UNIT"; then
+          /usr/bin/systemctl --user stop "$TEST_UNIT"
+        fi
+        if /usr/bin/systemctl --user is-active --quiet "$TEST_UNIT"; then exit 45; fi
+        cd /tmp
+        rm -rf -- ${home}
+      `).status).toBe(0);
+    }
+  }, 90_000);

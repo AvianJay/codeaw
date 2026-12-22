@@ -1,4 +1,5 @@
 import os from "node:os";
+import { randomBytes } from "node:crypto";
 import QRCode from "qrcode";
 import { DeviceStore, formatCode } from "../server/auth.js";
 import { tailscaleSelf } from "../util/tailscale.js";
@@ -34,10 +35,12 @@ export async function wsUrls(port: number, listening?: string[]): Promise<string
 
 export async function createPairing(home: string, port: number, listening?: string[]) {
   const urls = await wsUrls(port, listening);
-  const code = new DeviceStore(home).createPairingCode();
+  const bootstrap = randomBytes(32).toString("hex");
+  const code = new DeviceStore(home).createPairingCode(Date.now(), bootstrap);
   const params = new URLSearchParams();
   for (const url of urls) params.append("u", url);
   params.set("c", code);
+  params.set("k", bootstrap);
   params.set("n", os.hostname());
   const link = `codeaw://pair?${params}`;
   return { code: formatCode(code), urls, link, port, expiresAt: Date.now() + 5 * 60_000,

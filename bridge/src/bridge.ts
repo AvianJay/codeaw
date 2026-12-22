@@ -20,6 +20,7 @@ import { AutoAcceptStore, baseAutoAcceptFromConfig } from "./session/auto-accept
 import { logger } from "./util/log.js";
 import { tailscaleIPv4 } from "./util/tailscale.js";
 import { TerminalManager } from "./terminal/manager.js";
+import { terminalDirectory } from "./terminal/tmux.js";
 import { CpaUsageService, FileCpaSettingsStore } from "./server/cpa.js";
 import { findWebRoot } from "./server/web.js";
 import { UPLOAD_TIMEOUT_MS } from "./server/uploads.js";
@@ -96,6 +97,7 @@ export async function startBridge(loaded: LoadedConfig, opts: BridgeOptions = {}
       delegate: config.mcp.enabled && config.mcp.conversations && !!manager.mcp,
     }),
     delegate: (id, payload) => manager.peerConversation(id, payload),
+    revoked: id => manager.revokeDelegationsTo(id),
   });
   const companion = new CompanionService(loaded, os.hostname(), opts.fetchImpl);
   // The companion runs inside the bridge; it is never written to `agents` in the config.
@@ -158,9 +160,13 @@ export async function startBridge(loaded: LoadedConfig, opts: BridgeOptions = {}
   const pruneUploads = setInterval(() => uploads.prune(), 12 * 60 * 60_000);
   pruneUploads.unref();
   const guard = new PathGuard(() => config.workspaces, () => manager.knownCwds(), () => config.filesystem.allowAllPaths, () => [uploads.dir],
-    (file) => manager.isShared(file), [pairingDirectory(realPath(home)), credentialDirectory(realPath(home)), peerDirectory(realPath(home))]);
+    (file) => manager.isShared(file), [pairingDirectory(realPath(home)), credentialDirectory(realPath(home)),
+      ...["devices.json", "pairing.json"].map(file => realPath(path.join(home, file))),
+      peerDirectory(realPath(home)), terminalDirectory(realPath(home))]);
   manager.pathGuard = guard;
-  const terminals = new TerminalManager(guard);
+  const terminals = new TerminalManager(guard, config.terminal?.tmux ? {
+    home, bridgeId: subbridges.bridgeId, authorized: id => devices.list().some(device => device.id === id),
+  } : undefined);
   const desktop = new DesktopManager({ devices, enabled: () => config.remoteDesktop.enabled,
     backendFactory: opts.desktopBackendFactory, ...(opts.desktopBackendFactory ? { available: () => true } : {}) });
   const handlers = createHttpHandlers({ manager, registry, guard, notifier, terminals, cpa, devices, store, uploads, hostName: os.hostname(), webRoot, desktop, bridgeUpdater: opts.updater, companion,

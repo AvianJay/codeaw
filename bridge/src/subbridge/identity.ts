@@ -15,8 +15,9 @@ export const scopes = z.array(z.enum(["devices", "delegate"])).max(2);
 export type Scopes = z.infer<typeof scopes>;
 const publicKey = z.string().regex(/^[a-f0-9]{64}$/);
 
-// A phone sends a bearer credential directly to this origin. Never accept a
-// plaintext LAN/Internet endpoint, credentials in a URL, or a redirect path.
+// A peer dial address is just a route, not authentication. Keep enrollment
+// limited to the existing loopback/tailnet hints and HTTPS. Peer traffic uses
+// authenticated boxes and native devices must independently authenticate TLS.
 export function endpoint(input: string): string {
   const url = new URL(input);
   if (url.username || url.password || url.search || url.hash || !["/", "/acp"].includes(url.pathname) ||
@@ -36,6 +37,7 @@ export const descriptor = z.object({
 export type Descriptor = z.infer<typeof descriptor>;
 const linkSchema = descriptor.extend({
   scopes,
+  generation: z.uuid().optional(),
   ssh: z.object({ host: z.string(), username: z.string(), port: z.int(), fingerprint: z.string() }).optional(),
 });
 export type Link = z.infer<typeof linkSchema>;
@@ -108,22 +110,33 @@ export class Identity {
       .flatMap(name => this.find(name.slice(0, -5)) ?? []);
   }
 
-  link(remote: Descriptor, permissions: Scopes, ssh?: Link["ssh"]) {
-    const peer = linkSchema.parse({ ...remote, scopes: permissions, ssh });
+  link(remote: Descriptor, permissions: Scopes, ssh?: Link["ssh"], generation?: string) {
+    const peer = linkSchema.parse({ ...remote, scopes: permissions, ssh, generation });
     const key = Buffer.from(peer.publicKey, "hex");
     if (peer.bridgeId === this.bridgeId || key.equals(this.keys.publicKey) ||
         !nacl.scalarMult(this.keys.secretKey, key).some(Boolean)) throw new Error("Invalid peer key");
     const old = this.find(peer.bridgeId);
     if (old && old.publicKey !== peer.publicKey) throw new Error("Peer key changed; verify and unlink first");
+    if (old && !generation) peer.generation = old.generation;
     if (!ssh && old?.ssh) peer.ssh = old.ssh;
-    fs.rmSync(this.pendingFile(peer.bridgeId), { force: true });
     writeFileAtomic(this.file(peer.bridgeId), JSON.stringify(peer));
+    fs.rmSync(this.pendingFile(peer.bridgeId), { force: true });
     if (!permissions.includes("devices")) this.devices.reconcile(peer.bridgeId, []);
   }
 
   unlink(id: string) {
-    fs.rmSync(this.file(id), { force: true });
+    const old = this.find(id);
+    // A reply can be lost after withdrawal. Retain a public descriptor for
+    // authenticated duplicate unlink acknowledgments, never for dispatch.
+    if (old) fs.renameSync(this.file(id), `${this.file(id)}.retired`);
     this.devices.reconcile(id, []);
+  }
+
+  withdrawn(id: string): Link | undefined {
+    for (const file of [this.pendingFile(id), `${this.file(id)}.retired`]) {
+      if (fs.existsSync(file)) return linkSchema.parse(JSON.parse(fs.readFileSync(file, "utf8")));
+    }
+    return undefined;
   }
 
   private pendingFile(id: string) { return path.join(this.directory, `${bridgeId.parse(id)}.unlink`); }
@@ -140,7 +153,12 @@ export class Identity {
       .map(name => linkSchema.parse(JSON.parse(fs.readFileSync(path.join(this.directory, name), "utf8"))));
   }
 
-  confirm(id: string) { fs.rmSync(this.pendingFile(id), { force: true }); }
+  confirm(peer: Link) {
+    const file = this.pendingFile(peer.bridgeId);
+    if (fs.existsSync(file) && this.withdrawn(peer.bridgeId)?.generation === peer.generation) {
+      fs.renameSync(file, `${this.file(peer.bridgeId)}.retired`);
+    }
+  }
 }
 
 export function advertisedUrl(port: number, configured?: string) {
@@ -152,7 +170,8 @@ export function advertisedUrl(port: number, configured?: string) {
 
 /** Only invoked locally, usually via a host-key-pinned SSH session. */
 export function enroll(identity: Identity, action: string, input: unknown, port: number, configured?: string) {
-  const request = z.object({ peer: descriptor, scopes, expected: bridgeId.optional(), url: z.string().optional() }).parse(input);
+  const request = z.object({ peer: descriptor, scopes, expected: bridgeId.optional(), url: z.string().optional(),
+    generation: z.uuid().optional() }).parse(input);
   if (request.expected && request.expected !== identity.bridgeId) throw new Error("Wrong target Bridge");
   if (action === "forget" && request.expected) {
     identity.unlink(request.peer.bridgeId);
@@ -160,6 +179,6 @@ export function enroll(identity: Identity, action: string, input: unknown, port:
   }
   if (action !== "enroll") throw new Error("Expected enroll or forget with a target ID");
   const local = identity.descriptor(advertisedUrl(port, request.url || configured));
-  identity.link(request.peer, request.scopes);
-  return local;
+  identity.link(request.peer, request.scopes, undefined, request.generation);
+  return { ...local, generation: request.generation };
 }

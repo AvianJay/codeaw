@@ -3,6 +3,7 @@ import { z } from "zod";
 import type { Device, DeviceStore } from "../server/auth.js";
 import { VERSION } from "../version.js";
 import { ToolError } from "../mcp/tools.js";
+import { PeerRejected } from "../mcp/peers.js";
 import { Identity, type Link } from "./identity.js";
 import { receive, send } from "./transport.js";
 
@@ -16,8 +17,9 @@ const health = z.object({
   // The issuer is authoritative for its local pairings only. No token hashes,
   // last-seen information or devices issued by other nodes in heartbeats.
   members: z.array(deviceId).max(4096).optional(),
+  revoked: z.array(deviceId).max(4096).optional(),
 });
-type Status = Omit<z.infer<typeof health>, "members">;
+type Status = Omit<z.infer<typeof health>, "members" | "revoked">;
 const request = z.discriminatedUnion("op", [
   z.object({ op: z.literal("hello"), status: health }),
   z.object({ op: z.literal("grant"), version: z.literal(1), deviceId, name: z.string().min(1).max(60),
@@ -25,7 +27,7 @@ const request = z.discriminatedUnion("op", [
   z.object({ op: z.literal("delegate"), version: z.literal(1), payload: z.unknown() }),
   z.object({ op: z.literal("unlink"), version: z.literal(1) }),
 ]);
-const result = z.object({ error: z.string().optional(), value: z.unknown().optional() });
+const result = z.object({ error: z.string().optional(), rejected: z.boolean().optional(), value: z.unknown().optional() });
 
 function cpu() {
   let idle = 0, total = 0;
@@ -39,6 +41,7 @@ function cpu() {
 interface Runtime {
   describe(): { agents: { id: string; name: string }[]; activeSessions: number; delegate: boolean };
   delegate(id: string, payload: unknown): Promise<unknown>;
+  revoked?(id: string): void;
 }
 
 /** Every node owns its listener, pairing state, jobs and PTYs. No tunnel or
@@ -80,16 +83,18 @@ export class Subbridges extends Identity {
       versions: [1], version: VERSION, agents: agents.map(({ id, name }) => ({ id, name })), activeSessions,
       cpuPercent: this.usage, ramTotalBytes: os.totalmem(), ramUsedBytes: os.totalmem() - os.freemem(),
       capabilities: ["acp", "terminal", "files", "git", ...(devices ? ["devices"] : []),
-        ...(delegate && peer.scopes.includes("delegate") ? ["delegate"] : [])],
+        ...(delegate && peer.scopes.includes("delegate") ? ["delegate", "delegatePolicy"] : [])],
       members: devices ? this.store.list().filter(d => !d.issuer).map(d => d.id) : undefined,
+      revoked: devices ? this.store.revokedPairings() : undefined,
     };
   }
 
   private accept(peer: Link, status: z.infer<typeof health>) {
-    const { members, ...last } = status;
+    const { members, revoked, ...last } = status;
     if (!last.versions.includes(1)) throw new Error("Incompatible Bridge protocol");
     const current = this.find(peer.bridgeId);
-    if (!current || current.publicKey !== peer.publicKey) throw new Error("Not linked");
+    if (!current || current.publicKey !== peer.publicKey || current.generation !== peer.generation) throw new Error("Not linked");
+    if (current.scopes.includes("devices")) this.store.withdraw(this.bridgeId, peer.bridgeId, revoked ?? []);
     this.status.set(peer.bridgeId, { online: true, last });
     this.store.reconcile(peer.bridgeId, current.scopes.includes("devices") ? members ?? [] : []);
   }
@@ -98,16 +103,23 @@ export class Subbridges extends Identity {
     try {
       const reply = await send(this, peer, { op: "hello", status: this.snapshot(peer) }, 5000, this.stopSignal.signal);
       this.accept(peer, health.parse(reply));
+      return true;
     } catch {
       this.status.set(peer.bridgeId, { online: false, last: this.status.get(peer.bridgeId)?.last });
+      return false;
     }
+  }
+
+  async probe(id: string) {
+    const peer = this.find(id);
+    return peer ? this.check(peer) : false;
   }
 
   async refresh() {
     const peers = this.links();
     const checks = peers.map(peer => {
       const id = peer.bridgeId;
-      if (!this.checking.has(id)) this.checking.set(id, this.check(peer).finally(() => this.checking.delete(id)));
+      if (!this.checking.has(id)) this.checking.set(id, this.check(peer).then(() => { this.checking.delete(id); }));
       return this.checking.get(id);
     });
     await Promise.all([...checks, ...this.pending().map(peer => this.notifyUnlink(peer))]);
@@ -115,7 +127,8 @@ export class Subbridges extends Identity {
 
   private summary(peer: Link) {
     const entry = this.status.get(peer.bridgeId);
-    return { bridgeId: peer.bridgeId, name: peer.name, online: entry?.online ?? false, ...entry?.last };
+    return { bridgeId: peer.bridgeId, name: peer.name, generation: peer.generation ?? "legacy",
+      online: entry?.online ?? false, ...entry?.last };
   }
 
   /** Discovery for agents never includes SSH metadata, endpoints or pairing state. */
@@ -144,6 +157,11 @@ export class Subbridges extends Identity {
     return peer;
   }
 
+  async preflight(id: string): Promise<void> {
+    try { await this.authorized(id, "delegate"); }
+    catch { throw new ToolError("Peer offline, incompatible, or delegation not authorized"); }
+  }
+
   async grant(id: string, device: Device, tokenHash: string) {
     const peer = await this.authorized(id, "devices");
     if (device.issuer || !this.store.list().some(d => d.id === device.id)) return undefined;
@@ -152,29 +170,40 @@ export class Subbridges extends Identity {
     return z.object({ deviceId: z.string().regex(/^dg_[0-9a-f]{32}$/).optional() }).parse(reply).deviceId;
   }
 
-  async call(id: string, payload: unknown): Promise<unknown> {
+  async call(id: string, payload: unknown, expectedGeneration?: string): Promise<unknown> {
     const peer = await this.authorized(id, "delegate");
+    if (expectedGeneration !== undefined && (peer.generation ?? "legacy") !== expectedGeneration) {
+      throw new ToolError("Peer trust changed before dispatch");
+    }
     let response;
     try {
       response = result.parse(await send(this, peer, { op: "delegate", version: 1, payload }, 60_000, this.stopSignal.signal));
     } catch {
       throw new Error("Remote outcome unknown. Check the conversation or retry with the same mutationId.");
     }
+    if (response.error && response.rejected) throw new PeerRejected(response.error);
     if (response.error) throw new ToolError(response.error);
     return response.value;
   }
 
   async forget(id: string) {
     this.retire(id);
+    this.runtime.revoked?.(id);
     this.status.delete(id);
     const peer = this.pending().find(p => p.bridgeId === id);
     return peer ? this.notifyUnlink(peer) : false;
   }
 
+  override unlink(id: string) {
+    super.unlink(id);
+    this.runtime.revoked?.(id);
+    this.status.delete(id);
+  }
+
   private async notifyUnlink(peer: Link) {
     try {
       await send(this, peer, { op: "unlink", version: 1 }, 5000, this.stopSignal.signal);
-      this.confirm(peer.bridgeId);
+      this.confirm(peer);
       return true;
     } catch { return false; }
   }
@@ -188,7 +217,6 @@ export class Subbridges extends Identity {
           return this.snapshot(peer);
         case "unlink":
           this.unlink(peer.bridgeId);
-          this.status.delete(peer.bridgeId);
           return {};
         case "grant":
           if (!peer.scopes.includes("devices")) throw new Error("Unauthorized");
@@ -197,7 +225,8 @@ export class Subbridges extends Identity {
         case "delegate":
           if (!peer.scopes.includes("delegate") || !this.runtime.describe().delegate) throw new Error("Unauthorized");
           try { return { value: await this.runtime.delegate(peer.bridgeId, action.payload) }; }
-          catch (err) { return { error: err instanceof ToolError ? err.message.slice(0, 512) : "Remote operation failed" }; }
+          catch (err) { return { error: err instanceof ToolError ? err.message.slice(0, 512) : "Remote operation failed",
+            rejected: err instanceof PeerRejected }; }
       }
     });
   }

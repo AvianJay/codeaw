@@ -39,7 +39,9 @@ async function ssh(net: Subbridges, advertise: Advertise, input: unknown, stillA
       localUrl = action === "remove" ? `http://127.0.0.1:${local.port}` : advertisedUrl(local.port, local.url);
       url = options.bridgeUrl ? endpoint(options.bridgeUrl) : old?.urls[0];
     } catch { throw new AdminError(400, "Configure Tailscale or a reachable subbridgeUrl (HTTPS) on the management Bridge and verify the target URL."); }
-    enrollment = { peer: net.descriptor(localUrl), expected: bridgeId ?? old?.bridgeId, scopes: permissions, url };
+    const sameScopes = old && permissions.length === old.scopes.length && old.scopes.every(s => permissions.includes(s));
+    enrollment = { peer: net.descriptor(localUrl), expected: bridgeId ?? old?.bridgeId, scopes: permissions, url,
+      generation: sameScopes && old.generation ? old.generation : crypto.randomUUID() };
   }
   const { runSsh } = await import("./ssh.js");
   let result;
@@ -47,18 +49,30 @@ async function ssh(net: Subbridges, advertise: Advertise, input: unknown, stillA
   catch (err) { throw new AdminError(502, (err as Error).message); }
   const response = { output: result.output, fingerprint: result.fingerprint };
   if (installing) {
-    const remote = descriptor.parse(result.enrollment);
+    const remote = descriptor.extend({ generation: z.uuid() }).parse(result.enrollment);
     if (!stillAuthorized() || JSON.stringify(net.find(remote.bridgeId)) !== JSON.stringify(old)) {
       throw new AdminError(409, "Pairing or trust changed. Verify both nodes before retrying enrollment.");
     }
-    if ((enrollment?.expected && enrollment.expected !== remote.bridgeId) ||
+    if (enrollment?.generation !== remote.generation || (enrollment?.expected && enrollment.expected !== remote.bridgeId) ||
         (enrollment?.url && remote.urls[0] !== enrollment.url)) throw new AdminError(409, "Unexpected remote identity or endpoint");
-    net.link(remote, permissions, { host, port, username, fingerprint: result.fingerprint });
-    await net.refresh();
-    return { ...response, bridgeId: remote.bridgeId };
+    net.link(remote, permissions, { host, port, username, fingerprint: result.fingerprint }, remote.generation);
+    return verifyService(net, remote.bridgeId, response);
   }
-  if (action === "remove" && bridgeId) net.unlink(bridgeId);
+  if (action === "remove" && bridgeId) {
+    if (net.find(bridgeId)?.generation !== old?.generation) throw new AdminError(409, "Peer trust changed during removal");
+    net.unlink(bridgeId);
+  }
+  if (old && ["start", "restart"].includes(action)) return verifyService(net, old.bridgeId, response);
   return response;
+}
+
+async function verifyService(net: Subbridges, bridgeId: string, result: { output: string; fingerprint: string }) {
+  for (const wait of [0, 500, 1500]) {
+    if (wait) await new Promise(resolve => setTimeout(resolve, wait));
+    if (await net.probe(bridgeId)) return { ...result, bridgeId, reachable: true };
+  }
+  return { ...result, bridgeId, reachable: false,
+    output: "Warning: service command accepted, but authenticated Bridge health check failed. Check networking, URL and service logs.\n" + result.output };
 }
 
 /** All mutations require an existing *local* device bearer, never a peer RPC

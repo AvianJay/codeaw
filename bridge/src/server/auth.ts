@@ -17,6 +17,7 @@ export interface Device {
 interface PairingCode {
   codeHash: string;
   expiresAt: number;
+  transportHash?: string;
 }
 
 const PAIRING_TTL_MS = 5 * 60_000;
@@ -53,6 +54,16 @@ export class DeviceStore {
     this.devicesFile = path.join(home, "devices.json");
     this.pairingFile = path.join(home, "pairing.json");
     this.deniedFile = path.join(home, "revoked-grants.json");
+    // Device verifiers now authenticate the transport bootstrap. Restrict
+    // pre-upgrade files too, not only writes made by the current version.
+    if (!readOnly && process.platform !== "win32") {
+      for (const file of [this.devicesFile, this.pairingFile]) {
+        const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+        if (stat?.isFile() && stat.nlink === 1 && stat.uid === process.getuid?.() && (stat.mode & 0o077)) {
+          fs.chmodSync(file, 0o600);
+        }
+      }
+    }
   }
 
   private records(): Device[] {
@@ -87,7 +98,7 @@ export class DeviceStore {
   }
 
   private save(devices: Device[]): void {
-    writeFileAtomic(this.devicesFile, JSON.stringify(devices, null, 1));
+    writeFileAtomic(this.devicesFile, JSON.stringify(devices, null, 1), 0o600);
     this.cache = undefined;
   }
 
@@ -137,9 +148,27 @@ export class DeviceStore {
     return new Set(fs.existsSync(this.deniedFile) ? JSON.parse(fs.readFileSync(this.deniedFile, "utf8")) : []);
   }
 
+  revokedPairings(): string[] {
+    return [...this.denied()].filter(id => /^d_[a-f0-9]{10}$/.test(id));
+  }
+
+  /** A delayed grant must not resurrect a device revoked during a partition.
+   * Qualify each veto locally: a peer cannot veto another issuer's devices. */
+  withdraw(target: string, issuer: string, revoked: string[]) {
+    if (!revoked.length) return;
+    const denied = this.denied();
+    const size = denied.size;
+    for (const id of revoked) denied.add(this.grantId(target, issuer, id));
+    if (size !== denied.size) writeFileAtomic(this.deniedFile, JSON.stringify([...denied]));
+  }
+
+  private grantId(target: string, issuer: string, deviceId: string) {
+    return "dg_" + sha256(`${target}:${issuer}:${deviceId}`).slice(0, 32);
+  }
+
   /** Install only a target-specific verifier. Never accept an update to a live identity. */
   grant(target: string, issuer: NonNullable<Device["issuer"]>, name: string, tokenHash: string): string | undefined {
-    const id = "dg_" + sha256(`${target}:${issuer.bridgeId}:${issuer.deviceId}`).slice(0, 32);
+    const id = this.grantId(target, issuer.bridgeId, issuer.deviceId);
     if (this.denied().has(id)) return undefined;
     const devices = this.list();
     const old = devices.find(d => d.id === id);
@@ -158,14 +187,24 @@ export class DeviceStore {
   }
 
   /** Creates a fresh single-use code (valid 5 minutes) and returns it in plain text. */
-  createPairingCode(now = Date.now()): string {
+  createPairingCode(now = Date.now(), transportKey?: string): string {
     const bytes = crypto.randomBytes(8);
     let code = "";
     for (const b of bytes) code += ALPHABET[b % ALPHABET.length];
     const codes = readJson<PairingCode[]>(this.pairingFile, []).filter((c) => c.expiresAt > now);
-    codes.push({ codeHash: sha256(code), expiresAt: now + PAIRING_TTL_MS });
-    writeFileAtomic(this.pairingFile, JSON.stringify(codes));
+    codes.push({ codeHash: sha256(code), expiresAt: now + PAIRING_TTL_MS,
+      transportHash: transportKey && sha256(transportKey) });
+    writeFileAtomic(this.pairingFile, JSON.stringify(codes), 0o600);
     return code;
+  }
+
+  /** Only QR codes have a high-entropy bootstrap secret. Never derive a
+   * network authentication proof from the short, human-entered code. */
+  transportKeys(id: string) {
+    if (id === "pair") return readJson<PairingCode[]>(this.pairingFile, [])
+      .flatMap(p => p.expiresAt > Date.now() && p.transportHash ? [p.transportHash] : []);
+    const device = this.list().find(item => item.id === id);
+    return device ? [device.tokenHash] : [];
   }
 
   /** Used by the desktop window to detect a successfully consumed code without exposing device tokens. */
@@ -188,10 +227,10 @@ export class DeviceStore {
     const match = codes.find((c) => c.codeHash === hash);
     if (!match) {
       this.failures.push(now);
-      writeFileAtomic(this.pairingFile, JSON.stringify(codes));
+      writeFileAtomic(this.pairingFile, JSON.stringify(codes), 0o600);
       return { error: "Invalid or expired pairing code", status: 403 };
     }
-    writeFileAtomic(this.pairingFile, JSON.stringify(codes.filter((c) => c !== match)));
+    writeFileAtomic(this.pairingFile, JSON.stringify(codes.filter((c) => c !== match)), 0o600);
     const token = crypto.randomBytes(32).toString("hex");
     const name = deviceName.trim().slice(0, 60) || "device";
     const device: Device = {
