@@ -249,11 +249,21 @@ Section "Uninstall"
     Quit
   ${EndIf}
   !insertmacro MUI_STARTMENU_GETFOLDER Application $StartMenuFolder
-  Delete "$SMPROGRAMS\$StartMenuFolder\codeaw bridge.lnk"
-  Delete "$SMPROGRAMS\$StartMenuFolder\Pair phone.lnk"
-  Delete "$SMPROGRAMS\$StartMenuFolder\Settings.lnk"
-  Delete "$SMPROGRAMS\$StartMenuFolder\Uninstall.lnk"
-  RMDir "$SMPROGRAMS\$StartMenuFolder"
+  ; Another process (Start Menu, search, antivirus) can briefly hold a shortcut or the folder open.
+  ; Delete and RMDir then fail silently, so retry for up to five seconds.
+  StrCpy $1 0
+  removeShortcuts:
+    Delete "$SMPROGRAMS\$StartMenuFolder\codeaw bridge.lnk"
+    Delete "$SMPROGRAMS\$StartMenuFolder\Pair phone.lnk"
+    Delete "$SMPROGRAMS\$StartMenuFolder\Settings.lnk"
+    Delete "$SMPROGRAMS\$StartMenuFolder\Uninstall.lnk"
+    RMDir "$SMPROGRAMS\$StartMenuFolder"
+    IfFileExists "$SMPROGRAMS\$StartMenuFolder\*.*" 0 shortcutsRemoved
+    IntOp $1 $1 + 1
+    IntCmp $1 25 shortcutsRemoved
+    Sleep 200
+    Goto removeShortcuts
+  shortcutsRemoved:
   Delete "$DESKTOP\codeaw bridge.lnk"
   Delete "$INSTDIR\codeaw-bridge.exe"
   Delete "$INSTDIR\codeaw-launcher.exe"

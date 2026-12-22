@@ -36,8 +36,9 @@ async function uninstall() {
   const executable = path.join(destination, "uninstall.exe");
   if (!fs.existsSync(executable)) return;
   await exec(executable, ["/S"], { env, windowsHide: true, timeout: 30_000 });
-  // NSIS copies the uninstaller to TEMP; wait for that child to finish its cleanup.
-  for (let attempt = 0; attempt < 30; attempt++) {
+  // NSIS copies the uninstaller to TEMP; wait for that child to finish its cleanup,
+  // including its own five-second retry for shortcuts held open by another process.
+  for (let attempt = 0; attempt < 60; attempt++) {
     if (!await registryPresent() && !fs.existsSync(path.join(destination, "codeaw-bridge.exe"))) return;
     await new Promise((resolve) => setTimeout(resolve, 250));
   }
@@ -88,7 +89,7 @@ try {
   if (fs.existsSync(path.join(destination, "client"))) throw new Error("Uninstall left desktop app assets");
   if (hasWeb && fs.existsSync(path.join(destination, "web"))) throw new Error("Uninstall left web app assets");
   if (!fs.existsSync(path.join(destination, "keep-me.txt"))) throw new Error("Uninstall removed a user file");
-  if (fs.existsSync(menu)) throw new Error("Uninstall left Start Menu shortcuts");
+  if (fs.existsSync(menu)) throw new Error(`Uninstall left Start Menu shortcuts: ${fs.readdirSync(menu).join(", ") || "(empty folder)"}`);
   if (fs.readFileSync(path.join(state, "config.yaml"), "utf8") !== config || !fs.existsSync(path.join(state, "devices.json"))) throw new Error("Uninstall changed user state");
   // Use the known packaged binary outside the deleted install to check this isolated Run entry.
   const original = path.resolve("dist/bin/codeaw-bridge.exe");
