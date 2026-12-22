@@ -8,6 +8,7 @@ import { VERSION } from "../version.js";
 import { mcpInstructions, mcpToolNote } from "./instructions.js";
 import { MCP_STDIO_COMMAND, MCP_TOKEN_ENV, MCP_URL_ENV } from "./stdio.js";
 import { CONVERSATION_TOOLS, PEER_CONVERSATION_TOOLS } from "./conversations.js";
+import { AGENT_TERMINAL_TOOLS } from "./terminal.js";
 import { DESKTOP_TURN_SERVER, DESKTOP_TURN_TOOLS, desktopTurnInstructions } from "./desktop-compat.js";
 import { MCP_SERVER_NAME, MCP_TOOLS, ToolError, type McpHost, type McpTool } from "./tools.js";
 
@@ -80,12 +81,20 @@ export class McpServer {
   private readonly tokens = new Map<string, TokenEntry>();
   private readonly bySession = new Map<string, string>();
   /** Read current grants: SSH enrollment and unlinking do not restart the MCP server. */
-  private get peerTools(): boolean {
-    return !!this.opts.conversations && !!this.host.peers?.list().length;
+  private get remoteFeatures() {
+    const peers = this.opts.conversations ? this.host.peers?.list() ?? [] : [];
+    return { conversations: peers.length > 0, terminals: peers.some(p => p.capabilities?.includes("agentTerminal")) };
+  }
+
+  private get activeTools(): McpTool[] {
+    const features = this.remoteFeatures;
+    if (!features.conversations) return this.tools;
+    return [...MCP_TOOLS, ...PEER_CONVERSATION_TOOLS, ...(features.terminals ? AGENT_TERMINAL_TOOLS : [])];
   }
 
   get instructions(): string {
-    return mcpInstructions(this.opts.hostName, this.opts.instructions, this.opts.conversations, this.peerTools);
+    const features = this.remoteFeatures;
+    return mcpInstructions(this.opts.hostName, this.opts.instructions, this.opts.conversations, features.conversations, features.terminals);
   }
   private server?: http.Server;
   private port = 0;
@@ -139,7 +148,7 @@ export class McpServer {
   }
 
   get toolNames(): string[] {
-    return (this.peerTools ? [...MCP_TOOLS, ...PEER_CONVERSATION_TOOLS] : this.tools).map((tool) => tool.name);
+    return this.activeTools.map((tool) => tool.name);
   }
 
   /** Credentials for a chat the agent has not named yet; `bind` them once it has. */
@@ -168,8 +177,8 @@ export class McpServer {
   /** The tools a token sees on a profile: the companion's chats also get the conversation tools. */
   private toolsFor(entry: TokenEntry, profile: Profile): McpTool[] {
     if (profile.name !== MCP_SERVER_NAME) return profile.tools;
-    if (this.peerTools) return [...MCP_TOOLS, ...PEER_CONVERSATION_TOOLS];
-    if (!entry.conversations || this.opts.conversations) return profile.tools;
+    if (this.opts.conversations) return this.activeTools;
+    if (!entry.conversations) return profile.tools;
     return [...profile.tools, ...CONVERSATION_TOOLS];
   }
 

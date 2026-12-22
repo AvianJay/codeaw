@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { ToolError, type McpTool } from "./tools.js";
 import { peerPolicy, type Delegation } from "../runtime/delegation.js";
+import type { TerminalTarget } from "./terminal.js";
 
 /** Only an authenticated executor response backed by a durable pre-admission denial. */
 export class PeerRejected extends ToolError {}
@@ -10,6 +11,8 @@ export interface ConversationPeers {
   bridgeId: string;
   list(): { bridgeId: string; generation?: string; capabilities?: string[] }[];
   preflight?(bridgeId: string): Promise<void>;
+  terminalTarget?(bridgeId: string): TerminalTarget | undefined;
+  terminalCall?(target: TerminalTarget, payload: unknown): Promise<unknown>;
   call(bridgeId: string, payload: unknown, expectedGeneration?: string): Promise<unknown>;
 }
 

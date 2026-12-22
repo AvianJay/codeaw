@@ -4,6 +4,7 @@ import type { Device, DeviceStore } from "../server/auth.js";
 import { VERSION } from "../version.js";
 import { ToolError } from "../mcp/tools.js";
 import { PeerRejected } from "../mcp/peers.js";
+import type { TerminalTarget } from "../mcp/terminal.js";
 import { Identity, type Link } from "./identity.js";
 import { receive, send } from "./transport.js";
 
@@ -14,17 +15,19 @@ const health = z.object({
   activeSessions: z.int().nonnegative(), cpuPercent: z.number().min(0).max(100),
   ramTotalBytes: z.int().nonnegative(), ramUsedBytes: z.int().nonnegative(),
   capabilities: z.array(z.string().max(128)).max(32),
+  terminalGrantId: z.uuid().optional(),
   // The issuer is authoritative for its local pairings only. No token hashes,
   // last-seen information or devices issued by other nodes in heartbeats.
   members: z.array(deviceId).max(4096).optional(),
   revoked: z.array(deviceId).max(4096).optional(),
 });
-type Status = Omit<z.infer<typeof health>, "members" | "revoked">;
+type Status = Omit<z.infer<typeof health>, "members" | "revoked" | "terminalGrantId">;
 const request = z.discriminatedUnion("op", [
   z.object({ op: z.literal("hello"), status: health }),
   z.object({ op: z.literal("grant"), version: z.literal(1), deviceId, name: z.string().min(1).max(60),
     tokenHash: z.string().regex(/^[0-9a-f]{64}$/) }),
   z.object({ op: z.literal("delegate"), version: z.literal(1), payload: z.unknown() }),
+  z.strictObject({ op: z.literal("agentTerminal"), version: z.literal(1), grantId: z.uuid(), payload: z.unknown() }),
   z.object({ op: z.literal("unlink"), version: z.literal(1) }),
 ]);
 const result = z.object({ error: z.string().optional(), rejected: z.boolean().optional(), value: z.unknown().optional() });
@@ -41,6 +44,8 @@ function cpu() {
 interface Runtime {
   describe(): { agents: { id: string; name: string }[]; activeSessions: number; delegate: boolean };
   delegate(id: string, payload: unknown): Promise<unknown>;
+  terminal?(peerId: string, generation: string, grantId: string, payload: unknown): Promise<unknown>;
+  endTerminals?(peerId: string): void;
   revoked?(id: string): void;
 }
 
@@ -49,7 +54,7 @@ interface Runtime {
 export class Subbridges extends Identity {
   private timer?: NodeJS.Timeout;
   private readonly stopSignal = new AbortController();
-  private readonly status = new Map<string, { online: boolean; last?: Status }>();
+  private readonly status = new Map<string, { online: boolean; last?: Status; generation?: string; terminalGrantId?: string }>();
   private readonly checking = new Map<string, Promise<void>>();
   private previousCpu?: ReturnType<typeof cpu>;
   private usage = 0;
@@ -79,23 +84,26 @@ export class Subbridges extends Identity {
     this.previousCpu = now;
     const { agents, activeSessions, delegate } = this.runtime.describe();
     const devices = peer.scopes.includes("devices");
+    const terminalGrantId = delegate && this.runtime.terminal ? this.terminalGrant(peer) : undefined;
     return {
       versions: [1], version: VERSION, agents: agents.map(({ id, name }) => ({ id, name })), activeSessions,
       cpuPercent: this.usage, ramTotalBytes: os.totalmem(), ramUsedBytes: os.totalmem() - os.freemem(),
       capabilities: ["acp", "terminal", "files", "git", ...(devices ? ["devices"] : []),
-        ...(delegate && peer.scopes.includes("delegate") ? ["delegate", "delegatePolicy"] : [])],
+        ...(delegate && peer.scopes.includes("delegate") ? ["delegate", "delegatePolicy"] : []),
+        ...(terminalGrantId ? ["agentTerminal"] : [])],
+      terminalGrantId,
       members: devices ? this.store.list().filter(d => !d.issuer).map(d => d.id) : undefined,
       revoked: devices ? this.store.revokedPairings() : undefined,
     };
   }
 
   private accept(peer: Link, status: z.infer<typeof health>) {
-    const { members, revoked, ...last } = status;
+    const { members, revoked, terminalGrantId, ...last } = status;
     if (!last.versions.includes(1)) throw new Error("Incompatible Bridge protocol");
     const current = this.find(peer.bridgeId);
     if (!current || current.publicKey !== peer.publicKey || current.generation !== peer.generation) throw new Error("Not linked");
     if (current.scopes.includes("devices")) this.store.withdraw(this.bridgeId, peer.bridgeId, revoked ?? []);
-    this.status.set(peer.bridgeId, { online: true, last });
+    this.status.set(peer.bridgeId, { online: true, last, generation: peer.generation, terminalGrantId });
     this.store.reconcile(peer.bridgeId, current.scopes.includes("devices") ? members ?? [] : []);
   }
 
@@ -127,8 +135,11 @@ export class Subbridges extends Identity {
 
   private summary(peer: Link) {
     const entry = this.status.get(peer.bridgeId);
+    const last = entry?.last;
+    const capabilities = last?.capabilities.filter(c => c !== "agentTerminal" ||
+      (entry?.generation === peer.generation && !!peer.generation && !!entry?.terminalGrantId));
     return { bridgeId: peer.bridgeId, name: peer.name, generation: peer.generation ?? "legacy",
-      online: entry?.online ?? false, ...entry?.last };
+      online: entry?.online ?? false, ...last, capabilities };
   }
 
   /** Discovery for agents never includes SSH metadata, endpoints or pairing state. */
@@ -141,7 +152,8 @@ export class Subbridges extends Identity {
     return {
       bridgeId: this.bridgeId, canManage,
       peers: this.links().filter(p => canManage || p.bridgeId === device.issuer?.bridgeId).map(p => ({
-        ...this.summary(p), urls: p.urls, scopes: p.scopes, ...(canManage && { ssh: p.ssh }),
+        ...this.summary(p), urls: p.urls, scopes: p.scopes,
+        ...(canManage && { ssh: p.ssh, allowAgentTerminal: !!this.terminalGrant(p) }),
       })),
       devices: canManage ? this.store.list().map(({ id, name, issuer }) => ({ id, name, issuer })) : undefined,
     };
@@ -160,6 +172,51 @@ export class Subbridges extends Identity {
   async preflight(id: string): Promise<void> {
     try { await this.authorized(id, "delegate"); }
     catch { throw new ToolError("Peer offline, incompatible, or delegation not authorized"); }
+  }
+
+  /** B grants A access to B's agent-only PTYs. This does not grant B access to A. */
+  setTerminalAccess(id: string, generation: string, enabled: boolean): boolean {
+    const peer = this.find(id);
+    if (!peer || peer.generation !== generation || !peer.scopes.includes("delegate")) return false;
+    if (enabled && (!this.runtime.terminal || !this.runtime.describe().delegate)) return false;
+    this.setTerminalGrant(peer, enabled);
+    if (!enabled) this.runtime.endTerminals?.(id);
+    // Advertise promptly. A failed notification never delays local enforcement.
+    void this.check(peer);
+    return true;
+  }
+
+  permitsTerminal(id: string, generation: string, grantId: string): boolean {
+    const peer = this.find(id);
+    return !this.stopSignal.signal.aborted && !!peer && peer.generation === generation &&
+      this.terminalGrant(peer) === grantId && this.runtime.describe().delegate;
+  }
+
+  terminalTarget(id: string): TerminalTarget | undefined {
+    const peer = this.find(id);
+    const entry = this.status.get(id);
+    if (!peer?.generation || !peer.scopes.includes("delegate") || !entry?.online ||
+        entry.generation !== peer.generation || !entry.terminalGrantId ||
+        !entry.last?.capabilities.includes("agentTerminal")) return;
+    return { bridgeId: id, name: peer.name, generation: peer.generation, grantId: entry.terminalGrantId };
+  }
+
+  async terminalCall(target: TerminalTarget, payload: unknown) {
+    const current = this.terminalTarget(target.bridgeId);
+    const peer = this.find(target.bridgeId);
+    if (!peer || !current || current.grantId !== target.grantId || current.generation !== target.generation ||
+        peer.generation !== target.generation || !peer.scopes.includes("delegate")) {
+      throw new ToolError("Remote terminal grant changed or peer disconnected");
+    }
+    let reply;
+    try {
+      reply = result.parse(await send(this, peer, { op: "agentTerminal", version: 1, grantId: target.grantId, payload },
+        15_000, this.stopSignal.signal));
+    } catch {
+      throw new ToolError("Remote terminal outcome unknown. Inspect the tab or retry with the same mutationId.");
+    }
+    if (reply.error) throw new ToolError(reply.error);
+    return reply.value;
   }
 
   async grant(id: string, device: Device, tokenHash: string) {
@@ -188,6 +245,7 @@ export class Subbridges extends Identity {
 
   async forget(id: string) {
     this.retire(id);
+    this.runtime.endTerminals?.(id);
     this.runtime.revoked?.(id);
     this.status.delete(id);
     const peer = this.pending().find(p => p.bridgeId === id);
@@ -196,6 +254,7 @@ export class Subbridges extends Identity {
 
   override unlink(id: string) {
     super.unlink(id);
+    this.runtime.endTerminals?.(id);
     this.runtime.revoked?.(id);
     this.status.delete(id);
   }
@@ -222,6 +281,13 @@ export class Subbridges extends Identity {
           if (!peer.scopes.includes("devices")) throw new Error("Unauthorized");
           return { deviceId: this.store.grant(this.bridgeId, { bridgeId: peer.bridgeId, deviceId: action.deviceId },
             action.name, action.tokenHash) };
+        case "agentTerminal":
+          if (!peer.generation || !this.runtime.terminal ||
+              !this.permitsTerminal(peer.bridgeId, peer.generation, action.grantId)) {
+            return { error: "Remote terminal access denied" };
+          }
+          try { return { value: await this.runtime.terminal(peer.bridgeId, peer.generation, action.grantId, action.payload) }; }
+          catch (err) { return { error: err instanceof ToolError ? err.message.slice(0, 256) : "Remote terminal operation failed" }; }
         case "delegate":
           if (!peer.scopes.includes("delegate") || !this.runtime.describe().delegate) throw new Error("Unauthorized");
           try { return { value: await this.runtime.delegate(peer.bridgeId, action.payload) }; }

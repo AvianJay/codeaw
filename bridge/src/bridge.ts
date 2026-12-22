@@ -20,6 +20,7 @@ import { AutoAcceptStore, baseAutoAcceptFromConfig } from "./session/auto-accept
 import { logger } from "./util/log.js";
 import { tailscaleIPv4 } from "./util/tailscale.js";
 import { TerminalManager } from "./terminal/manager.js";
+import { AgentTerminals } from "./terminal/agent.js";
 import { terminalDirectory } from "./terminal/tmux.js";
 import { CpaUsageService, FileCpaSettingsStore } from "./server/cpa.js";
 import { findWebRoot } from "./server/web.js";
@@ -91,12 +92,19 @@ export async function startBridge(loaded: LoadedConfig, opts: BridgeOptions = {}
   const devices = new DeviceStore(home);
   // The registry and the manager reference each other through the handler interface.
   let manager!: SessionManager;
+  let agentTerminals: AgentTerminals | undefined;
   const subbridges = new Subbridges(home, devices, {
     describe: () => ({
       agents: registry.describe(), activeSessions: manager.activeSessionCount,
       delegate: config.mcp.enabled && config.mcp.conversations && !!manager.mcp,
     }),
     delegate: (id, payload) => manager.peerConversation(id, payload),
+    terminal: (id, generation, grantId, payload) => {
+      agentTerminals ??= new AgentTerminals(guard,
+        (peer, epoch, grant) => subbridges.permitsTerminal(peer, epoch, grant));
+      return manager.peerTerminal(agentTerminals, id, generation, grantId, payload);
+    },
+    endTerminals: id => agentTerminals?.revoke(id),
     revoked: id => manager.revokeDelegationsTo(id),
   });
   const companion = new CompanionService(loaded, os.hostname(), opts.fetchImpl);
@@ -213,6 +221,7 @@ export async function startBridge(loaded: LoadedConfig, opts: BridgeOptions = {}
     cpa.stop();
     liveActivity.dispose();
     await desktop.dispose();
+    await agentTerminals?.dispose();
     await terminals.dispose();
     await handlers.close();
     await Promise.all([...servers.values(), ...draining].map((server) => new Promise<void>((resolve) => {

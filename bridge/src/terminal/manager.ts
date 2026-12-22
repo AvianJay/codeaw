@@ -3,7 +3,7 @@ import fs from "node:fs";
 import * as acp from "@agentclientprotocol/sdk";
 import type { PathGuard } from "../server/ext.js";
 import type { ClientHandle } from "../session/manager.js";
-import { spawnShell, type ShellProcess } from "./pty.js";
+import { spawnShell, type AttachCommand, type ShellProcess } from "./pty.js";
 import { Tmux, type ManagedTab, type TmuxOptions } from "./tmux.js";
 
 const MAX_HISTORY = 512 * 1024;
@@ -50,8 +50,12 @@ export class TerminalManager {
   private readonly discovered = new Set<string>();
   private readonly tmux?: Tmux;
 
-  constructor(private readonly guard: PathGuard, options?: TmuxOptions) {
-    this.tmux = Tmux.available(options);
+  constructor(private readonly guard: PathGuard, options?: TmuxOptions,
+    private readonly agent?: { maxEventChars: number; launch: AttachCommand }) {
+    if (agent && (!Number.isSafeInteger(agent.maxEventChars) || agent.maxEventChars < 2)) {
+      throw new RangeError("Invalid terminal event size");
+    }
+    if (!agent) this.tmux = Tmux.available(options);
   }
 
   private discover(owner: string) {
@@ -101,7 +105,7 @@ export class TerminalManager {
         // A tmux client exit code isn't the shell's exit status.
         s.exitCode = s.managed ? undefined : code;
         this.append(s, { type: "exit", exitCode: s.exitCode });
-      }, s.managed ? this.tmux!.attach(s.managed) : undefined);
+      }, s.managed ? this.tmux!.attach(s.managed) : this.agent?.launch);
     s.pty = child.pty;
     s.closed = child.closed;
     s.shell = s.managed?.shell ?? child.shell;
@@ -149,8 +153,14 @@ export class TerminalManager {
         try {
           session.managed = this.tmux?.create(session, cols, rows);
           this.attach(session, cols, rows);
+          // The initial resize also starts output on Windows ConPTY. Do it
+          // before handing an agent a tab so a native error leaves no orphan.
+          if (this.agent && !session.exited) session.pty!.resize(cols, rows);
         } catch {
           this.discovered.delete(owner);
+          if (this.agent) {
+            try { session.pty?.kill(); } catch { /* already gone */ }
+          }
           if (session.managed) this.tmux!.terminate(session.managed);
           throw acp.RequestError.invalidParams(undefined, "Cannot start the terminal shell on this bridge");
         }
@@ -161,7 +171,7 @@ export class TerminalManager {
     if (session.managed) this.tmux!.select(session.managed);
     this.active.set(owner, session.id);
     session.clients.set(client.id, client);
-    if (!session.exited) session.pty!.resize(cols, rows);
+    if (!this.agent && !session.exited) session.pty!.resize(cols, rows);
     return this.snapshot(session, params.afterSeq);
   }
 
@@ -232,6 +242,18 @@ export class TerminalManager {
   }
 
   private append(s: TerminalSession, event: Omit<TerminalEvent, "terminalId" | "seq">) {
+    // Paged consumers need an atomic event to fit in one response. Split
+    // oversized PTY writes *before* assigning sequence numbers, not on read.
+    if (this.agent && event.data && event.data.length > this.agent.maxEventChars) {
+      for (let start = 0; start < event.data.length;) {
+        let end = Math.min(start + this.agent.maxEventChars, event.data.length);
+        const last = event.data.charCodeAt(end - 1);
+        if (end < event.data.length && last >= 0xd800 && last <= 0xdbff) end--;
+        this.append(s, { type: "data", data: event.data.slice(start, end) });
+        start = end;
+      }
+      return;
+    }
     const entry = { ...event, terminalId: s.id, seq: ++s.seq };
     s.history.push(entry);
     s.historySize += entry.data?.length ?? 0;

@@ -1,5 +1,9 @@
 # Delegating to a Subbridge with Codeaw MCP
 
+For a **direct shell** instead of a delegated ACP conversation, see
+[agent terminals](subbridge-agent-terminal.md). That separate, one-way grant
+is off by default. No conversation policy grants shell access.
+
 Enable `mcp.enabled` and `mcp.conversations` on **both** Bridges and grant the
 `delegate` scope on both sides of the link. `mcp.conversations` is off by default.
 An ACP agent excluded from Codeaw MCP cannot be selected as a worker. No SSH

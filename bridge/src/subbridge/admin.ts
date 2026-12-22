@@ -82,6 +82,15 @@ export async function manage(net: Subbridges, devices: DeviceStore, advertise: A
   if (device.issuer) throw new AdminError(403, "Local pairing required");
   switch (action) {
     case "ssh": return ssh(net, advertise, input, () => devices.authenticate(token)?.id === device.id);
+    case "terminal-access": {
+      const { bridgeId, generation, enabled } = z.strictObject({
+        bridgeId: peer.shape.bridgeId, generation: z.uuid(), enabled: z.boolean(),
+      }).parse(input);
+      if (!net.setTerminalAccess(bridgeId, generation, enabled)) {
+        throw new AdminError(409, "Refresh the linked Bridge and check delegate scope and MCP conversation settings");
+      }
+      return { enabled };
+    }
     case "grant": {
       const { bridgeId, tokenHash } = peer.extend({ tokenHash: z.string().regex(/^[a-f0-9]{64}$/) }).parse(input);
       // Prove the requested verifier is scoped to this peer and the authenticated

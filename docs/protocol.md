@@ -1801,6 +1801,16 @@ connected or not, with the same rule for its text; `urgent` raises the priority.
 
 ## Subbridge extensions
 
+An `agentTerminal` capability is a separate one-way grant on a
+generation-bound delegation link. It is not the `terminal` device feature.
+A directly paired admin on the executor grants/revokes it with
+`POST /api/subbridges/terminal-access` using `{bridgeId, generation, enabled}`.
+The initiating per-chat MCP server exposes `terminal_list`, `terminal_create`,
+`terminal_read`, `terminal_write`, `terminal_resize` and `terminal_close`
+only when an authorized peer advertises this capability. See the
+[agent PTY protocol](subbridge-agent-terminal.md) for qualified IDs,
+confirmation requirements, scoped ownership and retry rules.
+
 `bridge.bridgeId` in pairing results and `_meta.codeaw.bridgeId` in ACP
 initialization identify the owner. Local session, task and terminal IDs are
 only meaningful on that Bridge. Remote conversation tools qualify references

@@ -135,6 +135,7 @@ or history. It is not a secure wipe; other trust records remain in the home.
 | Link only | Exchange authenticated status, capabilities and agent names. No device or MCP delegation authority. |
 | `devices` | Each peer may authorize **its own locally paired devices** on the other. This is full normal device access, including the account's shell, not a read-only view. Imported credentials cannot use the provisioning, grant, revoke or unlink APIs. |
 | `delegate` | Allow the existing MCP conversation tools to operate on peer-owned child conversations. Requires `mcp.enabled` and `mcp.conversations: true` on both nodes. See [authorization and examples](subbridge-mcp.md). |
+| `agentTerminal` | **Separate one-way opt-in on the destination**, not inherited from `delegate` or `devices`. A directly paired administrator can allow a linked peer's interactive agent chats to use dedicated shells here. This grants the executing OS account's privileges. See [direct agent terminals](subbridge-agent-terminal.md). |
 
 On a directly paired device, open **Subbridge → 跨電腦委派授權** to grant
 one mutation, an active source run or a persistent policy. Select the exact

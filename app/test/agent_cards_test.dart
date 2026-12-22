@@ -347,6 +347,24 @@ void main() {
     expect(find.textContaining('Review the changes'), findsOneWidget);
   });
 
+  testWidgets('shows exact remote PTY input before approval without requiring expansion', (tester) async {
+    final c = SessionController(_Client(), 'codex:one');
+    addTearDown(c.dispose);
+    addTearDown(c.client.dispose);
+    final t = c.timeline;
+    t.apply('_codeaw/event', _event({
+      'type': 'permission_request', 'requestId': 'r_pty', 'options': [],
+      'toolCall': {
+        'title': '遠端終端 · worker · terminal_write',
+        '_meta': {'codeaw': {'mcpConfirmation': true, 'terminalConfirmation': true}},
+        'content': [{'type': 'content', 'content': {'type': 'text', 'text': r'{"data":"hostname\r"}'}}],
+      },
+    }));
+    t.flush();
+    await tester.pumpWidget(MaterialApp(home: Scaffold(body: PermissionCard(t.items.whereType<PermissionItem>().single, controller: c))));
+    expect(find.textContaining(r'hostname\r'), findsOneWidget);
+  });
+
   testWidgets('sends a quick reply on tap and withdraws the offer', (tester) async {
     final client = _Client();
     final controller = SessionController(client, 'claude:one');

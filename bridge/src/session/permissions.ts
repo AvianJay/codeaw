@@ -4,7 +4,7 @@ import { codeawMeta, withCodeawMeta, type CodeawEvent } from "./types.js";
 import type { BridgeSession, ClientHandle, Turn } from "./manager.js";
 import { digest, type Approval, type Controls } from "../runtime/controls.js";
 
-export type McpConfirmation = "folder" | "setting" | "delegation";
+export type McpConfirmation = "folder" | "setting" | "delegation" | "terminal";
 
 export interface PendingRequest {
   approval: Approval;

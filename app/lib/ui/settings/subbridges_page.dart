@@ -33,12 +33,20 @@ class _SubbridgesPageState extends State<SubbridgesPage> {
     Future<void> Function() operation, {
     String? confirm,
     String? details,
+    bool warn = false,
   }) async {
     if (_busy) return;
     if (confirm != null) {
       final ok = await showDialog<bool>(
         context: context,
         builder: (context) => AlertDialog(
+          scrollable: true,
+          icon: warn
+              ? Icon(
+                  Icons.warning_amber_rounded,
+                  color: Theme.of(context).colorScheme.error,
+                )
+              : null,
           title: Text('$confirm？'),
           content: Text(details!),
           actions: [
@@ -47,6 +55,12 @@ class _SubbridgesPageState extends State<SubbridgesPage> {
               child: const Text('取消'),
             ),
             FilledButton(
+              style: warn
+                  ? FilledButton.styleFrom(
+                      backgroundColor: Theme.of(context).colorScheme.error,
+                      foregroundColor: Theme.of(context).colorScheme.onError,
+                    )
+                  : null,
               onPressed: () => Navigator.pop(context, true),
               child: Text(confirm),
             ),
@@ -76,6 +90,27 @@ class _SubbridgesPageState extends State<SubbridgesPage> {
       MaterialPageRoute<void>(
         builder: (_) => SubbridgeSshPage(manager: manager, peer: peer),
       ),
+    );
+  }
+
+  Future<void> _terminalAccess(
+    SubbridgeController manager,
+    Subbridge peer,
+    bool enabled,
+  ) {
+    final local = manager.client.host;
+    final direction =
+        '來源：${peer.name}（${peer.bridgeId}）\n執行：${local.name}（${local.bridgeId}）';
+    return _perform(
+      () => manager.setAgentTerminalAccess(peer, enabled: enabled),
+      confirm: enabled ? '允許代理使用終端機' : '撤銷代理終端機權限',
+      warn: enabled,
+      details: enabled
+          ? '$direction\n\n'
+                '「${peer.name}」的代理可在「${local.name}」執行系統指令，取得 Bridge 所在帳號的完整權限，不受沙箱限制。'
+                '\n\n代理只能控制自己的獨立終端機，不能接管手機的分頁。每次寫入都需由來源電腦的使用者確認。'
+                '\n\n代理可讀取終端機輸出。請勿輸入或顯示密碼、金鑰等機密。這是單向授權。'
+          : '$direction\n\n不再允許「${peer.name}」的代理操作「${local.name}」的終端機。反向授權不受影響。',
     );
   }
 
@@ -128,8 +163,16 @@ class _SubbridgesPageState extends State<SubbridgesPage> {
                       title: const Text('跨電腦委派授權'),
                       subtitle: const Text('設定範圍、撤銷授權及查看稽核紀錄'),
                       trailing: const Icon(Icons.chevron_right_rounded),
-                      onTap: !manage ? null : () => Navigator.of(context, rootNavigator: true).push(
-                        MaterialPageRoute<void>(builder: (_) => DelegationPoliciesPage(manager: manager))),
+                      onTap: !manage
+                          ? null
+                          : () =>
+                                Navigator.of(context, rootNavigator: true).push(
+                                  MaterialPageRoute<void>(
+                                    builder: (_) => DelegationPoliciesPage(
+                                      manager: manager,
+                                    ),
+                                  ),
+                                ),
                     ),
                   if (!client.isOnline)
                     const Text('管理電腦離線。仍可從切換電腦選單直接連上已授權的 Subbridge。')
@@ -264,6 +307,26 @@ class _SubbridgesPageState extends State<SubbridgesPage> {
             ),
             if (peer.urls.isEmpty && peer.scopes.contains('devices'))
               const Text('未提供安全的直連位址'),
+            if (peer.supportsTerminalAccess && peer.outboundAgentTerminal)
+              Text(
+                '${online ? '對方已授權' : '上次連線時對方已授權'}：「${manager.client.host.name}」的代理 → 「${peer.name}」的獨立終端機',
+              ),
+            if (manager.canManage && peer.scopes.contains('delegate'))
+              if (peer.supportsTerminalAccess &&
+                  peer.allowAgentTerminal != null)
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('允許對方代理使用這台電腦的終端機'),
+                  subtitle: Text(
+                    '「${peer.name}」的代理 → 「${manager.client.host.name}」的獨立終端機',
+                  ),
+                  value: peer.allowAgentTerminal!,
+                  onChanged: manage && !manager.loading
+                      ? (enabled) => _terminalAccess(manager, peer, enabled)
+                      : null,
+                )
+              else
+                const Text('此連結不支援代理終端機授權，請更新 Bridge 並重新連結。'),
             Wrap(
               spacing: 4,
               children: [

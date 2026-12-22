@@ -5,6 +5,7 @@ import type { CpaUsageService } from "../server/cpa.js";
 import { mimeFor } from "../server/ext.js";
 import type { Card, CardFile } from "../session/types.js";
 import type { ConversationPeers, PeerCommand } from "./peers.js";
+import type { AgentTerminalCommand } from "./terminal.js";
 import { expandHome, normalizeWindowsDrivePath, realPath } from "../util/paths.js";
 
 /** The name agents see; their tool ids become e.g. `mcp__codeaw__show_files`. */
@@ -23,6 +24,7 @@ export interface McpHost {
   /** Adds a card to the chat. `share` lists files paired devices may now read. */
   showCard(sessionId: string, card: Card, share?: string[]): string;
   mcpPeer(source: string, bridgeId: string, cmd: PeerCommand): Promise<unknown>;
+  mcpTerminal?(source: string, bridgeId: string, cmd: AgentTerminalCommand): Promise<unknown>;
   mcpListConversations(source: string, offset: number, cwd?: string): Promise<unknown>;
   mcpCreateConversation(source: string, agentId?: string, cwd?: string): Promise<unknown>;
   mcpContinueConversation(source: string, target: string, message: string, permissions: DelegatedPermissions): Promise<unknown>;

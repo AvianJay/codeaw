@@ -41,6 +41,7 @@ const linkSchema = descriptor.extend({
   ssh: z.object({ host: z.string(), username: z.string(), port: z.int(), fingerprint: z.string() }).optional(),
 });
 export type Link = z.infer<typeof linkSchema>;
+const terminalAccess = z.strictObject({ generation: z.uuid(), publicKey, grantId: z.uuid() });
 
 function createOnce(file: string, generate: () => string): string {
   if (!fs.existsSync(file)) {
@@ -96,6 +97,28 @@ export class Identity {
   }
 
   private file(id: string) { return path.join(this.directory, `${bridgeId.parse(id)}.json`); }
+  private terminalFile(id: string) { return path.join(this.directory, `${bridgeId.parse(id)}.terminal`); }
+
+  // Destination-local only. Neither an SSH descriptor nor a peer message can
+  // set this record. A new enrollment does not inherit an old shell grant.
+  terminalGrant(peer: Link): string | undefined {
+    if (!peer.generation || !peer.scopes.includes("delegate")) return;
+    const file = this.terminalFile(peer.bridgeId);
+    if (!fs.existsSync(file)) return;
+    try {
+      const grant = terminalAccess.parse(JSON.parse(fs.readFileSync(file, "utf8")));
+      if (grant.generation === peer.generation && grant.publicKey === peer.publicKey) return grant.grantId;
+    } catch { /* invalid, missing or concurrently revoked: deny */ }
+  }
+
+  protected setTerminalGrant(peer: Link, enabled: boolean) {
+    const file = this.terminalFile(peer.bridgeId);
+    if (!enabled) { fs.rmSync(file, { force: true }); return; }
+    if (!peer.generation || !peer.scopes.includes("delegate")) throw new Error("Delegate link required");
+    if (!this.terminalGrant(peer)) writeFileAtomic(file, JSON.stringify({
+      generation: peer.generation, publicKey: peer.publicKey, grantId: crypto.randomUUID(),
+    }));
+  }
 
   find(id: string): Link | undefined {
     const file = this.file(id);
@@ -119,6 +142,7 @@ export class Identity {
     if (old && old.publicKey !== peer.publicKey) throw new Error("Peer key changed; verify and unlink first");
     if (old && !generation) peer.generation = old.generation;
     if (!ssh && old?.ssh) peer.ssh = old.ssh;
+    if (!old || old.generation !== peer.generation || !permissions.includes("delegate")) this.setTerminalGrant(peer, false);
     writeFileAtomic(this.file(peer.bridgeId), JSON.stringify(peer));
     fs.rmSync(this.pendingFile(peer.bridgeId), { force: true });
     if (!permissions.includes("devices")) this.devices.reconcile(peer.bridgeId, []);
@@ -126,6 +150,7 @@ export class Identity {
 
   unlink(id: string) {
     const old = this.find(id);
+    if (old) this.setTerminalGrant(old, false);
     // A reply can be lost after withdrawal. Retain a public descriptor for
     // authenticated duplicate unlink acknowledgments, never for dispatch.
     if (old) fs.renameSync(this.file(id), `${this.file(id)}.retired`);
@@ -144,7 +169,11 @@ export class Identity {
   retire(id: string) {
     // Atomic withdrawal: no authentication from this peer after the rename.
     // Retain its public descriptor only to deliver a pending reciprocal unlink.
-    if (this.find(id)) fs.renameSync(this.file(id), this.pendingFile(id));
+    const old = this.find(id);
+    if (old) {
+      this.setTerminalGrant(old, false);
+      fs.renameSync(this.file(id), this.pendingFile(id));
+    }
     this.devices.reconcile(id, []);
   }
 

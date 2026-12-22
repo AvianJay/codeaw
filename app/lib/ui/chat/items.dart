@@ -978,6 +978,7 @@ class PermissionCard extends StatelessWidget {
             Material(
               type: MaterialType.transparency,
               child: ExpansionTile(
+                initiallyExpanded: !p.resolved && objectMap(objectMap(p.toolCall?['_meta'])['codeaw'])['terminalConfirmation'] == true,
                 tilePadding: EdgeInsets.zero,
                 title: const Text('檢視授權內容', style: TextStyle(fontSize: 13)),
                 children: [SelectableText(task)],

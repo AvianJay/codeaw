@@ -23,7 +23,17 @@ class Subbridge {
           .toSet()
           .toList(),
       scopes = (json['scopes'] as List).cast<String>().toSet(),
-      supportsPolicies = (json['capabilities'] as List? ?? const []).contains('delegatePolicy'),
+      supportsPolicies = (json['capabilities'] as List? ?? const []).contains(
+        'delegatePolicy',
+      ),
+      generation = json['generation'] is String
+          ? json['generation'] as String
+          : null,
+      allowAgentTerminal = json['allowAgentTerminal'] is bool
+          ? json['allowAgentTerminal'] as bool
+          : null,
+      outboundAgentTerminal = (json['capabilities'] as List? ?? const [])
+          .contains('agentTerminal'),
       agents = [
         for (final agent in (json['agents'] as List? ?? const []))
           (agent['name'] ?? agent['id']) as String,
@@ -41,6 +51,21 @@ class Subbridge {
 
   final String bridgeId, name;
   final bool online, supportsPolicies;
+  final String? generation;
+
+  /// Local grant to the peer's agents. Missing on older management APIs.
+  final bool? allowAgentTerminal;
+
+  /// The reverse direction, advertised by the peer, never a local grant.
+  final bool outboundAgentTerminal;
+
+  static final _uuid = RegExp(
+    r'^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$',
+    caseSensitive: false,
+  );
+  bool get supportsTerminalAccess =>
+      scopes.contains('delegate') && _uuid.hasMatch(generation ?? '');
+
   final List<String> urls, agents, agentIds;
   final Set<String> scopes;
   final String? version;
@@ -95,9 +120,11 @@ class SubbridgeController extends ChangeNotifier {
     } else {
       // Do not let a refresh started on a dropped socket replace the
       // post-reconnect membership snapshot or suppress its retry.
-      unawaited(previous.then((_) async {
-        if (!_disposed && epoch == _connectionEpoch) await refresh();
-      }));
+      unawaited(
+        previous.then((_) async {
+          if (!_disposed && epoch == _connectionEpoch) await refresh();
+        }),
+      );
     }
     _poll ??= Timer.periodic(const Duration(minutes: 1), (_) {
       if (_foreground && client.host.importedFrom == null) unawaited(refresh());
@@ -168,6 +195,47 @@ class SubbridgeController extends ChangeNotifier {
   Future<void> revokeDelegation(String id) async {
     if (!canManage) throw SubbridgeException('請連回管理電腦');
     await _request('/policies/revoke', {'id': id});
+  }
+
+  Future<void> setAgentTerminalAccess(
+    Subbridge peer, {
+    required bool enabled,
+  }) async {
+    if (!canManage || client.host.importedFrom != null) {
+      throw SubbridgeException('請使用直接配對的裝置管理終端機授權');
+    }
+    // A dialog may outlive an unlink or a new enrollment. Bind the write to
+    // the exact link the user reviewed, never to a newly discovered peer.
+    final current = peers.where((p) => p.bridgeId == peer.bridgeId).firstOrNull;
+    if (!peer.supportsTerminalAccess ||
+        current == null ||
+        !current.supportsTerminalAccess ||
+        current.generation != peer.generation ||
+        current.allowAgentTerminal == null ||
+        current.allowAgentTerminal != peer.allowAgentTerminal) {
+      throw SubbridgeException('連結或終端機授權已變更，請重新整理');
+    }
+    final Map<String, dynamic> result;
+    try {
+      result = await _request('/terminal-access', {
+        'bridgeId': peer.bridgeId,
+        'generation': peer.generation,
+        'enabled': enabled,
+      });
+    } finally {
+      // Reconcile stale-link rejections and lost replies without resubmitting.
+      await _pending;
+      await refresh();
+    }
+    if (result['enabled'] != enabled ||
+        !peers.any(
+          (p) =>
+              p.bridgeId == peer.bridgeId &&
+              p.generation == peer.generation &&
+              p.allowAgentTerminal == enabled,
+        )) {
+      throw SubbridgeException('無法確認終端機授權狀態，請重新整理');
+    }
   }
 
   Future<void> forget(String id) async {

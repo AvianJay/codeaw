@@ -42,7 +42,8 @@ Map<String, dynamic> _peer(
 };
 
 class _Fixture {
-  _Fixture() {
+  _Fixture({String? importedFrom})
+    : source = _host('main', importedFrom: importedFrom) {
     client = BridgeClient(source)..status = ConnStatus.online;
     manager = SubbridgeController(
       client,
@@ -62,6 +63,19 @@ class _Fixture {
         }
         final params = jsonDecode(request.body) as Map<String, dynamic>;
         calls.add(params);
+        if (request.url.path == '/api/subbridges/terminal-access') {
+          if (grantStatus != 200) {
+            return _json({'error': 'denied'}, grantStatus);
+          }
+          final peer = peers.singleWhere(
+            (p) => p['bridgeId'] == params['bridgeId'],
+          );
+          if (peer['generation'] != params['generation']) {
+            return _json({'error': 'changed'}, 409);
+          }
+          peer['allowAgentTerminal'] = params['enabled'];
+          return _json({'enabled': params['enabled']});
+        }
         if (request.url.path.endsWith('/ssh')) {
           return _json({
             'fingerprint': 'SHA256:${'a' * 43}',
@@ -75,7 +89,7 @@ class _Fixture {
     client.supportsSubbridges = true;
   }
 
-  final source = _host('main');
+  final HostConfig source;
   late HostLibrary library = HostLibrary(hosts: [source, _host('manual')]);
   late final BridgeClient client;
   late final SubbridgeController manager;
@@ -94,7 +108,191 @@ class _Fixture {
   }
 }
 
+const _generation = '99525844-d1e1-44bc-86b8-b71efad72d6b';
+
+Map<String, dynamic> _terminalPeer({
+  bool inbound = false,
+  bool outbound = false,
+}) => {
+  ..._peer('worker', devices: false),
+  'generation': _generation,
+  'allowAgentTerminal': inbound,
+  'capabilities': ['delegate', if (outbound) 'agentTerminal'],
+};
+
+Future<void> _showPeers(WidgetTester tester, _Fixture f) async {
+  final app = AppState(HostStore(), openSession: (_) {})
+    ..host = f.source
+    ..client = f.client
+    ..subbridges = f.manager;
+  addTearDown(app.dispose);
+  tester.view.physicalSize = const Size(360, 780);
+  tester.view.devicePixelRatio = 1;
+  addTearDown(tester.view.reset);
+  await tester.pumpWidget(
+    AppScope(
+      state: app,
+      child: const MaterialApp(home: SubbridgesPage()),
+    ),
+  );
+  await tester.pumpAndSettle();
+}
+
 void main() {
+  testWidgets(
+    'one-way agent shell access requires confirmation, separately from outbound capability',
+    (tester) async {
+      final f = _Fixture()..peers = [_terminalPeer(outbound: true)];
+      await _showPeers(tester, f);
+      final toggle = find.byType(SwitchListTile);
+      final outbound = find.text('對方已授權：「main」的代理 → 「worker」的獨立終端機');
+      expect(outbound, findsOneWidget);
+      expect(find.text('「worker」的代理 → 「main」的獨立終端機'), findsOneWidget);
+      expect(tester.widget<SwitchListTile>(toggle).value, isFalse);
+      expect(f.calls, isEmpty);
+      Future<void> tap(Finder finder) async {
+        await tester.ensureVisible(finder);
+        await tester.pumpAndSettle();
+        await tester.tap(finder);
+        await tester.pumpAndSettle();
+      }
+
+      await tap(toggle);
+      expect(find.byIcon(Icons.warning_amber_rounded), findsOneWidget);
+      for (final phrase in [
+        '來源：worker',
+        '執行：main',
+        '完整權限',
+        '不受沙箱限制',
+        '獨立終端機',
+        '來源電腦的使用者確認',
+        '機密',
+      ]) {
+        expect(
+          find.descendant(
+            of: find.byType(AlertDialog),
+            matching: find.textContaining(phrase),
+          ),
+          findsOneWidget,
+        );
+      }
+      await tap(find.text('取消'));
+      expect(f.calls, isEmpty);
+      await tap(toggle);
+      await tap(find.text('允許代理使用終端機'));
+      expect(f.calls.single, {
+        'bridgeId': 'worker',
+        'generation': _generation,
+        'enabled': true,
+      });
+      expect(tester.widget<SwitchListTile>(toggle).value, isTrue);
+      await tap(toggle);
+      expect(f.calls, hasLength(1));
+      await tap(find.text('撤銷代理終端機權限'));
+      expect(f.calls.last, {
+        'bridgeId': 'worker',
+        'generation': _generation,
+        'enabled': false,
+      });
+      expect(tester.widget<SwitchListTile>(toggle).value, isFalse);
+      expect(outbound, findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  testWidgets('inbound grant does not advertise outbound terminal access', (
+    tester,
+  ) async {
+    final f = _Fixture()..peers = [_terminalPeer(inbound: true)];
+    await _showPeers(tester, f);
+    expect(
+      tester.widget<SwitchListTile>(find.byType(SwitchListTile)).value,
+      isTrue,
+    );
+    expect(find.textContaining('對方已授權'), findsNothing);
+    expect(f.calls, isEmpty);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets(
+    'imported devices have no terminal grant control even with a linked peer',
+    (tester) async {
+      final f = _Fixture(importedFrom: 'issuer')..peers = [_terminalPeer()];
+      await _showPeers(tester, f);
+      expect(find.byType(SwitchListTile), findsNothing);
+      await expectLater(
+        f.manager.setAgentTerminalAccess(f.manager.peers.single, enabled: true),
+        throwsA(isA<SubbridgeException>()),
+      );
+      expect(f.calls, isEmpty);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  test(
+    'legacy, missing flags, wrong scope, relink and unlink all fail closed',
+    () async {
+      final f = _Fixture()..peers = [_terminalPeer()];
+      addTearDown(f.dispose);
+      await f.manager.refresh();
+      final reviewed = f.manager.peers.single;
+      for (final record in [
+        _terminalPeer()..['generation'] = 'legacy',
+        _terminalPeer()..remove('generation'),
+        _terminalPeer()..remove('allowAgentTerminal'),
+        _terminalPeer()..['scopes'] = <String>[],
+      ]) {
+        f.peers = [record];
+        await f.manager.refresh();
+        await expectLater(
+          f.manager.setAgentTerminalAccess(
+            f.manager.peers.single,
+            enabled: true,
+          ),
+          throwsA(isA<SubbridgeException>()),
+        );
+      }
+      f.peers = [
+        _terminalPeer()
+          ..['generation'] = '71da73d3-3646-460f-8058-506931bd9164',
+      ];
+      await f.manager.refresh();
+      await expectLater(
+        f.manager.setAgentTerminalAccess(reviewed, enabled: true),
+        throwsA(isA<SubbridgeException>()),
+      );
+      f.peers = [];
+      await f.manager.refresh();
+      await expectLater(
+        f.manager.setAgentTerminalAccess(reviewed, enabled: true),
+        throwsA(isA<SubbridgeException>()),
+      );
+      expect(f.calls, isEmpty);
+    },
+  );
+
+  test(
+    'relink during a confirmation does not grant access to the replacement',
+    () async {
+      final f = _Fixture()..peers = [_terminalPeer()];
+      addTearDown(f.dispose);
+      await f.manager.refresh();
+      final reviewed = f.manager.peers.single;
+      const next = '71da73d3-3646-460f-8058-506931bd9164';
+      f.peers.single['generation'] = next;
+      await expectLater(
+        f.manager.setAgentTerminalAccess(reviewed, enabled: true),
+        throwsA(
+          isA<SubbridgeException>().having((e) => e.status, 'status', 409),
+        ),
+      );
+      expect(f.calls.single['generation'], _generation);
+      expect(f.manager.peers.single.generation, next);
+      expect(f.manager.peers.single.allowAgentTerminal, isFalse);
+    },
+  );
+
   test('only TLS and loopback are directly usable, never an assumed VPN', () {
     for (final url in [
       'https://host',
@@ -210,21 +408,7 @@ void main() {
     'phone shows health and gates SSH credentials on verified host key',
     (tester) async {
       final f = _Fixture();
-      final app = AppState(HostStore(), openSession: (_) {})
-        ..host = f.source
-        ..client = f.client
-        ..subbridges = f.manager;
-      addTearDown(app.dispose);
-      tester.view.physicalSize = const Size(360, 780);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
-      await tester.pumpWidget(
-        AppScope(
-          state: app,
-          child: const MaterialApp(home: SubbridgesPage()),
-        ),
-      );
-      await tester.pumpAndSettle();
+      await _showPeers(tester, f);
       expect(find.text('Agents：Fake'), findsOneWidget);
       expect(find.textContaining('CPU 78%'), findsOneWidget);
       expect(find.textContaining('RAM 1.0/2.0'), findsOneWidget);

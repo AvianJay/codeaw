@@ -35,6 +35,8 @@ import { endClaudeProcess, NativeActivity, type DesktopHolder, type ProcessEnd, 
 import type { McpServer } from "../mcp/server.js";
 import { DESKTOP_TURN_SERVER } from "../mcp/desktop-compat.js";
 import { transcriptPage } from "../mcp/conversations.js";
+import { terminalConfirmation, terminalEnvelope, terminalResult, type AgentTerminalCommand } from "../mcp/terminal.js";
+import type { AgentTerminals } from "../terminal/agent.js";
 import { parsePeerRequest, peerAdmission, peerLookup, PeerRejected, type ConversationPeers, type PeerActor, type PeerCommand } from "../mcp/peers.js";
 import { ToolError, isOwnToolCall, type DelegatedPermissions, type McpHost, type NotifyDelivery } from "../mcp/tools.js";
 import { isInside, normalizeSessionCwd, pathKey, samePath } from "../util/paths.js";
@@ -76,6 +78,7 @@ export interface ClientHandle {
 
 export interface Turn {
   freshPairedTurn?: boolean;
+  devicePrompt?: boolean;
   control?: TurnControl;
   task?: { valid(): boolean; silent: boolean };
   dispatched?: boolean;
@@ -1099,6 +1102,73 @@ export class SessionManager implements AgentHandlers, McpHost {
     return this.peers;
   }
 
+  /** Never route PTY input through an ACP worker or a conversation policy.
+   * Only an active, directly user-prompted chat can request its own shells. */
+  async mcpTerminal(source: string, bridgeId: string, command: AgentTerminalCommand) {
+    const peers = this.conversationPeers();
+    const chat = this.conversationSource(source, true);
+    const turn = this.activeInteraction(chat);
+    const sourceRunId = turn.runId;
+    if (!sourceRunId || !turn.devicePrompt || !turn.dispatched || turn.autonomous || chat.meta.peerOwner ||
+        !this.delegable(this.registry.get(chat.meta.agentId)) || this.runs.get(sourceRunId)?.kind !== "interactive") {
+      throw new ToolError("Agent terminals require an interactive user turn, not a worker or background job");
+    }
+    const target = peers.terminalTarget?.(bridgeId);
+    if (!target || !peers.terminalCall) throw new ToolError("No active terminal grant from that Bridge");
+    const event = { sourceSessionId: source, parentRunId: sourceRunId, bridgeId, operation: command.name,
+      mutationId: "mutationId" in command ? command.mutationId : undefined };
+    let sent = false;
+    try {
+      if ("mutationId" in command) {
+        const label = target.name.replace(/[^A-Za-z0-9_.-]/g, "_").slice(0, 64);
+        await this.confirmMcpAction(chat, "terminal", `遠端終端 · ${label} · ${command.name}`,
+          terminalConfirmation(target, command));
+      }
+      if (this.conversationSource(source, true) !== chat || this.activeInteraction(chat) !== turn ||
+          this.conversationPeers() !== peers || this.runs.get(sourceRunId)?.state !== "running") {
+        throw new ToolError("Source turn changed before terminal dispatch");
+      }
+      this.recorded(this.runs.delegations.record({ ...event, event: "authorized" }));
+      sent = true;
+      const reply = await peers.terminalCall(target, { sourceSessionId: source, sourceRunId, command });
+      if (chat.turn !== turn || turn.cancelled) throw new ToolError("Source turn ended; check terminal state before retrying");
+      this.recorded(this.runs.delegations.record({ ...event, event: "completed" }));
+      return reply;
+    } catch (error) {
+      this.runs.delegations.record({ ...event, event: sent ? "unconfirmed" : "denied" });
+      if (error instanceof ToolError) throw error;
+      throw new ToolError("Terminal request not confirmed. Check the terminal before retrying.");
+    }
+  }
+
+  /** Only the authenticated peer transport can supply the peer and grant.
+   * A claim without a final receipt is intentionally not dispatched twice. */
+  async peerTerminal(terminals: AgentTerminals, peerId: string, generation: string, grantId: string, payload: unknown) {
+    const { bridgeId } = this.conversationPeers();
+    const parsed = terminalEnvelope.safeParse(payload);
+    if (!parsed.success || bridgeId === peerId) throw new ToolError("Invalid terminal request");
+    const { sourceSessionId, command } = parsed.data;
+    const key = "mutationId" in command ? `terminal:${peerId}/${command.mutationId}` : undefined;
+    try {
+      if (key) {
+        const fingerprint = digest([generation, grantId, sourceSessionId, command]);
+        const prior = this.recorded(this.runs.beginPeerRequest(key, fingerprint));
+        if (prior.receipt) return { ...prior.receipt, duplicate: true };
+      }
+      const response = terminalResult(bridgeId, await terminals.execute(peerId, generation, grantId, sourceSessionId, command));
+      if (key) {
+        // Never store shell input, output, environment or paths in receipts.
+        this.recorded(this.runs.completePeerRequest(key, { bridgeId, terminalId: response.terminalId,
+          ...(command.name === "terminal_close" && { closed: true }) }));
+      }
+      return response;
+    } catch (error) {
+      if (error instanceof RuntimeDenied) throw new ToolError(error.message);
+      if (error instanceof ToolError) throw error;
+      throw new ToolError("Terminal operation not confirmed; inspect the terminal before retrying");
+    }
+  }
+
   /** Local admin surface only. No MCP or peer command can grant delegation. */
   delegationPolicies() {
     const sessions = new Map(this.store.listMetas().map(m => [m.id, m]));
@@ -1616,7 +1686,8 @@ export class SessionManager implements AgentHandlers, McpHost {
 
   private async confirmMcpAction(s: BridgeSession, action: McpConfirmation, title: string, details?: string): Promise<void> {
     const turn = this.activeInteraction(s);
-    const toolCall: acp.ToolCallUpdate = { toolCallId: `codeaw-${crypto.randomUUID()}`, title, kind: "switch_mode", _meta: { codeaw: { mcpConfirmation: true } },
+    const toolCall: acp.ToolCallUpdate = { toolCallId: `codeaw-${crypto.randomUUID()}`, title, kind: action === "terminal" ? "execute" : "switch_mode",
+      _meta: { codeaw: { mcpConfirmation: true, ...(action === "terminal" && { terminalConfirmation: true }) } },
       ...(details ? { content: [{ type: "content", content: { type: "text", text: details } }] } : {}) };
     const options: acp.PermissionOption[] = [
       { optionId: "confirm", kind: "allow_once", name: "確認這次授權" },
@@ -3051,12 +3122,12 @@ export class SessionManager implements AgentHandlers, McpHost {
     const runId = initialRun ?? create();
     if (busy) {
       return this.enqueuePrompt(s, runId, promptId, blocks,
-        !externalAccepted && agent.config.transport === "companion" ? { queuedDevicePrompt: true } : undefined);
+        !externalAccepted ? { queuedDevicePrompt: true } : undefined);
     }
     // Only a live, device-authored prompt can authorize an immediate image
     // command. A queue, retry or fork must not inherit this authority.
     return this.runTurn(s, runId, promptId, blocks, undefined,
-      !externalAccepted && agent.config.transport === "companion" ? { pairedPrompt: true } : undefined);
+      !externalAccepted ? { pairedPrompt: true } : undefined);
   }
 
   private runTurn(s: BridgeSession, runId: string, promptId: string, blocks: acp.ContentBlock[], delegation?: Turn["delegation"], promptMeta?: Record<string, unknown>, retryOf?: string, task?: Turn["task"]): Promise<acp.PromptResponse> {
@@ -3094,13 +3165,15 @@ export class SessionManager implements AgentHandlers, McpHost {
         if (turn.cancelled || (task && !task.valid())) result = { stopReason: "cancelled" };
         else {
           const native = agent.config.transport === "companion";
+          turn.devicePrompt = !delegation && !task && !retryOf &&
+            (promptMeta?.pairedPrompt === true || promptMeta?.queuedDevicePrompt === true);
           if (native && !delegation && !task && !retryOf && promptMeta?.pairedPrompt === true && this.runs.get(runId)?.kind === "interactive") {
             turn.freshPairedTurn = blocks.every(b => b.type !== "image" || !!b.data);
           }
           if (!native) this.runs.consume(runId, "models");
           turn.dispatched = true;
           result = await agent.request<acp.PromptResponse>("session/prompt", { sessionId: s.meta.backendId, prompt: this.withImageData(blocks),
-            _meta: { codeaw: { ...promptMeta, promptId, ...(native ? { runId } : {}) } } });
+            _meta: { codeaw: { ...(turn.devicePrompt && !native ? undefined : promptMeta), promptId, ...(native ? { runId } : {}) } } });
           if (!native) this.runs.report(runId, result.usage?.totalTokens);
         }
       } catch (err) {
