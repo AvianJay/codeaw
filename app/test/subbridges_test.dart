@@ -9,7 +9,7 @@ import 'package:crypto/crypto.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
-import 'package:http/testing.dart';
+import 'fixtures/verified_http.dart';
 
 HostConfig _host(String id, {String? importedFrom}) => HostConfig(
   name: id,
@@ -29,7 +29,7 @@ Map<String, dynamic> _peer(
   'bridgeId': id,
   'name': id,
   'online': online,
-  'urls': ['ws://100.64.3.8:7860/acp', 'ws://unsafe/acp'],
+  'urls': ['ws://100.64.3.8:7860/acp', 'ws://unsafe/redirect'],
   'scopes': [if (devices) 'devices', 'delegate'],
   'activeSessions': 2,
   'version': '1.0',
@@ -51,7 +51,7 @@ class _Fixture {
         library = next;
         writes++;
       },
-      transport: MockClient((request) async {
+      transport: verifiedHttp((request) async {
         if (request.url.host != 'main.example' ||
             request.headers['Authorization'] != 'Bearer ${source.token}' ||
             request.url.hasQuery) {
@@ -95,19 +95,19 @@ class _Fixture {
 }
 
 void main() {
-  test('management requires TLS, loopback or a Tailscale endpoint', () {
+  test('only TLS and loopback are directly usable, never an assumed VPN', () {
     for (final url in [
       'https://host',
       'wss://host:1234/acp',
       'ws://localhost:8080',
       'http://[::1]/',
-      'ws://100.64.0.1/acp',
-      'ws://100.127.255.255/',
-      'ws://office.tailnet.ts.net/acp',
     ]) {
       expect(secureBridgeUrl(url), isTrue, reason: url);
     }
     for (final url in [
+      'ws://100.64.0.1/acp',
+      'ws://100.127.255.255/',
+      'ws://office.tailnet.ts.net/acp',
       'ws://100.63.255.1',
       'http://100.128.0.1',
       'ws://100.064.0.1',

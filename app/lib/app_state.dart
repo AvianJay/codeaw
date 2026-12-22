@@ -48,6 +48,7 @@ class AppState extends ChangeNotifier {
   final BridgeClient Function(HostConfig) _createClient;
   HostLibrary _library = HostLibrary();
   bool _changingHost = false;
+  Future<void>? _syncWrite;
   List<HostConfig> get hosts => _library.hosts;
   HostConfig? host;
 
@@ -178,9 +179,19 @@ class AppState extends ChangeNotifier {
   Future<void> setHost(HostConfig h) async {
     if (identical(host, h)) return;
     if (_changingHost) throw StateError('正在切換電腦');
-    final next = _library.select(h);
     _changingHost = true;
     try {
+      // A completed revocation must win over a stale row from a host sheet.
+      // Wait only for a keyring write, never for a remote network request.
+      if (_syncWrite != null) await _syncWrite;
+      if (h.importedFrom != null) {
+        final current = hosts.where((item) => item.bridgeId == h.bridgeId &&
+            item.deviceId == h.deviceId && item.importedFrom == h.importedFrom &&
+            item.token == h.token).firstOrNull;
+        if (current == null) throw StateError('裝置授權已改變');
+        h = current;
+      }
+      final next = _library.select(h);
       await store.save(next);
       _library = next;
       _unbind();
@@ -204,14 +215,36 @@ class AppState extends ChangeNotifier {
     if (host?.bridgeId == bridgeId) notifier.onOpenSession(sessionId);
   }
 
+  /// The inbox never owns a live client. Resolve against current secure
+  /// storage state, then wait for initialize before opening a host-local ID.
+  Future<bool> activateInboxHost(HostConfig owner) async {
+    final saved = hosts.where((h) => h.bridgeId == owner.bridgeId &&
+        h.deviceId == owner.deviceId && h.token == owner.token).firstOrNull;
+    if (saved == null || saved.bridgeId == null || _changingHost) return false;
+    try {
+      await setHost(saved);
+      final selected = client;
+      if (selected == null || selected.host.bridgeId != owner.bridgeId) return false;
+      if (!selected.isOnline) {
+        selected.reconnectNow();
+        await selected.connected.first.timeout(const Duration(seconds: 15));
+      }
+      return client == selected && selected.isOnline &&
+          selected.supportsSubbridges && selected.host.bridgeId == owner.bridgeId;
+    } catch (_) {
+      return false;
+    }
+  }
+
   Future<void> forget() async {
     final current = host;
     if (current == null) return;
     if (_changingHost) throw StateError('正在切換電腦');
-    final next = _library.forgetCurrent();
-    final removed = hosts.where((h) => !next.hosts.contains(h)).toList();
     _changingHost = true;
     try {
+      if (_syncWrite != null) await _syncWrite;
+      final next = _library.forgetCurrent();
+      final removed = hosts.where((h) => !next.hosts.contains(h)).toList();
       await store.save(next);
       _library = next;
       _unbind();
@@ -240,10 +273,15 @@ class AppState extends ChangeNotifier {
     subbridges = SubbridgeController(c, () => _library, (next) async {
       if (_changingHost || client != c || next.activeHost != host) return;
       final previous = _library;
-      await store.save(next);
-      if (_changingHost || client != c || previous != _library) return;
-      _library = next;
-      notifyListeners();
+      final write = _syncWrite = store.save(next);
+      try {
+        await write;
+        if (client != c || previous != _library) return;
+        _library = next;
+        notifyListeners();
+      } finally {
+        if (identical(write, _syncWrite)) _syncWrite = null;
+      }
       for (final removed in previous.hosts) {
         if (!next.hosts.any((h) => h.token == removed.token)) {
           await HistoryCache(removed).clear();
@@ -276,6 +314,7 @@ class AppState extends ChangeNotifier {
     // Remember which URL worked so the next start tries it first.
     c.addListener(() {
       if (_changingHost ||
+          _syncWrite != null ||
           !identical(client, c) ||
           !c.isOnline ||
           identical(host, c.host)) {

@@ -5,9 +5,11 @@ library;
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:codeaw/app_state.dart';
 import 'package:codeaw/data/host.dart';
+import 'package:codeaw/data/inbox.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -60,6 +62,7 @@ void main() {
           [fixture['url'] as String],
           fixture['code'] as String,
           null,
+          bootstrap: fixture['bootstrap'] as String,
         ),
         'Flutter',
       );
@@ -74,6 +77,8 @@ void main() {
       expect(remote.token == main.token, isFalse);
       await app.setHost(remote);
       await until(() => app.client!.isOnline, 'open direct socket');
+      expect(app.client!.httpUri('/api/uploads').scheme, 'https');
+      await app.client!.upload('fixture.txt', Uint8List.fromList([65, 66, 67]));
       expect(app.client!.agents.single.id, 'fake');
       await app.subbridges!.refresh();
       expect(app.subbridges!.canManage, isFalse);
@@ -103,9 +108,16 @@ void main() {
       expect(lines.current, 'stopped');
       await until(() => !app.client!.isOnline, 'main disconnected');
       final stored = await HostStore().load();
-      await app.setHost(stored.hosts.last);
+      final all = AllBridgesInbox();
+      addTearDown(all.dispose);
+      await all.refresh(stored.hosts);
+      expect(all.nodes.first.status, InboxStatus.offline);
+      expect(all.nodes.last.status, InboxStatus.online);
+      final tab = all.nodes.last.rows.singleWhere((row) => row.kind == InboxKind.terminal);
+      expect(tab.id, terminalId);
+      expect(await app.activateInboxHost(all.nodes.last.host), isTrue);
       await until(() => app.client!.isOnline, 'direct access without Main');
-      await app.terminals!.show();
+      await app.terminals!.show(terminalId: tab.id);
       final restored = app.terminals!.active!;
       await until(() => restored.canInput, 'reattach shell');
       expect(restored.terminalId, terminalId);

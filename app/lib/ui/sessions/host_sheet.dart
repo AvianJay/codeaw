@@ -111,6 +111,18 @@ class _HostSheetState extends State<_HostSheet> {
             ),
           ),
           const Divider(height: 1),
+          if (state.hosts.any((h) => h.bridgeId != null))
+            ListTile(
+              leading: const Icon(Icons.all_inbox_outlined),
+              title: const Text('所有電腦 · All Bridges'),
+              onTap: _switching == null
+                  ? () {
+                      final router = GoRouter.of(context);
+                      Navigator.pop(context);
+                      router.go('/all-bridges');
+                    }
+                  : null,
+            ),
           if (state.host?.bridgeId != null || state.client?.supportsSubbridges == true)
             ListTile(
               leading: const Icon(Icons.hub_outlined),

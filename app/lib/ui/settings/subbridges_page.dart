@@ -8,6 +8,7 @@ import '../../app_state.dart';
 import '../../data/subbridges.dart';
 import '../common/adaptive.dart';
 import '../sessions/host_sheet.dart';
+import 'delegation_policies.dart';
 import 'subbridge_ssh.dart';
 
 class SubbridgesPage extends StatefulWidget {
@@ -120,12 +121,22 @@ class _SubbridgesPageState extends State<SubbridgesPage> {
                     ),
                   ),
                   if (manager.loading || _busy) const LinearProgressIndicator(),
+                  if (manager.canManage)
+                    ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      leading: const Icon(Icons.policy_outlined),
+                      title: const Text('跨電腦委派授權'),
+                      subtitle: const Text('設定範圍、撤銷授權及查看稽核紀錄'),
+                      trailing: const Icon(Icons.chevron_right_rounded),
+                      onTap: !manage ? null : () => Navigator.of(context, rootNavigator: true).push(
+                        MaterialPageRoute<void>(builder: (_) => DelegationPoliciesPage(manager: manager))),
+                    ),
                   if (!client.isOnline)
                     const Text('管理電腦離線。仍可從切換電腦選單直接連上已授權的 Subbridge。')
                   else if (!client.supportsSubbridges)
                     const Text('請更新電腦上的 Bridge。')
                   else if (!manager.secure)
-                    const Text('為保護 SSH 和裝置憑證，請使用 Tailscale 位址或 HTTPS 連線。')
+                    const Text('為保護 SSH 和裝置憑證，請使用支援身分驗證的安全連線。')
                   else if (manager.canManage) ...[
                     FilledButton.icon(
                       onPressed: manage ? () => _ssh(manager) : null,

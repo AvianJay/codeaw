@@ -7,36 +7,9 @@ import 'package:http/http.dart' as http;
 
 import 'bridge_client.dart';
 import 'host.dart';
+import 'secure_transport.dart';
 
-/// Never send management credentials or automatically derived device tokens to
-/// an arbitrary cleartext endpoint. Existing manual pairings are unaffected.
-bool secureBridgeUrl(String url) {
-  final uri = Uri.tryParse(url);
-  if (uri == null ||
-      uri.host.isEmpty ||
-      uri.userInfo.isNotEmpty ||
-      uri.hasQuery ||
-      uri.hasFragment ||
-      !const ['', '/', '/acp'].contains(uri.path)) {
-    return false;
-  }
-  if (uri.scheme == 'wss' || uri.scheme == 'https') return true;
-  if (uri.scheme != 'ws' && uri.scheme != 'http') return false;
-  final host = uri.host;
-  if (const ['127.0.0.1', 'localhost', '::1'].contains(host) ||
-      host.endsWith('.ts.net')) {
-    return true;
-  }
-  final ip = host.split('.');
-  if (ip.length != 4 || ip.first != '100') return false;
-  final subnet = int.tryParse(ip[1]) ?? -1;
-  return subnet >= 64 &&
-      subnet <= 127 &&
-      ip.every((s) {
-        final n = int.tryParse(s);
-        return n != null && n >= 0 && n < 256 && '$n' == s;
-      });
-}
+export 'secure_transport.dart' show secureBridgeUrl;
 
 class Subbridge {
   Subbridge.fromJson(Map<String, dynamic> json)
@@ -45,14 +18,19 @@ class Subbridge {
       online = json['online'] == true,
       urls = (json['urls'] as List)
           .cast<String>()
-          .where(secureBridgeUrl)
+          .where(bridgeTransportCandidate)
           .map(bridgeWebSocketUrl)
           .toSet()
           .toList(),
       scopes = (json['scopes'] as List).cast<String>().toSet(),
+      supportsPolicies = (json['capabilities'] as List? ?? const []).contains('delegatePolicy'),
       agents = [
         for (final agent in (json['agents'] as List? ?? const []))
           (agent['name'] ?? agent['id']) as String,
+      ],
+      agentIds = [
+        for (final agent in (json['agents'] as List? ?? const []))
+          agent['id'] as String,
       ],
       version = json['version'] as String?,
       activeSessions = json['activeSessions'] as int?,
@@ -62,8 +40,8 @@ class Subbridge {
       ssh = json['ssh'] as Map<String, dynamic>?;
 
   final String bridgeId, name;
-  final bool online;
-  final List<String> urls, agents;
+  final bool online, supportsPolicies;
+  final List<String> urls, agents, agentIds;
   final Set<String> scopes;
   final String? version;
   final int? activeSessions, ramUsedBytes, ramTotalBytes;
@@ -98,6 +76,7 @@ class SubbridgeController extends ChangeNotifier {
   Timer? _poll;
   Future<void>? _pending;
   bool _disposed = false;
+  int _connectionEpoch = 0;
   bool _foreground = true;
   bool canManage = false;
   bool loading = false;
@@ -105,11 +84,21 @@ class SubbridgeController extends ChangeNotifier {
   List<Subbridge> peers = const [];
   List<Map<String, dynamic>> devices = const [];
   String get _url => client.activeUrl ?? client.host.urls.first;
-  bool get secure => secureBridgeUrl(_url);
+  bool get secure => bridgeTransportCandidate(_url);
 
   void _connected() {
+    final epoch = ++_connectionEpoch;
     if (!client.supportsSubbridges) return;
-    unawaited(refresh());
+    final previous = _pending;
+    if (previous == null) {
+      unawaited(refresh());
+    } else {
+      // Do not let a refresh started on a dropped socket replace the
+      // post-reconnect membership snapshot or suppress its retry.
+      unawaited(previous.then((_) async {
+        if (!_disposed && epoch == _connectionEpoch) await refresh();
+      }));
+    }
     _poll ??= Timer.periodic(const Duration(minutes: 1), (_) {
       if (_foreground && client.host.importedFrom == null) unawaited(refresh());
     });
@@ -131,17 +120,13 @@ class SubbridgeController extends ChangeNotifier {
       throw SubbridgeException('請透過 Tailscale 或 HTTPS 連線');
     }
     final uri = client.host.httpUri(_url, '/api/subbridges$suffix');
-    final request = http.Request(body == null ? 'GET' : 'POST', uri)
-      ..followRedirects = false
-      ..headers['Authorization'] = 'Bearer ${client.host.token}';
+    final request = http.Request(body == null ? 'GET' : 'POST', uri);
     if (body != null) {
       request.headers['Content-Type'] = 'application/json; charset=utf-8';
       request.bodyBytes = utf8.encode(jsonEncode(body));
     }
     try {
-      final response = await _http
-          .send(request)
-          .then(http.Response.fromStream)
+      final response = await bridgeRequest(client.host, _url, request, _http)
           .timeout(
             suffix == '/ssh'
                 ? const Duration(minutes: 13)
@@ -168,6 +153,21 @@ class SubbridgeController extends ChangeNotifier {
   Future<Map<String, dynamic>> ssh(Map<String, dynamic> options) {
     if (!canManage) throw SubbridgeException('請連回管理電腦');
     return _request('/ssh', options);
+  }
+
+  Future<Map<String, dynamic>> delegationPolicies() async {
+    if (!canManage) throw SubbridgeException('請連回管理電腦');
+    return _request('/policies');
+  }
+
+  Future<void> grantDelegation(Map<String, dynamic> grant) async {
+    if (!canManage) throw SubbridgeException('請連回管理電腦');
+    await _request('/policies/grant', grant);
+  }
+
+  Future<void> revokeDelegation(String id) async {
+    if (!canManage) throw SubbridgeException('請連回管理電腦');
+    await _request('/policies/revoke', {'id': id});
   }
 
   Future<void> forget(String id) async {
@@ -217,11 +217,13 @@ class SubbridgeController extends ChangeNotifier {
         !secure) {
       return;
     }
+    final epoch = _connectionEpoch;
     loading = true;
     error = null;
     notifyListeners();
     try {
       final response = await _request('');
+      if (epoch != _connectionEpoch || !client.isOnline) return;
       final source = client.host.bridgeId!;
       if (response['bridgeId'] != source) {
         throw SubbridgeException('Bridge 識別碼不符');
@@ -236,7 +238,7 @@ class SubbridgeController extends ChangeNotifier {
           .toList();
       // The web app pairs only with its serving origin. Never sidestep
       // that policy with a cross-origin socket carrying a token in its URL.
-      if (canManage && !kIsWeb) await _syncDevices(source);
+      if (canManage && !kIsWeb) await _syncDevices(source, epoch);
     } catch (e) {
       error = e is SubbridgeException ? e.message : '無法同步電腦，請重試';
     } finally {
@@ -245,11 +247,11 @@ class SubbridgeController extends ChangeNotifier {
     }
   }
 
-  Future<void> _syncDevices(String source) async {
+  Future<void> _syncDevices(String source, int epoch) async {
     final authorized = <String>{};
     final grants = <String, HostConfig>{};
     for (final peer in peers) {
-      if (_disposed) return;
+      if (_disposed || !client.isOnline || epoch != _connectionEpoch) return;
       final id = peer.bridgeId;
       if (id.isEmpty || id == source || !peer.scopes.contains('devices')) {
         continue;
@@ -296,7 +298,7 @@ class SubbridgeController extends ChangeNotifier {
         error = '${peer.name}：${e.message}';
       }
     }
-    if (_disposed) return;
+    if (_disposed || !client.isOnline || epoch != _connectionEpoch) return;
     final current = _library();
     final next = current.reconcile(source, authorized, grants);
     if (!listEquals(current.hosts, next.hosts)) await _save(next);

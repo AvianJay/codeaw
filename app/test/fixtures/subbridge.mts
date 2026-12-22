@@ -1,6 +1,7 @@
 // Private stdin/stdout protocol with subbridge_e2e_test.dart. Never launch the
 // user's configured agents, bind a public address or print a device token.
 import { createInterface } from 'node:readline';
+import { randomBytes } from 'node:crypto';
 import { startTestBridge } from '../../../bridge/test/helpers.ts';
 
 if (process.stdout.isTTY) throw new Error('This fixture needs a test harness');
@@ -14,8 +15,9 @@ try {
   await Promise.all([a.refresh(), b.refresh()]);
   for await (const command of createInterface({ input: process.stdin })) {
     if (command === 'pair') {
+      const bootstrap = randomBytes(32).toString('hex');
       process.stdout.write(JSON.stringify({
-        url: main.url, code: main.bridge.devices.createPairingCode(),
+        url: main.url, code: main.bridge.devices.createPairingCode(Date.now(), bootstrap), bootstrap,
         id: b.bridgeId, home: remote.home,
       }) + '\n');
     }

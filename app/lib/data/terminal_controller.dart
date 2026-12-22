@@ -23,6 +23,7 @@ class TerminalHub extends ChangeNotifier {
   String? error;
   int maxTerminals = 8;
   bool _visible = false;
+  int _showRequest = 0;
   bool _disposed = false;
   Future<void>? _refreshing;
 
@@ -34,9 +35,26 @@ class TerminalHub extends ChangeNotifier {
       error == null &&
       _controllers.length < maxTerminals;
 
-  Future<void> show({String cwd = ''}) async {
-    _visible = true;
+  Future<void> show({String cwd = '', String? terminalId}) async {
+    // A direct link must never briefly attach a different shell, or start a
+    // replacement in a similarly named directory if its target has exited.
+    final request = ++_showRequest;
+    _visible = terminalId == null;
+    if (terminalId != null) active?.detach();
     await refresh();
+    if (request != _showRequest || _disposed) return;
+    if (terminalId != null) {
+      if (!client.isOnline || error != null) return;
+      final target = _controllers.where((c) => c.terminalId == terminalId).firstOrNull;
+      if (target != null) {
+        select(target);
+      } else {
+        active = null;
+        error = '找不到指定的終端機，請重新整理';
+        notifyListeners();
+      }
+      return;
+    }
     if (_disposed || !_visible) return;
     if (cwd.isNotEmpty) {
       final existing = active?.cwd == cwd
@@ -89,6 +107,7 @@ class TerminalHub extends ChangeNotifier {
         }
         c.terminalId = id;
         c.shell = item['shell'] as String?;
+        c.backend = item['backend'] as String?;
         c.exited = item['exited'] == true;
         c.exitCode = (item['exitCode'] as num?)?.toInt();
       }
@@ -174,6 +193,7 @@ class TerminalHub extends ChangeNotifier {
   }
 
   void hide() {
+    _showRequest++;
     _visible = false;
     active?.detach();
   }
@@ -212,6 +232,7 @@ class ShellController extends ChangeNotifier {
   late Terminal terminal;
   String? terminalId;
   String? shell;
+  String? backend;
   String? error;
   int lastSeq = 0;
   int? exitCode;
@@ -291,6 +312,7 @@ class ShellController extends ChangeNotifier {
         return;
       }
       shell = r['shell'] as String?;
+      backend = r['backend'] as String?;
       if (r['full'] == true) {
         lastSeq = 0;
         _resetScreen();

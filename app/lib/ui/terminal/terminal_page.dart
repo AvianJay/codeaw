@@ -12,8 +12,9 @@ import '../common/widgets.dart';
 import 'terminal_surface.dart';
 
 class TerminalPage extends StatefulWidget {
-  const TerminalPage({super.key, this.cwd = ''});
+  const TerminalPage({super.key, this.cwd = '', this.terminalId});
   final String cwd;
+  final String? terminalId;
 
   @override
   State<TerminalPage> createState() => _TerminalPageState();
@@ -39,10 +40,10 @@ class _TerminalPageState extends State<TerminalPage> {
     _hub = AppScope.read(context).terminals!;
     _hub.addListener(_onHubChanged);
     _connection = _client.connected.listen((_) {
-      if (!_hub.initialized) unawaited(_hub.show(cwd: widget.cwd));
+      if (!_hub.initialized) unawaited(_hub.show(cwd: widget.cwd, terminalId: widget.terminalId));
       unawaited(_loadRoots());
     });
-    unawaited(_hub.show(cwd: widget.cwd));
+    unawaited(_hub.show(cwd: widget.cwd, terminalId: widget.terminalId));
     unawaited(_loadRoots());
   }
 
@@ -131,7 +132,8 @@ class _TerminalPageState extends State<TerminalPage> {
             Text(owner == null ? '終端機' : '終端機 · $owner',
               maxLines: 1, overflow: TextOverflow.ellipsis),
             Text(
-              c == null ? '選擇電腦上的工作目錄' : c.cwd,
+              c == null ? '選擇電腦上的工作目錄'
+                  : c.backend == null ? c.cwd : '${c.backend == 'tmux' ? 'tmux' : 'PTY'} · ${c.cwd}',
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: const TextStyle(fontSize: 11.5),

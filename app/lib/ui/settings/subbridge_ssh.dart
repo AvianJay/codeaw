@@ -2,6 +2,7 @@ import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
 
 import '../../data/subbridges.dart';
+import '../../data/secure_transport.dart';
 import '../common/adaptive.dart';
 
 class SubbridgeSshPage extends StatefulWidget {
@@ -87,8 +88,8 @@ class _SubbridgeSshPageState extends State<SubbridgeSshPage> {
         setState(() => _error = '請先核對指紋並提供登入憑證');
         return;
       }
-      if (_provision && url.isNotEmpty && !secureBridgeUrl(url)) {
-        setState(() => _error = '請使用 HTTPS、WSS 或 Tailscale 的完整網址');
+      if (_provision && url.isNotEmpty && !bridgeTransportCandidate(url)) {
+        setState(() => _error = '請輸入支援安全連線的完整 Bridge 網址');
         return;
       }
       if (const [
@@ -170,7 +171,14 @@ class _SubbridgeSshPageState extends State<SubbridgeSshPage> {
         _fingerprint = received;
       } else {
         final output = result['output'] as String?;
-        _output = output == null || output.isEmpty ? '已完成' : output;
+        if (result['reachable'] == false) {
+          _error = '遠端已接受服務指令，但尚未通過 Bridge 連線驗證。請檢查網路、位址與服務日誌，再重新整理。';
+          _output = output;
+        } else if (result['reachable'] == true) {
+          _output = '已完成，Bridge 連線驗證成功。${output?.isNotEmpty == true ? '\n$output' : ''}';
+        } else {
+          _output = output == null || output.isEmpty ? '已完成' : output;
+        }
         _bridgeId = result['bridgeId'] as String? ?? _bridgeId;
         if (_provision && _bridgeId != null) {
           await widget.manager.restore(_bridgeId!);

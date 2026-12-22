@@ -129,6 +129,25 @@ void main() {
 
   setUp(() => FlutterSecureStorage.setMockInitialValues({}));
 
+  test('a stale switcher row cannot re-add a forgotten device grant', () async {
+    final main = _host('first').withUrls(['wss://primary/acp'], bridgeId: 'main');
+    final grant = HostConfig(
+      name: 'worker', urls: ['wss://worker/acp'], deviceId: 'worker-phone',
+      deviceName: 'test', token: 'test-worker', bridgeId: 'peer', importedFrom: 'main',
+    );
+    final store = HostStore();
+    await store.save(HostLibrary(hosts: [main, grant]));
+    final state = _state(store: store);
+    addTearDown(state.dispose);
+    await state.load();
+    await state.setHost(grant);
+    await state.forget();
+    await expectLater(state.setHost(grant), throwsStateError);
+    expect(await state.activateInboxHost(grant), isFalse);
+    expect((await store.load()).hosts.single.bridgeId, 'main');
+    expect((await store.load()).hidden, {'peer'});
+  });
+
   test('notification taps resolve only on their saved originating bridge', () async {
     final opened = <String>[];
     final state = AppState(HostStore(), openSession: opened.add, createClient: _Client.new);
