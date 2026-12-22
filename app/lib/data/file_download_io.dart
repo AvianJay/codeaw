@@ -12,6 +12,7 @@ import 'package:share_plus/share_plus.dart';
 
 import '../acp/jsonrpc.dart';
 import 'file_download.dart';
+import 'tls_io.dart';
 
 Future<DownloadedFile> fetchDownload(
   Uri uri,
@@ -23,7 +24,9 @@ Future<DownloadedFile> fetchDownload(
   Duration timeout = downloadTimeout,
 }) async {
   checkDownloadCancelled(cancel);
-  final client = HttpClient()..autoUncompress = false;
+  final pin = headers['X-Codeaw-Local-Pin'];
+  if (pin != null && uri.scheme != 'https') throw StateError('TLS required');
+  final client = deviceClient(pin)..autoUncompress = false;
   var finished = false;
   var timedOut = false;
   final timer = Timer(timeout, () {
@@ -46,7 +49,9 @@ Future<DownloadedFile> fetchDownload(
     return await (() async {
       final request = await client.openUrl(body == null ? 'GET' : 'POST', uri);
       request.followRedirects = false;
-      headers.forEach((key, value) => request.headers.set(key, value));
+      headers.forEach((key, value) {
+        if (key != 'X-Codeaw-Local-Pin') request.headers.set(key, value);
+      });
       if (body != null) {
         request.headers.contentType = ContentType.json;
         request.add(utf8.encode(body));

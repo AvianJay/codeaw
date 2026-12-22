@@ -38,6 +38,7 @@ class _DesktopHarness {
   final messages = <Map<String, dynamic>>[];
   final _received = StreamController<void>.broadcast();
   final sockets = <WebSocket>[];
+  final _listeners = <StreamSubscription<dynamic>>[];
   final info = <String, dynamic>{
     'enabled': true,
     'available': true,
@@ -61,7 +62,7 @@ class _DesktopHarness {
     server.listen((request) async {
       final socket = await WebSocketTransformer.upgrade(request);
       harness.sockets.add(socket);
-      socket.listen((value) {
+      final listener = socket.listen((value) {
         final message = jsonDecode(value as String) as Map<String, dynamic>;
         harness.messages.add(message);
         harness._received.add(null);
@@ -79,6 +80,7 @@ class _DesktopHarness {
           );
         }
       });
+      harness._listeners.add(listener);
     });
     harness.controller = RemoteDesktopController(
       HostConfig(
@@ -144,6 +146,11 @@ class _DesktopHarness {
       await socket.close();
     }
     await server.close(force: true);
+    // close() completes the sink, not the read subscription. Drain/cancel
+    // pending desktop frames before closing the test's notification channel.
+    for (final subscription in _listeners) {
+      await subscription.cancel();
+    }
     await _received.close();
   }
 }

@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import '../../data/bridge_image.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../data/session_controller.dart';
@@ -93,7 +94,7 @@ class _SharedFile extends StatelessWidget {
     final mimeType = file['mimeType'] as String? ?? '';
     // The path is exact, so it is not parsed like a Markdown image source. SVG is not decodable here.
     final preview = mimeType.startsWith('image/') && mimeType != 'image/svg+xml'
-        ? NetworkImage(controller.client.httpUri('/api/fs/raw', {'path': path}).toString(), headers: controller.client.authHeaders)
+        ? bridgeImage(controller.client.httpUri('/api/fs/raw', {'path': path}), controller.client.authHeaders)
         : null;
     final detail = [
       if (size is num) formatBytes(size),

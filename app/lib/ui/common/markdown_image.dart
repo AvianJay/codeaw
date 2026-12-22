@@ -3,6 +3,7 @@ import 'package:path/path.dart' as p;
 
 import '../../app_state.dart';
 import '../../data/bridge_client.dart';
+import '../../data/bridge_image.dart';
 import 'image_preview.dart';
 
 /// Resolve paths using the bridge's OS conventions, not the phone's.
@@ -56,17 +57,11 @@ ImageProvider? markdownImageProvider(
     if (source.startsWith('//')) return NetworkImage('https:$source');
     if (client == null) return null;
     if (RegExp(r'^codeaw-blob:[0-9a-f]{64}$').hasMatch(source)) {
-      return NetworkImage(
-        client.httpUri('/api/blobs/${source.substring(12)}').toString(),
-        headers: client.authHeaders,
-      );
+      return bridgeImage(client.httpUri('/api/blobs/${source.substring(12)}'), client.authHeaders);
     }
     final path = markdownImagePath(source, basePath: basePath);
     if (path == null || path.isEmpty) return null;
-    return NetworkImage(
-      client.httpUri('/api/fs/raw', {'path': path}).toString(),
-      headers: client.authHeaders,
-    );
+    return bridgeImage(client.httpUri('/api/fs/raw', {'path': path}), client.authHeaders);
   } on FormatException {
     return null;
   } on ArgumentError {
@@ -155,7 +150,7 @@ class _DeferredImageState extends State<DeferredImage> {
   Widget build(BuildContext context) {
     final saver = context.dependOnInheritedWidgetOfExactType<AppScope>()?.notifier?.dataSaver ?? false;
     final provider = widget.provider;
-    if (_requested || !saver || provider is! NetworkImage || PaintingBinding.instance.imageCache.containsKey(provider)) {
+    if (_requested || !saver || (provider is! NetworkImage && provider is! PinnedImage) || PaintingBinding.instance.imageCache.containsKey(provider)) {
       return widget.builder(context);
     }
     return Padding(

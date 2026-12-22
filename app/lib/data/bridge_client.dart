@@ -8,6 +8,7 @@ import 'package:web_socket_channel/web_socket_channel.dart';
 
 import '../acp/jsonrpc.dart';
 import 'bridge_socket.dart';
+import 'secure_transport.dart';
 import 'bridge_frame.dart';
 import 'companion.dart';
 import 'host.dart';
@@ -207,6 +208,8 @@ class BridgeClient extends ChangeNotifier {
 
   JsonRpcPeer? _peer;
   WebSocketChannel? _ws;
+  BridgeRoute? _verified;
+  final _transport = http.Client();
   bool _running = false;
   bool _disposed = false;
   bool _foreground = true;
@@ -261,7 +264,9 @@ class BridgeClient extends ChangeNotifier {
     final errors = <String>[];
     for (final url in host.urls) {
       try {
-        final ws = connectBridgeSocket(url, host.token);
+        final route = await verifyRoute(host, url, _transport);
+        if (_disposed) return null;
+        final ws = connectBridgeSocket(route.wsUrl, host.token, pin: route.pin);
         _ws = ws;
         final done = Completer<void>();
         final peer = JsonRpcPeer(
@@ -318,6 +323,9 @@ class BridgeClient extends ChangeNotifier {
         }
         final meta = (init['_meta'] as Map?)?['codeaw'] as Map?;
         final bridgeId = meta?['bridgeId'] as String?;
+        if (route.bridgeId != null && route.bridgeId != bridgeId) {
+          throw RpcError(-32000, 'Bridge 識別碼不符');
+        }
         supportsSubbridges = bridgeId != null && bridgeId.isNotEmpty;
         if ((supportsSubbridges || host.importedFrom != null) &&
             host.bridgeId != null && host.bridgeId != bridgeId) {
@@ -342,6 +350,7 @@ class BridgeClient extends ChangeNotifier {
         supportsAutoAccept = autoAcceptConfig != null;
         autoAccept = autoAcceptConfig ?? const AutoAcceptConfig();
         _setBridgeUpdate(BridgeUpdateInfo.fromJson(meta?['bridgeUpdate']));
+        _verified = route;
         activeUrl = url;
         lastError = null;
         if (host.urls.first != url) {
@@ -504,14 +513,18 @@ class BridgeClient extends ChangeNotifier {
 
   /// Authenticated URL for bridge-hosted bytes (blobs, raw files).
   Uri httpUri(String path, [Map<String, String>? query]) => host.httpUri(
-    activeUrl ?? host.urls.first,
+    _verified?.wsUrl ?? activeUrl ?? host.urls.first,
     path,
-    {...?query, if (kIsWeb) 'token': host.token},
+    {...?query, if (kIsWeb && _verified != null) 'token': host.token},
   );
 
-  Map<String, String> get authHeaders => {
-    'Authorization': 'Bearer ${host.token}',
-  };
+  Map<String, String> get authHeaders {
+    if (_verified == null && (!secureBridgeUrl(activeUrl ?? host.urls.first) || host.bridgeId != null)) return {};
+    return {
+      'Authorization': 'Bearer ${host.token}',
+      'X-Codeaw-Local-Pin': ?_verified?.pin,
+    };
+  }
 
   Future<DownloadedFile> downloadFile(
     String path, {
@@ -551,6 +564,7 @@ class BridgeClient extends ChangeNotifier {
     Uint8List bytes, {
     UploadProgressCallback? onProgress,
   }) async {
+    if (authHeaders.isEmpty) throw const UploadException('尚未驗證 Bridge');
     if (bytes.length > maxUploadBytes) {
       throw const FormatException('檔案上限為 $uploadLimitLabel');
     }
@@ -568,6 +582,7 @@ class BridgeClient extends ChangeNotifier {
     XFile file, {
     UploadProgressCallback? onProgress,
   }) async {
+    if (authHeaders.isEmpty) throw const UploadException('尚未驗證 Bridge');
     final length = await file.length();
     if (length > maxUploadBytes) {
       throw const FormatException('檔案上限為 $uploadLimitLabel');
@@ -597,7 +612,7 @@ class BridgeClient extends ChangeNotifier {
     Uint8List bytes, {
     String? mimeType,
   }) async {
-    if (!isOnline) throw const UploadException('尚未連上 bridge');
+    if (!isOnline || authHeaders.isEmpty) throw const UploadException('尚未連上 bridge');
     if (bytes.length > maxUploadBytes) {
       throw const UploadException('檔案上限為 $uploadLimitLabel');
     }
@@ -638,6 +653,7 @@ class BridgeClient extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _transport.close();
     _running = false;
     reconnectNow();
     _peer?.close();

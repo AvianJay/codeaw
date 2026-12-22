@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import '../../data/bridge_image.dart';
 import 'package:path/path.dart' as p;
 
 import '../../acp/jsonrpc.dart';
@@ -95,9 +96,8 @@ class _FileViewPageState extends State<FileViewPage> {
         body = InteractiveViewer(
           maxScale: 8,
           child: Center(
-            child: Image.network(
-              client.httpUri('/api/fs/raw', {'path': path}).toString(),
-              headers: client.authHeaders,
+            child: Image(
+              image: bridgeImage(client.httpUri('/api/fs/raw', {'path': path}), client.authHeaders),
               errorBuilder: (_, _, _) => const Text('無法載入圖片'),
             ),
           ),

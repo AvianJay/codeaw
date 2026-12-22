@@ -5,6 +5,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:http/http.dart' as http;
 
 import 'data_saver.dart';
+import 'secure_transport.dart';
 
 /// A paired bridge: where to reach it and the device token it issued.
 class HostConfig {
@@ -130,16 +131,22 @@ class HostLibrary {
   /// peer remains authorized even though it could not issue a fresh grant.
   HostLibrary reconcile(String source, Set<String> authorized, Map<String, HostConfig> grants) {
     if (activeHost?.bridgeId != source || activeHost?.importedFrom != null) return this;
+    bool allowed(String? id) => id != null && id != source && authorized.contains(id) && !hidden.contains(id);
+    final accepted = {
+      for (final entry in grants.entries)
+        if (allowed(entry.key) && entry.value.bridgeId == entry.key && entry.value.importedFrom == source)
+          entry.key: entry.value,
+    };
     final next = <HostConfig>[];
     for (final host in hosts) {
       if (host.importedFrom != source) {
         next.add(host);
-      } else if (authorized.contains(host.bridgeId)) {
-        next.add(grants[host.bridgeId] ?? host);
+      } else if (allowed(host.bridgeId)) {
+        next.add(accepted[host.bridgeId] ?? host);
       }
     }
-    for (final grant in grants.values) {
-      if (!hidden.contains(grant.bridgeId) && !next.any(grant.sameComputer)) next.add(grant);
+    for (final grant in accepted.values) {
+      if (!next.any(grant.sameComputer)) next.add(grant);
     }
     return HostLibrary(hosts: next, activeIndex: next.indexOf(activeHost!), hidden: hidden);
   }
@@ -201,11 +208,12 @@ class HostStore {
 
 /// Contents of a `codeaw://pair?u=…&u=…&c=…&n=…` link (the QR code printed by the bridge).
 class PairingLink {
-  PairingLink(this.urls, this.code, this.hostName, {this.openSession});
+  PairingLink(this.urls, this.code, this.hostName, {this.openSession, this.bootstrap});
   final List<String> urls;
   final String code;
   final String? hostName;
   final String? openSession;
+  final String? bootstrap;
 
   /// A desktop runner passes the local tray's launch message, not OS argv.
   static PairingLink? fromDesktopArgs(List<String> args) {
@@ -240,7 +248,7 @@ class PairingLink {
     final urls = uri.queryParametersAll['u'] ?? const [];
     final code = uri.queryParameters['c'];
     if (urls.isEmpty || code == null) return null;
-    return PairingLink(urls, code, uri.queryParameters['n']);
+    return PairingLink(urls, code, uri.queryParameters['n'], bootstrap: uri.queryParameters['k']);
   }
 }
 
@@ -262,7 +270,7 @@ Future<HostConfig> pairWithBridge(PairingLink link, String deviceName, {HostConf
         if (existingHost != null && existingHost.importedFrom == null &&
             existingHost.urls.any((saved) => HostConfig.httpBase(saved).origin == uri.origin)) {
           try {
-            final check = await client.get(uri.replace(path: '/api/device'), headers: {'Authorization': 'Bearer ${existingHost.token}'})
+            final check = await bridgeRequest(existingHost, url, http.Request('GET', uri.replace(path: '/api/device')), client)
                 .timeout(const Duration(seconds: 4));
             if (check.statusCode == 200) {
               return existingHost.withUrls([url, ...existingHost.urls.where((saved) => saved != url)]);
@@ -271,8 +279,15 @@ Future<HostConfig> pairWithBridge(PairingLink link, String deviceName, {HostConf
             // An unavailable or revoked saved pairing falls back to the new code.
           }
         }
-        final res = await client
-            .post(uri, headers: {'Content-Type': 'application/json'}, body: jsonEncode({'code': link.code, 'deviceName': deviceName}))
+        if (!secureBridgeUrl(url) && link.bootstrap == null) {
+          throw PairingException('請掃描新版 Bridge 的 QR code，或使用 HTTPS 手動配對。');
+        }
+        final route = link.bootstrap == null || uri.scheme == 'https' ? BridgeRoute(url) :
+            await discoverTls(url, client, 'pair', link.bootstrap!);
+        final request = http.Request('POST', uri)
+          ..headers['Content-Type'] = 'application/json'
+          ..bodyBytes = utf8.encode(jsonEncode({'code': link.code, 'deviceName': deviceName}));
+        final res = await route.send(request, client)
             .timeout(const Duration(seconds: 8));
         final body = utf8.decode(res.bodyBytes);
         final json = body.isEmpty ? <String, dynamic>{} : jsonDecode(body) as Map<String, dynamic>;
@@ -280,6 +295,9 @@ Future<HostConfig> pairWithBridge(PairingLink link, String deviceName, {HostConf
           throw PairingException('${json['error'] ?? 'HTTP ${res.statusCode}'}');
         }
         final bridge = json['bridge'] as Map<String, dynamic>? ?? const {};
+        if (route.bridgeId != null && route.bridgeId != bridge['bridgeId']) {
+          throw PairingException('Bridge 識別碼不符');
+        }
         return HostConfig(
           name: (bridge['name'] as String?) ?? link.hostName ?? uri.host,
           urls: [url, ...link.urls.where((u) => u != url)],
@@ -291,7 +309,7 @@ Future<HostConfig> pairWithBridge(PairingLink link, String deviceName, {HostConf
       } on PairingException {
         rethrow;
       } catch (e) {
-        errors.add('$url：$e');
+        errors.add('無法驗證或連線到 ${uri.host}');
       }
     }
   } finally {
