@@ -56,6 +56,76 @@ network: the existing per-chat MCP token stays on the originating machine.
    qualified `sessionId` and a fresh `mutationId`. These operations cannot
    target a different source's turn or a device-authored replacement.
 
+## Authorizing repeated work
+
+On a directly paired device, open delegation policies on the **initiating**
+Bridge. Choose an originating chat and a linked destination advertising
+`delegatePolicy`. Without a policy each write requires manual approval, except
+individual decisions under a previously confirmed one-turn `review` grant.
+MCP tools cannot grant or edit policies. An active policy **restricts** requests
+to its allowed operations; an out-of-scope call fails rather than silently
+falling back to a broader execution mode.
+
+| Scope | Effect |
+| --- | --- |
+| `once` | Pre-authorize one mutation. Consumed before sending, even if the reply is lost. |
+| `run` | Only the selected active interactive source run. |
+| `persistent` | The same originating chat on future interactive turns, including after a restart. |
+
+One active grant covers one source chat and one destination. Grant separately
+for additional destinations. Replacing a grant retires its predecessor.
+Expiration is optional. Revocation, source deletion and unlinking invalidate
+pre-authorization; a changed link generation cannot inherit an old policy.
+New writes then require normal explicit approval. These changes do not
+retroactively stop work already admitted. Use explicit cancellation if needed.
+
+The administrative API is `GET /api/subbridges/policies`,
+`POST /api/subbridges/policies/grant` (example body below), and
+`POST /api/subbridges/policies/revoke` with `{"id":"<grant UUID>"}`.
+The GET response includes eligible `sources`, current `policies` with active
+and used counts, and the latest 200 audit events. Grant, replacement, revocation,
+authorization, denial and task outcome events persist in the source runtime
+ledger without command text, access tokens or transcripts.
+
+```json
+{
+  "scope": "persistent",
+  "sourceSessionId": "codex:example",
+  "bridgeId": "b_0123456789abcdef0123456789abcdef",
+  "agents": ["codex"],
+  "models": ["approved-model-id"],
+  "reasoning": ["medium"],
+  "workspaces": ["/home/dev/project"],
+  "operations": [
+    "list_conversations", "create_conversation",
+    "get_conversation_settings", "set_conversation_setting",
+    "continue_conversation", "follow_conversation",
+    "steer_conversation", "cancel_conversation"
+  ],
+  "permissions": ["user"],
+  "maxTasks": 8,
+  "maxConcurrency": 2,
+  "maxMinutes": 15
+}
+```
+
+Use exact IDs and canonical destination directories (not wildcards).
+`@projectless` allows a Bridge-managed chat directory. `@default` allows a
+provider with no advertised model or effort selector; it does not match
+arbitrary values. A new empty session can be configured before starting.
+The executor checks the actual model and effort again after activation and
+before dispatch. Access modes cannot be changed using a delegation policy.
+`run` also requires `sourceRunId` from `sources`; `expiresAt`, if set, is
+Unix time in milliseconds. To delegate review, explicitly include both
+`review` and `respond_conversation_permission`; reviewer decisions remain
+bound to the original grant and exact pending request.
+
+`maxTasks` is a lifetime count of remote turns per grant. `maxConcurrency`
+counts admitted active turns and unresolved admissions. The executor
+enforces `maxMinutes` per turn, capped by the grant's expiration and its
+normal runtime deadline. Approval of a task never bypasses provider sandbox
+configuration, workspace checks, or the executor's own worker limits.
+
 ## Trust and limits
 
 - Only grant `delegate` to an operator you trust to run ACP agents, spend
@@ -66,13 +136,13 @@ network: the existing per-chat MCP token stays on the originating machine.
   remove the link on the executor if that Bridge is compromised.
 - The originating Bridge derives the source session and run from the local
   MCP connection. Each write needs an active interactive source turn. Creates,
-  sends, settings, steering and cancellation require the source user's explicit
-  confirmation even under ACP auto-accept all. The target is a **shared chat**:
+  sends, settings, steering and cancellation require explicit per-call or policy
+  authorization even under ACP auto-accept all. The target is a **shared chat**:
   subsequent messages there, including ones sent directly from a phone, are
   visible to that originating chat. Other local histories are not exposed.
 - `permissions: "user"` uses normal executor approval policy. Use `review`
   or `auto_approve` only when explicitly requested. These are one-turn grants
-  confirmed on the initiating Bridge, never sandbox changes. In review mode
+  authorized on the initiating Bridge, never sandbox changes. In review mode
   the originating chat can use `respond_conversation_permission` with the
   exact `sessionId`, `promptId`, `requestId`, a new `mutationId`, and `decision`
   (`allow` or `reject`). Only offered one-time decisions are accepted. If a
@@ -98,6 +168,16 @@ receipt (`duplicate: true`); read current state using the appropriate getter.
 Changed arguments or a request without a conclusive receipt fail closed. Check
 the remote conversation list and transcript before starting another operation.
 No automatic retry queues work during a partition.
+
+The source reserves a child slot before sending. A durable, authenticated
+**pre-admission rejection** refunds it exactly once. The rejected UUID stays
+spent: after addressing the cause, use a new UUID for new work. A positive
+admission commits the run and its receipt together. A disconnect, malformed
+reply, duplicate in flight or other uncertain outcome retains the reservation.
+The source checks outstanding receipts every 30 seconds and before another
+policy admission. These probes contain only a mutation ID and fingerprint;
+they never dispatch a prompt. Active counts may lag completion until the
+next probe. Missing or inaccessible receipts stay uncertain, not refunded.
 
 Once admitted, the executing Bridge owns the turn. Closing the phone, ending
 the parent turn, stopping Main, or revoking peer access does **not** kill it.

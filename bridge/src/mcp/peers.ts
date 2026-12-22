@@ -1,11 +1,16 @@
 import { z } from "zod";
 import { ToolError, type McpTool } from "./tools.js";
+import { peerPolicy, type Delegation } from "../runtime/delegation.js";
+
+/** Only an authenticated executor response backed by a durable pre-admission denial. */
+export class PeerRejected extends ToolError {}
 
 /** The transport authenticates the caller and checks the delegate grant in both directions. */
 export interface ConversationPeers {
   bridgeId: string;
-  list(): { bridgeId: string }[];
-  call(bridgeId: string, payload: unknown): Promise<unknown>;
+  list(): { bridgeId: string; generation?: string; capabilities?: string[] }[];
+  preflight?(bridgeId: string): Promise<void>;
+  call(bridgeId: string, payload: unknown, expectedGeneration?: string): Promise<unknown>;
 }
 
 const bridge = /^b_[0-9a-f]{32}$/;
@@ -38,20 +43,31 @@ export type PeerActor = {
   id: string;
   parentRunId?: string;
   turn?: undefined;
+  policy?: Delegation;
+  requestKey?: string;
+  admitted?: boolean;
 };
 
 const envelope = z.strictObject({
-  depth: z.literal(1), sourceSessionId: target, parentRunId: z.uuid().optional(), command,
+  depth: z.literal(1), sourceSessionId: target, parentRunId: z.uuid().optional(), command, policy: peerPolicy.optional(),
 });
+
+/** Reconciliation carries identifiers/digests only. Never replay a task to check it. */
+export const peerLookup = z.strictObject({ lookup: z.uuid(), fingerprint: z.string().regex(/^[a-f0-9]{64}$/) });
 
 export function parsePeerRequest(peerId: string, payload: unknown) {
   const parsed = envelope.safeParse(payload);
   if (!bridge.test(peerId) || !parsed.success) throw new ToolError("Invalid peer conversation request");
-  const { sourceSessionId, parentRunId, command: cmd } = parsed.data;
+  const { sourceSessionId, parentRunId, command: cmd, policy } = parsed.data;
   if ("mutationId" in cmd && !parentRunId) throw new ToolError("Missing parent run");
+  if (policy && (policy.sourceSessionId !== sourceSessionId || (policy.scope === "run" && policy.sourceRunId !== parentRunId))) {
+    throw new ToolError("Mismatched delegation policy");
+  }
   const actor: PeerActor = {
     id: `${peerId}/${sourceSessionId}`,
     parentRunId: parentRunId && `${peerId}/${parentRunId}`,
+    policy,
+    requestKey: "mutationId" in cmd ? `${peerId}/${cmd.mutationId}` : undefined,
   };
   return { actor, cmd };
 }

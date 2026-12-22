@@ -76,7 +76,26 @@ export function migrate(db: Database): void {
         child TEXT, session TEXT
       );
       CREATE INDEX IF NOT EXISTS peer_parent ON peer_children(parent);
+      CREATE TABLE IF NOT EXISTS delegation_policies (
+        id TEXT PRIMARY KEY, destination TEXT NOT NULL, source TEXT NOT NULL, generation TEXT NOT NULL,
+        policy TEXT NOT NULL, revoked INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS delegation_policy ON delegation_policies(source,destination) WHERE revoked=0;
+      CREATE TABLE IF NOT EXISTS delegation_events (entry TEXT NOT NULL);
     `);
+    const columns = db.prepare("PRAGMA table_info(peer_children)").all();
+    if (!columns.some(c => c.name === "status")) {
+      db.exec(`
+        ALTER TABLE peer_children ADD COLUMN status TEXT NOT NULL DEFAULT 'uncertain';
+        ALTER TABLE peer_children ADD COLUMN policy TEXT;
+        ALTER TABLE peer_children ADD COLUMN fingerprint TEXT;
+        UPDATE peer_children SET status='admitted' WHERE child IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS peer_active ON peer_children(policy,status);
+      `);
+    }
+    if (!columns.some(c => c.name === "generation")) {
+      db.exec("ALTER TABLE peer_children ADD COLUMN generation TEXT NOT NULL DEFAULT 'legacy'");
+    }
   });
 }
 

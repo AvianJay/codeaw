@@ -35,6 +35,7 @@ export function mcpInstructions(hostName: string, extra?: string, conversations 
   );
   if (conversations && peers) lines.push(
     "- list_conversations also discovers Bridges. For requested remote work pass bridgeId to list/create, select agentId, then reuse the full remote sessionId. Supply a fresh mutationId UUID for each remote write; reuse the SAME UUID and arguments on retry.",
+    "- A user-created delegation policy may pre-authorize specific remote actions. Respect its limits; it never changes the execution sandbox. Never retry denied work using a different identity.",
     "- cancel_conversation: stop only your own delegated turn when requested, passing activePromptId as promptId.",
   );
   const custom = extra?.trim();
