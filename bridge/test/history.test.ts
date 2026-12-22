@@ -34,6 +34,20 @@ describe("lazy tool history", () => {
     expect(edit.update._meta.codeaw.deferredTool.hasDiff).toBe(true);
   });
 
+  it("keeps Codex action titles while deferring large MCP and dynamic tool arguments", () => {
+    const title = "檢查專案頁面";
+    for (const identity of [{ server: "cua_repl", tool: "js" }, {}]) {
+      const rawInput = { ...identity, arguments: { title, code: output } };
+      const original = tool(2, { title: "server" in identity ? "cua_repl: js" : "inspect", kind: "execute", rawInput });
+      const projected: any = lazyToolEntry(original);
+      expect(projected.update.rawInput).toEqual({ ...identity, arguments: { title } });
+      expect(projected.update._meta.codeaw.deferredTool.seq).toBe(2);
+      expect((original as any).update.rawInput.arguments.code).toBe(output);
+    }
+    const oversized: any = lazyToolEntry(tool(3, { rawInput: { server: output, tool: "js", arguments: { title } } }));
+    expect(oversized.update.rawInput).toBeUndefined();
+  });
+
   it("does not mistake ordinary commands mentioning agents or tasks for collaboration", () => {
     for (const title of ["Get-Content agent.md", "rg task src", "npm install spawn-package", "Get-Content subagent.ts", "node send_input-test.js"]) {
       const projected: any = lazyToolEntry(tool(3, { title }));
@@ -238,6 +252,7 @@ describe("paged history", () => {
     b.received.length = 0;
     const lastSeq = loaded._meta.codeaw.lastSeq;
     await b.request("session/load", { sessionId: id, cwd: bridge.home, mcpServers: [], _meta: { codeaw: { lazyHistory: true, pageBytes: 8 * 1024, epoch: loaded._meta.codeaw.epoch, afterSeq: lastSeq - 1 } } });
+    await b.waitFor(() => b.received.some((r) => r.method === "_codeaw/replay"));
     expect(b.received.find((r) => r.method === "_codeaw/replay")!.params).toMatchObject({ mode: "delta" });
     b.received.length = 0;
     await b.request("session/load", { sessionId: id, cwd: bridge.home, mcpServers: [], _meta: { codeaw: { lazyHistory: true, pageBytes: 8 * 1024, epoch: loaded._meta.codeaw.epoch, afterSeq: 0 } } });

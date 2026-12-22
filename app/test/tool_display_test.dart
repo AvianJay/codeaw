@@ -13,9 +13,9 @@ void update(Timeline timeline, Map<String, dynamic> data) {
   timeline.flush();
 }
 
-SessionController controller() => SessionController(
+SessionController controller([String agentId = 'claude']) => SessionController(
   BridgeClient(HostConfig(name: 'test', urls: ['ws://localhost:1'], token: 'test', deviceId: 'test', deviceName: 'test')),
-  'claude:test',
+  '$agentId:test',
 );
 
 Widget conversation(SessionController c) => MaterialApp(
@@ -70,6 +70,72 @@ void main() {
     }
     expect(toolTitle(title: ' ', name: 'ToolSearch'), 'ToolSearch');
     expect(toolTitle(), '工具');
+  });
+
+  test('Codex server: tool labels require MCP evidence, not just a colon', () {
+    const input = {
+      'server': 'cua_repl',
+      'tool': 'js',
+      'arguments': {'title': '檢查頁面'},
+    };
+    const marker = {'is_mcp_tool_call': true};
+    expect(toolTitle(title: 'cua_repl: js', rawInput: input), '檢查頁面');
+    expect(mcpToolOf(title: '檢查頁面', rawInput: input, metadata: marker)?.label, 'cua_repl · js');
+    // A deferred history row can arrive without its bulky input.
+    expect(mcpToolOf(title: 'cua_repl: js', metadata: marker)?.label, 'cua_repl · js');
+    expect(mcpToolOf(title: 'cua_repl: js'), isNull);
+    expect(mcpToolOf(title: 'build: web', rawInput: {'command': 'build: web'}), isNull);
+    expect(mcpToolOf(title: 'build: web', rawInput: input), isNull);
+  });
+
+  testWidgets('Codex MCP calls keep their action title and MCP identity through completion', (tester) async {
+    final c = controller('codex');
+    addTearDown(c.dispose);
+    c.timeline.setTurnState('running');
+    update(c.timeline, {
+      'sessionUpdate': 'tool_call',
+      'toolCallId': 'browser',
+      'title': 'cua_repl: js',
+      'kind': 'execute',
+      'status': 'in_progress',
+      '_meta': {'is_mcp_tool_call': true},
+      'rawInput': {
+        'server': 'cua_repl',
+        'tool': 'js',
+        'arguments': {'title': '檢查專案頁面', 'code': 'await tab.snapshot()'},
+      },
+    });
+    await tester.pumpWidget(conversation(c));
+    expect(find.text('使用 MCP 工具中…'), findsOneWidget);
+    expect(find.text('檢查專案頁面'), findsNWidgets(2));
+    expect(find.byIcon(Icons.terminal_rounded), findsNothing);
+    update(c.timeline, {'sessionUpdate': 'tool_call_update', 'toolCallId': 'browser', 'status': 'completed'});
+    await tester.pump();
+    expect(find.text('檢查專案頁面'), findsOneWidget);
+    expect(find.byIcon(Icons.extension_outlined), findsOneWidget);
+    expect(find.text('cua_repl'), findsOneWidget);
+    expect(find.textContaining('js'), findsOneWidget);
+    expect(find.text('code: await tab.snapshot()'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('Codex dynamic tools unwrap arguments without becoming MCP calls', (tester) async {
+    final c = controller('codex');
+    addTearDown(c.dispose);
+    update(c.timeline, {
+      'sessionUpdate': 'tool_call',
+      'toolCallId': 'dynamic',
+      'title': 'inspect',
+      'name': 'inspect',
+      'kind': 'execute',
+      'status': 'completed',
+      'rawInput': {'arguments': {'title': '查看狀態', 'target': 'page'}},
+    });
+    await tester.pumpWidget(conversation(c));
+    expect(c.timeline.items.whereType<ToolItem>().single.displayTitle, '查看狀態');
+    expect(find.text('查看狀態'), findsOneWidget);
+    expect(find.text('target: page'), findsOneWidget);
+    expect(find.byIcon(Icons.extension_outlined), findsNothing);
   });
 
   test('summarizes scalar arguments on one line', () {

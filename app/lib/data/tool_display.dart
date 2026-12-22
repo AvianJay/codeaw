@@ -5,9 +5,10 @@ import 'models.dart';
 import 'plan.dart';
 import 'subagent.dart';
 
-// Claude Code, Kimi and DeepSeek Harness: `mcp__<server>__<tool>`; codex-acp: `mcp.<server>.<tool>`.
+// Claude Code, Kimi and DeepSeek Harness: `mcp__<server>__<tool>`; older codex-acp and Desktop: `mcp.<server>.<tool>`.
 final _doubleUnderscore = RegExp(r'^mcp__(.+?)__(.+)$');
 final _dotted = RegExp(r'^mcp\.([^.\s]+)\.(\S+)$');
+final _codexLabel = RegExp(r'^([^:\s]+):\s+(\S+)$');
 
 /// A call to a tool provided by an MCP server.
 class McpToolRef {
@@ -39,7 +40,8 @@ class McpToolRef {
 
 McpToolRef? mcpToolOf({String? title, String? name, Object? rawInput, Object? metadata}) {
   final input = objectMap(rawInput);
-  final candidates = [nonEmptyString(objectMap(objectMap(metadata)['claudeCode'])['toolName']), nonEmptyString(name), nonEmptyString(title)];
+  final meta = objectMap(metadata);
+  final candidates = [nonEmptyString(objectMap(meta['claudeCode'])['toolName']), nonEmptyString(name), nonEmptyString(title)];
   for (final candidate in candidates) {
     if (candidate == null) continue;
     final match = _doubleUnderscore.firstMatch(candidate) ?? _dotted.firstMatch(candidate);
@@ -50,7 +52,29 @@ McpToolRef? mcpToolOf({String? title, String? name, Object? rawInput, Object? me
     final wrapped = input['server'] == server && input['tool'] == tool;
     return McpToolRef(server: server, tool: tool, arguments: wrapped ? objectMap(input['arguments']) : input);
   }
+  // Current codex-acp labels MCP calls "server: tool" with kind=execute.
+  // A colon alone is ambiguous (including in shell commands).
+  if (input.containsKey('command')) return null;
+  final marked = meta['is_mcp_tool_call'] == true;
+  final server = nonEmptyString(input['server']);
+  final tool = nonEmptyString(input['tool']);
+  if (server != null && tool != null && (marked || title == '$server: $tool')) {
+    return McpToolRef(server: server, tool: tool, arguments: objectMap(input['arguments']));
+  }
+  // Replayed calls can have their input deferred until the card is opened.
+  if (marked && title != null) {
+    final match = _codexLabel.firstMatch(title);
+    if (match != null) return McpToolRef(server: match[1]!, tool: match[2]!, arguments: input);
+  }
   return null;
+}
+
+/// Codex wraps non-MCP dynamic tool inputs in a single `arguments` field.
+Map<dynamic, dynamic> toolArguments(McpToolRef? mcp, Object? rawInput, String? kind) {
+  if (mcp != null) return mcp.arguments;
+  final input = objectMap(rawInput);
+  if (kind == 'execute' && input.length == 1 && input['arguments'] is Map) return objectMap(input['arguments']);
+  return input;
 }
 
 final _shellWrapper = RegExp(
@@ -96,7 +120,7 @@ String toolTitle({String? title, String? name, String? kind, Object? rawInput, O
   final mcp = mcpToolOf(title: title, name: name, rawInput: rawInput, metadata: metadata);
   final shown = nonEmptyString(title);
   final normalized = shown == null ? null : normalizeToolTitlePath(shellCommand(shown), kind: kind);
-  return argumentTitle(mcp?.arguments ?? objectMap(rawInput)) ?? mcp?.label ?? normalized ?? nonEmptyString(name) ?? '工具';
+  return argumentTitle(toolArguments(mcp, rawInput, kind)) ?? mcp?.label ?? normalized ?? nonEmptyString(name) ?? '工具';
 }
 
 /// What a shell command is for, when the agent said so alongside it (Claude Code's `description`).

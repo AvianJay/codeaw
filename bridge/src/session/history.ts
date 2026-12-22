@@ -48,6 +48,10 @@ export function historyOptions(meta: Record<string, unknown>): HistoryOptions | 
   return options.lazyBytes === undefined && options.pageBytes === undefined ? undefined : options;
 }
 
+function previewTitle(title: string): string {
+  return title.length > 256 ? title.slice(0, 256) + "…" : title;
+}
+
 /** Only transport projections are shortened. The durable log and agent context stay intact. */
 export function lazyToolEntry(entry: LogEntry, threshold = DETAIL_THRESHOLD): LogEntry {
   if (entry.kind !== "update" || !["tool_call", "tool_call_update"].includes(entry.update.sessionUpdate)) return entry;
@@ -58,8 +62,21 @@ export function lazyToolEntry(entry: LogEntry, threshold = DETAIL_THRESHOLD): Lo
   if (bytes < threshold) return entry;
   const { content, rawOutput, rawInput, _meta, ...header } = u;
   const inputLimit = planEntriesFromToolUpdate(u) ? CHECKLIST_INLINE_INPUT_LIMIT : INLINE_INPUT_LIMIT;
-  if (rawInput !== undefined && Buffer.byteLength(JSON.stringify(rawInput)) <= inputLimit) header.rawInput = rawInput;
-  if (typeof header.title === "string" && header.title.length > 256) header.title = header.title.slice(0, 256) + "…";
+  if (rawInput !== undefined && Buffer.byteLength(JSON.stringify(rawInput)) <= inputLimit) {
+    header.rawInput = rawInput;
+  } else if (typeof rawInput?.arguments?.title === "string" && !("command" in rawInput)) {
+    // Codex wraps the action title alongside potentially large code. Keep only
+    // the display fields in the deferred row; expansion restores the full call.
+    const { server, tool } = rawInput;
+    const mcp = typeof server === "string" && typeof tool === "string";
+    const dynamic = u.kind === "execute" && Object.keys(rawInput).length === 1;
+    const title = rawInput.arguments.title.trim();
+    if ((mcp || dynamic) && title) {
+      const preview = { ...(mcp ? { server, tool } : {}), arguments: { title: previewTitle(title) } };
+      if (Buffer.byteLength(JSON.stringify(preview)) <= INLINE_INPUT_LIMIT) header.rawInput = preview;
+    }
+  }
+  if (typeof header.title === "string") header.title = previewTitle(header.title);
   const meta = { ..._meta };
   delete meta.terminal_output;
   delete meta.terminal_output_delta;

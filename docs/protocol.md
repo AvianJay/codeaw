@@ -314,8 +314,10 @@ authoritative replacement when ready instead of blocking the initial load.
 Clients opting into `lazyHistory` receive transport projections for replayed tool
 updates over 4 KiB, or over `lazyHistoryBytes` (512 B–4 KiB) when given; the
 app's data saver uses 2 KiB. Small inputs (at most 1 KiB), bounded titles (256 characters),
-status, locations, parent attribution and lifecycle revisions remain inline;
-bulky inputs, content, raw output, duplicated Claude tool responses and terminal bytes
+status, locations, parent attribution and lifecycle revisions remain inline.
+For larger Codex MCP and dynamic tool inputs, a deferred row may carry a display-only
+`rawInput` preview with `arguments.title` and, for MCP, `server` and `tool`, within
+the same bounds. The full input, content, raw output, duplicated Claude tool responses and terminal bytes
 are replaced by `update._meta.codeaw.deferredTool =
 {seq, bytes, hasDiff, exitCode?}`. Collaboration identity/lifecycle reports remain
 inline. Ordinary live updates and the durable log are unchanged. Clients that
