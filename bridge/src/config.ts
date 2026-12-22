@@ -170,6 +170,8 @@ export const ConfigSchema = z.object({
   filesystem: z.object({ allowAllPaths: z.boolean().default(false) }).default({ allowAllPaths: false }),
   /** Local opt-in. Desktop access uses the existing paired-device trust. */
   remoteDesktop: z.object({ enabled: z.boolean().default(false) }).default({ enabled: false }),
+  /** Keep Linux terminal shells in per-tab tmux servers across Bridge restarts. */
+  terminal: z.object({ tmux: z.boolean().default(false) }).default({ tmux: false }),
   agents: z.record(z.string().regex(/^[a-z0-9][a-z0-9_-]*$/), AgentConfigSchema),
   notifications: z.object({ ntfy: NtfySchema.optional(), liveActivity: LiveActivitySchema.optional() }).default({}),
   /** The bridge's own MCP server for presentation and optional ACP conversation tools. */

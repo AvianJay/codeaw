@@ -22,11 +22,18 @@ interface BunRuntime {
   }): { terminal: BunTerminal; exited: Promise<number>; kill(signal?: NodeJS.Signals): void };
 }
 
+export interface AttachCommand {
+  executable: string;
+  args: string[];
+  env: NodeJS.ProcessEnv;
+}
+
 /** Bun releases use its built-in PTY; Node uses the prebuilt node-pty adapter. */
-export function spawnShell(cwd: string, cols: number, rows: number, onData: (data: string) => void, onExit: (code: number) => void) {
-  const shell = process.platform === "win32" ? "powershell.exe" : process.env.SHELL || "/bin/sh";
-  const args = process.platform === "win32" ? ["-NoLogo", "-NoProfile"] : ["-i"];
-  const env = { ...process.env, TERM: "xterm-256color", COLORTERM: "truecolor" };
+export function spawnShell(cwd: string, cols: number, rows: number, onData: (data: string) => void,
+  onExit: (code: number) => void, attach?: AttachCommand) {
+  const shell = attach?.executable ?? (process.platform === "win32" ? "powershell.exe" : process.env.SHELL || "/bin/sh");
+  const args = attach?.args ?? (process.platform === "win32" ? ["-NoLogo", "-NoProfile"] : ["-i"]);
+  const env = { ...(attach?.env ?? process.env), TERM: "xterm-256color", COLORTERM: "truecolor" };
   const bun = (globalThis as typeof globalThis & { Bun?: BunRuntime }).Bun;
   let finish!: () => void;
   const closed = new Promise<void>((resolve) => { finish = resolve; });

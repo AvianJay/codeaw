@@ -4,6 +4,7 @@ import * as acp from "@agentclientprotocol/sdk";
 import type { PathGuard } from "../server/ext.js";
 import type { ClientHandle } from "../session/manager.js";
 import { spawnShell, type ShellProcess } from "./pty.js";
+import { Tmux, type ManagedTab, type TmuxOptions } from "./tmux.js";
 
 const MAX_HISTORY = 512 * 1024;
 const MAX_TERMINALS = 8;
@@ -24,6 +25,8 @@ interface TerminalSession {
   shell: string;
   pty?: ShellProcess;
   closed?: Promise<void>;
+  managed?: ManagedTab;
+  disposing?: boolean;
   exited: boolean;
   exitCode?: number;
   seq: number;
@@ -40,24 +43,85 @@ function dimension(value: unknown, fallback: number): number {
   return value;
 }
 
-/** Device-owned shells retained until explicitly closed or the bridge stops. */
+/** Device-owned shells. Managed Linux sessions outlive the Bridge process. */
 export class TerminalManager {
   private readonly sessions = new Map<string, TerminalSession>();
   private readonly active = new Map<string, string>();
+  private readonly discovered = new Set<string>();
+  private readonly tmux?: Tmux;
 
-  constructor(private readonly guard: PathGuard) {}
+  constructor(private readonly guard: PathGuard, options?: TmuxOptions) {
+    this.tmux = Tmux.available(options);
+  }
+
+  private discover(owner: string) {
+    if (!this.tmux) return;
+    if (!this.tmux.authorized(owner)) throw acp.RequestError.invalidParams(undefined, "Terminal not found");
+    if (this.discovered.has(owner)) return;
+    let selected = -1;
+    for (const tab of this.tmux.discover(owner)) {
+      if (this.sessions.has(tab.id)) continue;
+      // A removed workspace or a replaced symlink cannot reopen an old shell.
+      try { if (this.guard.directory(tab.cwd) !== tab.cwd) continue; } catch { continue; }
+      const { id, creationId, cwd, shell } = tab;
+      this.sessions.set(id, {
+        id, creationId, owner, cwd, shell, managed: tab, clients: new Map(),
+        exited: false, seq: 0, history: [], historySize: 0,
+      });
+      if (tab.selected > selected) {
+        selected = tab.selected;
+        this.active.set(owner, id);
+      }
+    }
+    this.discovered.add(owner);
+  }
+
+  private attach(s: TerminalSession, cols = 80, rows = 24) {
+    if (s.exited || s.pty) return;
+    if (s.managed) {
+      // A new tmux client has a new screen. Never apply an old Bridge cursor
+      // to this stream, including if a different client attached first.
+      s.seq = Date.now() * 1000;
+      s.history = [];
+      s.historySize = 0;
+      const screen = this.tmux!.capture(s.managed).slice(-MAX_HISTORY);
+      if (screen) this.append(s, { type: "data", data: screen });
+    }
+    const child = spawnShell(s.cwd, cols, rows,
+      (data) => { if (data && !s.disposing) this.append(s, { type: "data", data }); },
+      (code) => {
+        if (s.disposing) return;
+        s.pty = undefined;
+        if (s.managed) {
+          // An out-of-band tmux detach closes the client, not the shell.
+          try { if (this.tmux!.alive(s.managed)) return; }
+          catch { return; } // Unknown: preserve the registration for reattach.
+        }
+        s.exited = true;
+        // A tmux client exit code isn't the shell's exit status.
+        s.exitCode = s.managed ? undefined : code;
+        this.append(s, { type: "exit", exitCode: s.exitCode });
+      }, s.managed ? this.tmux!.attach(s.managed) : undefined);
+    s.pty = child.pty;
+    s.closed = child.closed;
+    s.shell = s.managed?.shell ?? child.shell;
+  }
 
   list(owner: string) {
+    this.discover(owner);
     return {
       terminals: [...this.sessions.values()].filter((s) => s.owner === owner).map((s) => ({
         terminalId: s.id, creationId: s.creationId, cwd: s.cwd, shell: s.shell, exited: s.exited, exitCode: s.exitCode,
+        backend: s.managed ? "tmux" : "pty",
       })),
       activeTerminalId: this.active.get(owner),
       maxTerminals: MAX_TERMINALS,
+      tmuxAvailable: !!this.tmux,
     };
   }
 
   open(owner: string, client: ClientHandle, params: Record<string, unknown>) {
+    this.discover(owner);
     const cols = dimension(params.cols, 80);
     const rows = dimension(params.rows, 24);
     const creationId = params.creationId;
@@ -82,24 +146,19 @@ export class TerminalManager {
           id: "term_" + crypto.randomBytes(12).toString("hex"), owner, creationId, cwd, shell: "",
           exited: false, seq: 0, history: [], historySize: 0, clients: new Map(),
         };
-        const s = session;
         try {
-          const process = spawnShell(cwd, cols, rows,
-            (data) => { if (data) this.append(s, { type: "data", data }); },
-            (exitCode) => {
-              s.exited = true;
-              s.exitCode = exitCode;
-              this.append(s, { type: "exit", exitCode });
-            });
-          s.pty = process.pty;
-          s.closed = process.closed;
-          s.shell = process.shell;
+          session.managed = this.tmux?.create(session, cols, rows);
+          this.attach(session, cols, rows);
         } catch {
+          this.discovered.delete(owner);
+          if (session.managed) this.tmux!.terminate(session.managed);
           throw acp.RequestError.invalidParams(undefined, "Cannot start the terminal shell on this bridge");
         }
-        this.sessions.set(s.id, s);
+        this.sessions.set(session.id, session);
       }
     }
+    this.attach(session, cols, rows);
+    if (session.managed) this.tmux!.select(session.managed);
     this.active.set(owner, session.id);
     session.clients.set(client.id, client);
     if (!session.exited) session.pty!.resize(cols, rows);
@@ -107,14 +166,17 @@ export class TerminalManager {
   }
 
   read(owner: string, id: unknown, afterSeq?: number) {
-    return this.snapshot(this.get(owner, id), afterSeq);
+    const s = this.get(owner, id);
+    this.attach(s);
+    return this.snapshot(s, afterSeq);
   }
 
   private snapshot(session: TerminalSession, afterSeq: unknown) {
     const after = typeof afterSeq === "number" && Number.isSafeInteger(afterSeq) && afterSeq >= 0 ? afterSeq : 0;
-    const full = after === 0 || after > session.seq || after < (session.history[0]?.seq ?? 1) - 1;
+    const full = after === 0 || after > session.seq || after < (session.history[0]?.seq ?? session.seq + 1) - 1;
     return {
       terminalId: session.id, cwd: session.cwd, shell: session.shell,
+      backend: session.managed ? "tmux" : "pty",
       exited: session.exited, exitCode: session.exitCode, lastSeq: session.seq, full,
       events: session.history.filter((e) => full || e.seq > after),
     };
@@ -126,6 +188,7 @@ export class TerminalManager {
     if (typeof params.data !== "string" || params.data.length > 64 * 1024) {
       throw acp.RequestError.invalidParams(undefined, "data must be a string of at most 64 KiB");
     }
+    this.attach(s);
     // iOS soft keyboards and xterm paste emit LF; PSReadLine treats LF as Shift+Enter.
     s.pty!.write(process.platform === "win32" ? params.data.replace(/\r?\n/g, "\r") : params.data);
     return {};
@@ -135,6 +198,7 @@ export class TerminalManager {
     const s = this.get(owner, params.terminalId);
     const cols = dimension(params.cols, 80);
     const rows = dimension(params.rows, 24);
+    this.attach(s, cols, rows);
     if (!s.exited) s.pty!.resize(cols, rows);
     return {};
   }
@@ -157,10 +221,11 @@ export class TerminalManager {
   }
 
   async dispose() {
-    await Promise.all([...this.sessions.values()].map((s) => this.destroy(s)));
+    await Promise.all([...this.sessions.values()].map((s) => this.destroy(s, false)));
   }
 
   private get(owner: string, id: unknown): TerminalSession {
+    this.discover(owner);
     const s = typeof id === "string" ? this.sessions.get(id) : undefined;
     if (!s || s.owner !== owner) throw acp.RequestError.invalidParams(undefined, "Terminal not found");
     return s;
@@ -176,7 +241,9 @@ export class TerminalManager {
     for (const client of s.clients.values()) void client.notify("_codeaw/terminal/event", entry);
   }
 
-  private async destroy(s: TerminalSession) {
+  private async destroy(s: TerminalSession, terminate = true) {
+    if (terminate && s.managed) this.tmux!.terminate(s.managed);
+    s.disposing = true;
     this.sessions.delete(s.id);
     if (this.active.get(s.owner) === s.id) {
       this.active.delete(s.owner);
