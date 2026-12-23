@@ -39,7 +39,7 @@ import { terminalConfirmation, terminalEnvelope, terminalResult, type AgentTermi
 import type { AgentTerminals } from "../terminal/agent.js";
 import { parsePeerRequest, peerAdmission, peerLookup, PeerRejected, type ConversationPeers, type PeerActor, type PeerCommand } from "../mcp/peers.js";
 import { ToolError, isOwnToolCall, type DelegatedPermissions, type McpHost, type NotifyDelivery } from "../mcp/tools.js";
-import { isInside, normalizeSessionCwd, pathKey, samePath } from "../util/paths.js";
+import { isInside, normalizeSessionCwd, normalizeWindowsDrivePath, pathKey, realPath, samePath } from "../util/paths.js";
 import { normalizeToolCallPaths } from "./toolcall.js";
 import { newEpoch, type SessionStore } from "./store.js";
 import { autoAcceptOption, AutoAcceptStore, isAutoAcceptMode, type AutoAcceptMode, type AutoAcceptState } from "./auto-accept.js";
@@ -79,6 +79,8 @@ export interface ClientHandle {
 export interface Turn {
   freshPairedTurn?: boolean;
   devicePrompt?: boolean;
+  /** Allows paging through local no-project summaries, not reading their transcripts. */
+  projectlessListed?: boolean;
   control?: TurnControl;
   task?: { valid(): boolean; silent: boolean };
   dispatched?: boolean;
@@ -1422,15 +1424,109 @@ export class SessionManager implements AgentHandlers, McpHost {
     }
   }
 
-  /** This chat's own folder, or one granted to its conversation tools. */
-  private reachableFolder(source: BridgeSession, cwd: string): boolean {
-    return samePath(cwd, source.meta.cwd) || !!source.meta.conversationDirs?.some(dir => samePath(dir, cwd));
+  private grantedFolder(source: BridgeSession, cwd: string): boolean {
+    return !!source.meta.conversationDirs?.some(dir => samePath(dir, cwd));
+  }
+
+  /** Never import an arbitrary agent history or trust a caller-supplied cwd. */
+  private conversationMeta(id: string): SessionMeta | undefined {
+    const meta = this.sessions.get(id)?.meta ?? this.store.readMeta(id);
+    return meta?.id === id ? meta : undefined;
+  }
+
+  private conversationCandidate(source: BridgeSession | PeerActor, meta: SessionMeta): boolean {
+    return meta.id !== source.id && meta.connection !== "desktop" && !this.deleting.has(meta.id) && !this.store.isDeleted(meta.id) &&
+      (source instanceof BridgeSession ? !source.meta.peerOwner && !meta.peerOwner
+        : meta.peerOwner === source.id) && this.registry.has(meta.agentId) && this.delegable(this.registry.get(meta.agentId));
+  }
+
+  /** A UUID-shaped directory alone is not a chat. Never follow a replaced chats/ or child junction. */
+  private managedProjectless(meta: SessionMeta): boolean {
+    if (meta.projectless !== true || meta.origin !== "bridge" || typeof meta.cwd !== "string" || !path.isAbsolute(meta.cwd)) return false;
+    const root = path.join(this.store.dataDir, "chats");
+    const cwd = path.resolve(meta.cwd);
+    if (!UUID.test(path.basename(cwd)) || !samePath(path.dirname(cwd), root)) return false;
+    try { return fs.lstatSync(root).isDirectory() && fs.lstatSync(cwd).isDirectory(); }
+    catch { return false; }
   }
 
   private eligibleConversation(source: BridgeSession | PeerActor, meta: SessionMeta): boolean {
-    return meta.id !== source.id && meta.connection !== "desktop" && !this.deleting.has(meta.id) && !this.store.isDeleted(meta.id) &&
-      (source instanceof BridgeSession ? !source.meta.peerOwner && !meta.peerOwner && this.reachableFolder(source, meta.cwd)
-        : meta.peerOwner === source.id) && this.registry.has(meta.agentId) && this.delegable(this.registry.get(meta.agentId));
+    if (!this.conversationCandidate(source, meta)) return false;
+    if (!(source instanceof BridgeSession) || samePath(source.meta.cwd, meta.cwd)) return true;
+    if (!this.grantedFolder(source, meta.cwd)) return false;
+    // A managed folder grant never covers a regular session pointing into bridge data.
+    if (meta.projectless || isInside(this.store.dataDir, path.resolve(meta.cwd))) return this.managedProjectless(meta);
+    return true;
+  }
+
+  private conversationMetas(): SessionMeta[] {
+    const metas = new Map(this.store.listMetas().map(meta => [meta.id, meta]));
+    for (const [id, chat] of this.sessions) metas.set(id, chat.meta);
+    return [...metas.values()];
+  }
+
+  private rememberConversationFolder(s: BridgeSession, dir: string) {
+    const dirs = (s.meta.conversationDirs ?? []).filter(d => !samePath(d, dir));
+    s.meta.conversationDirs = [...dirs, dir].slice(-MAX_CONVERSATION_DIRS);
+    this.saveMeta(s);
+  }
+
+  /** An exact local managed chat may request the same folder confirmation as a project. */
+  private async grantProjectlessFolder(s: BridgeSession, meta: SessionMeta) {
+    const { id, cwd } = meta;
+    if (samePath(s.meta.cwd, cwd) || this.grantedFolder(s, cwd)) return;
+    this.conversationSource(s.id, true);
+    const label = (meta.title || meta.agentId).slice(0, 100).replace(/\s+/g, " ");
+    await this.confirmMcpAction(s, "folder", "存取其他無專案對話",
+      `目標：${label}（${id}）\n資料夾：${cwd}\n\n確認後，這個對話日後可以查看該資料夾的無專案對話（含分支）、傳送訊息及調整設定。其他資料夾不受影響。`);
+    const current = this.conversationMeta(id);
+    if (this.conversationSource(s.id, true) !== s || !current || !this.conversationCandidate(s, current) ||
+        !this.managedProjectless(current) || !samePath(current.cwd, cwd)) throw new ToolError("The target chat changed; try again");
+    // A persisted chat may not be in the device's known cwd set until it is loaded.
+    this.requireLoaded(id);
+    try {
+      const expected = path.join(realPath(this.store.dataDir), "chats", path.basename(cwd));
+      if (!this.pathGuard || !samePath(this.pathGuard.directory(cwd), expected)) throw new Error();
+    } catch { throw new ToolError("The no-project folder is no longer available"); }
+    this.rememberConversationFolder(s, cwd);
+  }
+
+  /** List only: a Claude history slug can flatten .codeaw/data into .codeaw-data.
+   * Never reinterpret an existing folder, open a path by UUID alone, or use this for creation. */
+  private projectlessListPath(cwd: string): string | undefined {
+    const dir = normalizeWindowsDrivePath(cwd);
+    const name = path.basename(dir);
+    if (!path.isAbsolute(dir) || !UUID.test(name) || dir.split(/[\\/]/).includes("..")) return;
+    const data = this.store.dataDir;
+    const actual = path.join(data, "chats", name);
+    if (samePath(dir, actual)) return actual;
+    const flat = `${path.dirname(data)}-data`;
+    if (path.basename(data) !== "data" || !samePath(dir, path.join(flat, "chats", name))) return;
+    try { if (!fs.lstatSync(flat, { throwIfNoEntry: false })) return actual; }
+    catch { /* An inaccessible path is not a missing alias. */ }
+  }
+
+  private async conversationListScope(source: string, cwd: string | undefined, projectless: boolean): Promise<{ cwd: string } | { projectless: true }> {
+    const s = this.conversationSource(source, projectless);
+    if (projectless) {
+      if (s.meta.peerOwner) throw new ToolError("Peer-owned chats cannot list local no-project chats");
+      const turn = this.activeInteraction(s);
+      if (!turn.projectlessListed) {
+        await this.confirmMcpAction(s, "folder", "列出本機的無專案對話",
+          "僅限本回合查看無專案對話的標題、識別碼、Agent 與狀態。讀取內容或傳送訊息仍須取得該對話資料夾的授權。");
+        turn.projectlessListed = true;
+      }
+      return { projectless: true };
+    }
+    const dir = cwd && this.projectlessListPath(cwd);
+    if (dir && !samePath(dir, s.meta.cwd)) {
+      const target = this.conversationMetas().find(meta => typeof meta.cwd === "string" && samePath(meta.cwd, dir) &&
+        this.conversationCandidate(s, meta) && this.managedProjectless(meta));
+      if (!target) throw new ToolError("Use list_conversations with projectless: true to choose an available no-project chat");
+      await this.grantProjectlessFolder(s, target);
+      return { cwd: target.cwd };
+    }
+    return { cwd: await this.conversationFolder(source, dir ?? cwd, "查看其他資料夾的對話", "要列出這個資料夾的對話。") };
   }
 
   /**
@@ -1448,33 +1544,34 @@ export class SessionManager implements AgentHandlers, McpHost {
       throw new ToolError(`cwd: ${(error as Error).message}`);
     }
     if (samePath(dir, s.meta.cwd)) return s.meta.cwd;
-    if (this.reachableFolder(s, dir)) return dir;
-    if (isInside(path.resolve(this.store.dataDir), dir)) throw new ToolError("cwd: Choose a project folder, not Codeaw's own data");
+    if (isInside(realPath(this.store.dataDir), dir)) throw new ToolError("cwd: Choose a project folder, not Codeaw's own data");
+    if (this.grantedFolder(s, dir)) return dir;
     this.conversationSource(source, true);
     await this.confirmMcpAction(s, "folder", title, `資料夾：${dir}\n${details}\n\n確認後，這個對話也能列出、查看並傳訊息給該資料夾裡的 Codeaw 對話。`);
     if (this.conversationSource(source, true) !== s) throw new ToolError("This chat changed; try again");
-    const dirs = (s.meta.conversationDirs ?? []).filter(d => !samePath(d, dir));
-    s.meta.conversationDirs = [...dirs, dir].slice(-MAX_CONVERSATION_DIRS);
-    this.saveMeta(s);
+    this.rememberConversationFolder(s, dir);
     return dir;
   }
 
   private conversationTarget(source: BridgeSession | PeerActor, id: string): BridgeSession {
-    // Never import an arbitrary agent history or trust a caller-supplied cwd.
-    const meta = this.sessions.get(id)?.meta ?? this.store.readMeta(id);
-    if (!meta || meta.id !== id || !this.eligibleConversation(source, meta)) throw new ToolError("Choose another eligible chat from list_conversations");
+    const meta = this.conversationMeta(id);
+    if (!meta || !this.eligibleConversation(source, meta)) {
+      throw new ToolError("Choose another eligible chat from list_conversations" + (source instanceof BridgeSession
+        ? ". For a local no-project chat, list with projectless: true, then follow_conversation with its exact sessionId." : ""));
+    }
     return this.requireLoaded(id);
   }
 
-  async mcpListConversations(source: string, offset: number, cwd?: string) {
-    const dir = await this.conversationFolder(source, cwd, "查看其他資料夾的對話", "要列出這個資料夾的對話。");
-    const s = this.conversationSource(source);
+  async mcpListConversations(source: string, offset: number, cwd?: string, projectless = false) {
+    const scope = await this.conversationListScope(source, cwd, projectless);
+    const s = this.conversationSource(source, projectless);
+    if ("projectless" in scope && !s.turn?.projectlessListed) throw new ToolError("The authorized turn is no longer active");
     const agents = this.registry.all().filter(a => this.delegable(a)).map(a => ({ agentId: a.id, name: a.config.name }));
-    const metas = new Map(this.store.listMetas().map(meta => [meta.id, meta]));
-    for (const [id, chat] of this.sessions) metas.set(id, chat.meta);
-    const chats = [...metas.values()].filter(meta => samePath(meta.cwd, dir) && this.eligibleConversation(s, meta)).sort((a, b) =>
+    const chats = this.conversationMetas().filter(meta => "projectless" in scope
+      ? this.conversationCandidate(s, meta) && this.managedProjectless(meta)
+      : samePath(meta.cwd, scope.cwd) && this.eligibleConversation(s, meta)).sort((a, b) =>
       (b.activityAt ?? b.createdAt).localeCompare(a.activityAt ?? a.createdAt) || a.id.localeCompare(b.id));
-    return { currentAgentId: s.meta.agentId, cwd: dir, agents, bridgeId: this.peers?.bridgeId,
+    return { currentAgentId: s.meta.agentId, ...scope, agents, bridgeId: this.peers?.bridgeId,
       bridges: !s.meta.peerOwner && this.mcp?.toolNames.includes("list_conversations") ? this.peers?.list() : undefined,
       conversations: chats.slice(offset, offset + 50).map(meta => ({
       sessionId: meta.id, agentId: meta.agentId, title: meta.title?.slice(0, 200), state: this.sessions.get(meta.id)?.state ?? "idle",
@@ -1631,7 +1728,14 @@ export class SessionManager implements AgentHandlers, McpHost {
   }
 
   async mcpFollowConversation(source: string, target: string, cursor?: string, waitMs = 0, peer?: PeerActor) {
-    const initial = this.conversationTarget(peer ?? this.conversationSource(source), target);
+    const caller = peer ?? this.conversationSource(source);
+    if (caller instanceof BridgeSession && caller.turn && !caller.turn.delegation && !caller.turn.task) {
+      const meta = this.conversationMeta(target);
+      if (meta && this.conversationCandidate(caller, meta) && this.managedProjectless(meta)) {
+        await this.grantProjectlessFolder(caller, meta);
+      }
+    }
+    const initial = this.conversationTarget(caller, target);
     const active = initial.turn;
     if (waitMs && active?.delegation?.source === source && initial.state === "running") {
       // The provider's terminal callback wakes the caller; never start a new model turn to poll.

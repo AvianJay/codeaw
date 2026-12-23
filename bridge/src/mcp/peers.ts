@@ -92,7 +92,7 @@ export function withPeerRoute(tool: McpTool): McpTool {
   return {
     ...tool,
     description: tool.name === "list_conversations"
-      ? "Discover Bridges, eligible agents and chats. Pass bridgeId for remote agents and chats owned by this chat. Reuse qualified sessionId values; page with nextOffset."
+      ? "List Bridges, agents and chats. Local no-project: projectless: true. Remote owned chats: pass bridgeId, reuse qualified sessionId. Page with nextOffset."
       : tool.description,
     inputSchema: { ...tool.inputSchema, properties: {
       ...properties,
@@ -112,6 +112,7 @@ export function withPeerRoute(tool: McpTool): McpTool {
       }
       const peer = bridgeId === undefined ? prefix : bridgeId;
       if (!host.mcpPeer || typeof peer !== "string" || !bridge.test(peer)) throw new ToolError("Invalid or unavailable Bridge");
+      if (tool.name === "list_conversations" && fields.projectless !== undefined) throw new ToolError("projectless is local only; omit bridgeId");
       if (id !== undefined) {
         if (typeof id !== "string" || prefix !== peer) throw new ToolError("Use the qualified sessionId from that Bridge");
         fields.sessionId = id.slice(peer.length + 1);

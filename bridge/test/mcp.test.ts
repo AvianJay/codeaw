@@ -9,6 +9,7 @@ import { mcpToolNote } from "../src/mcp/instructions.js";
 import { resolveMcpServers } from "../src/mcp/server.js";
 import { runMcpStdio } from "../src/mcp/stdio.js";
 import { isOwnToolCall } from "../src/mcp/tools.js";
+import { SessionStore } from "../src/session/store.js";
 import { newFakeSession, promptText, startTestBridge, TestClient, type TestBridge } from "./helpers.js";
 
 let tb: TestBridge | undefined;
@@ -772,6 +773,162 @@ it("reaches another folder's conversations only after a device confirms that fol
   expect(tb.bridge.manager.mcpSession(created.sessionId)!.cwd).toBe(fs.realpathSync.native(fresh));
   expect(JSON.parse((await callTool(source, "continue_conversation", { sessionId: created.sessionId, message: "echo hi" })).result.content[0].text))
     .toMatchObject({ sessionId: created.sessionId, state: "running" });
+});
+
+it("discovers no-project chats without guessing a cwd, then confirms only the selected chat's folder", async () => {
+  tb = await startTestBridge({ mcpHttp: true, mcp: { conversations: true } });
+  const c = await connect();
+  const project = await newFakeSession(c, tb.home);
+  tb.loaded.config.workspaces = [];
+  const source = (await newFakeSession(c, "", { projectless: true })).sessionId;
+  const target = await newFakeSession(c, "", { projectless: true });
+  const other = await newFakeSession(c, "", { projectless: true });
+  const { sessionId } = target;
+  await ask(c, sessionId, "title Deployment");
+  await ask(c, sessionId, "echo transcript only");
+  const invoke = async (name: string, args: object) => {
+    const start = c.text(source).length;
+    await ask(c, source, `mcp ${name} ${JSON.stringify(args)}`);
+    return c.text(source).slice(start);
+  };
+  const read = async (id: string, target: string) => (await callTool(id, "follow_conversation", { sessionId: target })).result;
+  const list = async () => JSON.parse((await callTool(source, "list_conversations", {})).result.content[0].text);
+  const tools = (await rpc(source, "tools/list")).result.tools;
+  expect(tools.find((t: any) => t.name === "list_conversations").inputSchema.properties.projectless).toMatchObject({ type: "boolean" });
+  expect((await list()).conversations).toEqual([]);
+  for (const args of [{ projectless: "true" }, { projectless: true, cwd: tb.home }, { projectless: true }]) {
+    expect((await callTool(source, "list_conversations", args)).result.isError).toBe(true);
+  }
+
+  let approve = false;
+  c.permissionAnswer = () => ({ outcome: { outcome: "selected", optionId: approve ? "confirm" : "reject" } });
+  expect(await invoke("list_conversations", { projectless: true })).toContain("did not confirm");
+  expect(c.text(source)).not.toContain(sessionId);
+  approve = true;
+  const catalog = await invoke("list_conversations", { projectless: true });
+  expect(catalog).not.toContain("transcript only");
+  expect(catalog).not.toContain(project.sessionId);
+  expect(catalog).not.toContain("cwd");
+  const page = JSON.parse(catalog.slice("tool-ok: ".length));
+  expect(page.conversations).toHaveLength(2);
+  expect(page.conversations).toContainEqual(expect.objectContaining({ sessionId, title: "Deployment" }));
+  expect(page.conversations).toContainEqual(expect.objectContaining({ sessionId: other.sessionId }));
+  // Seeing a title isn't permission to read, send, or change settings.
+  expect((await read(source, sessionId)).isError).toBe(true);
+  expect((await callTool(source, "continue_conversation", { sessionId, message: "echo not allowed" })).result.isError).toBe(true);
+  expect((await callTool(source, "get_conversation_settings", { sessionId })).result.isError).toBe(true);
+  approve = false;
+  expect(await invoke("follow_conversation", { sessionId })).toContain("did not confirm");
+  expect((await read(source, sessionId)).isError).toBe(true);
+  approve = true;
+  expect(await invoke("follow_conversation", { sessionId })).toContain("transcript only");
+  expect(c.events(source, "permission_request").at(-1).event.toolCall.content[0].content.text).toContain(sessionId);
+  expect((await read(source, sessionId)).isError).toBeUndefined();
+  expect((await read(source, other.sessionId)).isError).toBe(true);
+  expect((await read(other.sessionId, sessionId)).isError).toBe(true);
+  expect((await list()).conversations).toEqual([]);
+  expect((await callTool(source, "continue_conversation", { sessionId, message: "echo more" })).result.isError).toBeUndefined();
+  await c.waitFor(() => c.text(sessionId).includes("more"));
+});
+
+it("limits no-project discovery to one approved turn and pages only eligible, managed local chats", async () => {
+  tb = await startTestBridge({ mcpHttp: true, mcp: { conversations: true } });
+  const c = await connect();
+  const source = (await newFakeSession(c, tb.home, { autoAccept: "all" })).sessionId;
+  const store = new SessionStore(tb.loaded.dataDir);
+  const saved = store.readMeta(source)!;
+  const ids = Array.from({ length: 51 }, (_, i) => `fake:local-${i}`);
+  for (const id of ids) {
+    store.writeMeta({ ...saved, id, backendId: id.slice(5), projectless: true, cwd: store.createChatDirectory() });
+  }
+  const privateDir = store.createChatDirectory();
+  for (const overrides of [{ peerOwner: "other-bridge/source" }, { connection: "desktop" as const }, { projectless: false },
+    { origin: "native" as const }, { agentId: "unknown" }, { cwd: tb.home }, { cwd: path.join(path.dirname(privateDir), randomUUID()) }]) {
+    const backendId = randomUUID();
+    store.writeMeta({ ...saved, id: `fake:${backendId}`, backendId, projectless: true, cwd: privateDir, ...overrides });
+  }
+  const turn = ask(c, source, "slow 500");
+  await c.waitFor(() => c.text(source).length > 0);
+  try {
+    const page = async (offset: number) => JSON.parse((await callTool(source, "list_conversations", { projectless: true, offset })).result.content[0].text);
+    const first = await page(0), last = await page(first.nextOffset);
+    expect(first).toMatchObject({ projectless: true, nextOffset: 50 });
+    expect(last.nextOffset).toBeNull();
+    expect([...first.conversations, ...last.conversations].map(t => t.sessionId).sort()).toEqual(ids.sort());
+    await c.waitFor(() => c.events(source, "permission_request").length > 0);
+    expect(c.events(source, "permission_request")).toHaveLength(1);
+    expect((await callTool(source, "list_conversations", { cwd: privateDir })).result.isError).toBe(true);
+  } finally {
+    await c.notify("session/cancel", { sessionId: source });
+    await turn;
+  }
+  expect((await callTool(source, "list_conversations", { projectless: true })).result.isError).toBe(true);
+  await ask(c, source, 'mcp list_conversations {"projectless":true}');
+  expect(c.events(source, "permission_request")).toHaveLength(2);
+});
+
+it("handles a known no-project ID or a flattened chat path without opening the bridge data directory", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "codeaw-projectless-"));
+  scratch.push(workspace);
+  tb = await startTestBridge({ home: path.join(workspace, ".codeaw"), mcpHttp: true, mcp: { conversations: true } });
+  tb.loaded.config.workspaces = [workspace];
+  const c = await connect();
+  const source = (await newFakeSession(c, tb.home, { autoAccept: "all" })).sessionId;
+  const a = await newFakeSession(c, "", { projectless: true });
+  const b = await newFakeSession(c, "", { projectless: true });
+  const cwd = b._meta.codeaw.cwd;
+  const flattened = path.join(workspace, ".codeaw-data", "chats", path.basename(cwd));
+  const regular = await newFakeSession(c, cwd);
+  await ask(c, a.sessionId, "echo found by ID");
+  await ask(c, source, `mcp follow_conversation ${JSON.stringify({ sessionId: a.sessionId })}`);
+  expect(c.text(source)).toContain("found by ID");
+  await ask(c, source, `mcp list_conversations ${JSON.stringify({ cwd: flattened })}`);
+  const result = JSON.parse(c.text(source).split("tool-ok: ").at(-1)!);
+  expect(result).toMatchObject({ cwd, conversations: [{ sessionId: b.sessionId }] });
+  expect(c.events(source, "permission_request")).toHaveLength(2);
+  expect(c.permissionSignals).toHaveLength(0);
+  expect((await callTool(source, "list_conversations", { cwd })).result.isError).toBeUndefined();
+  expect((await callTool(source, "follow_conversation", { sessionId: b.sessionId })).result.isError).toBeUndefined();
+  // A managed directory grant is never a normal project workspace grant.
+  expect((await callTool(source, "follow_conversation", { sessionId: regular.sessionId })).result.isError).toBe(true);
+  expect((await callTool(source, "create_conversation", { cwd })).result.isError).toBe(true);
+  const unowned = path.join(path.dirname(cwd), randomUUID());
+  fs.mkdirSync(unowned);
+  for (const dir of [tb.loaded.dataDir, path.dirname(cwd), unowned, path.join(tb.home, "wrong", "chats", path.basename(cwd))]) {
+    const start = c.text(source).length;
+    await ask(c, source, `mcp list_conversations ${JSON.stringify({ cwd: dir })}`);
+    expect(c.text(source).slice(start)).toMatch(/^tool-error:/);
+  }
+  expect(c.events(source, "permission_request")).toHaveLength(2);
+  // A real project at that spelling must never be redirected, even with a matching UUID.
+  fs.mkdirSync(flattened, { recursive: true });
+  const real = await newFakeSession(c, flattened);
+  await ask(c, source, `mcp list_conversations ${JSON.stringify({ cwd: flattened })}`);
+  expect(JSON.parse(c.text(source).split("tool-ok: ").at(-1)!)).toMatchObject({
+    cwd: fs.realpathSync.native(flattened), conversations: [{ sessionId: real.sessionId }],
+  });
+  // Even a previously granted chat must not follow a replacement junction.
+  expect(path.dirname(cwd)).toBe(path.join(tb.loaded.dataDir, "chats"));
+  fs.rmdirSync(cwd);
+  fs.symlinkSync(unowned, cwd, "junction");
+  expect((await callTool(source, "follow_conversation", { sessionId: b.sessionId })).result.isError).toBe(true);
+});
+
+it("does not save a no-project grant when the selected chat disappears during confirmation", async () => {
+  tb = await startTestBridge({ mcpHttp: true, mcp: { conversations: true } });
+  const c = await connect();
+  const source = (await newFakeSession(c, "", { projectless: true })).sessionId;
+  const { sessionId } = await newFakeSession(c, "", { projectless: true });
+  const sibling = JSON.parse((await callTool(sessionId, "create_conversation", {})).result.content[0].text);
+  let confirm!: () => void;
+  c.permissionAnswer = () => new Promise(resolve => { confirm = () => resolve({ outcome: { outcome: "selected", optionId: "confirm" } }); });
+  const pending = ask(c, source, `mcp follow_conversation ${JSON.stringify({ sessionId })}`);
+  await c.waitFor(() => !!confirm);
+  await c.request("session/delete", { sessionId });
+  confirm();
+  await pending;
+  expect(c.text(source)).toContain("target chat changed");
+  expect((await callTool(source, "follow_conversation", { sessionId: sibling.sessionId })).result.isError).toBe(true);
 });
 
 it("pages transcript text without dropping Unicode at the response boundary", () => {

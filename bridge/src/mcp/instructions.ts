@@ -24,6 +24,7 @@ export function mcpInstructions(hostName: string, extra?: string, conversations 
   ];
   if (conversations) lines.push(
     "- list_conversations: find configured ACP agents and other Codeaw conversations in this working directory, or in another folder passed as cwd.",
+    "  For local no-project chats use projectless: true without cwd, then follow_conversation with the exact sessionId. If you know the ID, follow directly. Do not guess paths from agent history.",
     "- create_conversation: open an empty conversation on the same agent or a selected ACP agent, here or in another folder passed as cwd.",
     "- continue_conversation: send the user's requested task to an idle conversation. This can consume quota and run tools.",
     "- steer_conversation: insert a requested correction into a running turn without queueing. Check canSteer and pass activePromptId from follow_conversation as promptId.",

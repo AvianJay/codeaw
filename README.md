@@ -185,11 +185,13 @@ mcp:
 
 `list_conversations` 和 `create_conversation` 可用 `cwd` 指定另一個資料夾（絕對路徑，必須已存在，且是手機本來就能開的資料夾：`workspaces`、已知對話的工作目錄，或已開啟 `filesystem.allowAllPaths`）。每個對話第一次碰到新資料夾時，Codeaw 會在原對話確認一次。確認後，這個對話就能列出、查看、建立並傳訊息給該資料夾的對話，其他對話不受影響。
 
+**找無專案聊天**：每個獨立的無專案聊天都有自己的工作目錄，不必從 Claude 歷史紀錄猜路徑。用 `list_conversations` 傳入 `{"projectless":true}`（不帶 `cwd` 或 `bridgeId`），確認後可在本回合分頁查看本機無專案聊天的標題、識別碼、Agent 和狀態，不會授權讀取內容。選好後用 `follow_conversation` 傳入完整 `sessionId`；已知 ID 可略過列表。首次存取時另行確認該聊天的工作目錄。授權涵蓋共用同一目錄的分支，不含其他目錄，也不能把該目錄當成專案建立新對話。
+
 原 ACP 對話的 **Bridge 自動接受** 設為或繼承「全部接受」時，Bridge 會自動確認新資料夾與對話設定變更，並在原對話留下紀錄。這不會放寬工作目錄限制、代答表單或自動授予委派審批權。
 
 | 工具 | 用途 |
 |---|---|
-| `list_conversations` | 查詢可用的 ACP agent 和同工作目錄（或 `cwd` 指定資料夾）的其他對話 |
+| `list_conversations` | 查詢可用的 ACP agent 和同工作目錄（或 `cwd` 指定資料夾）的其他對話；`projectless: true` 查詢本機無專案對話 |
 | `create_conversation` | 在指定 agent 開一個空對話；未指定時沿用目前 agent。可用 `cwd` 開在另一個資料夾 |
 | `continue_conversation` | 對另一個空閒的對話送出一則訊息；在原對話放可點開的入口 |
 | `steer_conversation` | 把補充訊息插入另一個進行中的回合，不排隊、不另開回合 |

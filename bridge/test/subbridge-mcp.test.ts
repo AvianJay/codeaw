@@ -203,6 +203,9 @@ it("discovers eligible agents, confirms remote writes and limits settings, owner
   expect(main.bridge.manager.mcp!.toolNames).toContain("cancel_conversation");
   expect(main.bridge.manager.mcp!.instructions).toContain("mutationId");
   expect((await invoke("list_conversations", {})).bridges).toMatchObject([{ bridgeId, online: true }]);
+  const local = await newFakeSession(phone, "", { projectless: true });
+  expect(await invoke("list_conversations", { projectless: true })).toMatchObject({ conversations: [{ sessionId: local.sessionId }] });
+  await expect(invoke("list_conversations", { bridgeId, projectless: true })).rejects.toThrow("projectless is local only");
   expect(await invoke("list_conversations", { bridgeId })).toMatchObject({ agents: [{ agentId: "fake" }], conversations: [] });
   phone.permissionAnswer = () => ({ outcome: { outcome: "selected", optionId: "reject" } });
   await expect(create()).rejects.toThrow("did not confirm");

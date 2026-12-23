@@ -25,7 +25,7 @@ export interface McpHost {
   showCard(sessionId: string, card: Card, share?: string[]): string;
   mcpPeer(source: string, bridgeId: string, cmd: PeerCommand): Promise<unknown>;
   mcpTerminal?(source: string, bridgeId: string, cmd: AgentTerminalCommand): Promise<unknown>;
-  mcpListConversations(source: string, offset: number, cwd?: string): Promise<unknown>;
+  mcpListConversations(source: string, offset: number, cwd?: string, projectless?: boolean): Promise<unknown>;
   mcpCreateConversation(source: string, agentId?: string, cwd?: string): Promise<unknown>;
   mcpContinueConversation(source: string, target: string, message: string, permissions: DelegatedPermissions): Promise<unknown>;
   mcpSteerConversation(source: string, target: string, message: string, promptId?: string): Promise<unknown>;

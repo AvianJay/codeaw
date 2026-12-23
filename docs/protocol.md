@@ -974,7 +974,7 @@ sessions are not targets. Calls cannot specify an ACP executable, server
 address, credentials, or transport. No native history search is done.
 
 `list_conversations` and `create_conversation` take an optional absolute `cwd`.
-It must be an existing directory the devices may open (configured workspaces,
+For projects it must be an existing directory the devices may open (configured workspaces,
 a known session cwd, or any path with `filesystem.allowAllPaths`) and outside
 the bridge's data directory. The first time a chat names a folder other than
 its own, the bridge requires confirmation in the source chat (so the source
@@ -984,9 +984,27 @@ folder is then saved in that chat's `conversationDirs` (the 16 most recent),
 and its conversations become eligible targets for that chat only. A chat
 created in another folder is a project chat there, never projectless.
 
+**Local no-project chats.** The default listing is still folder-scoped, even
+in a no-project chat. `list_conversations` with `projectless: true` instead
+of `cwd` or `bridgeId` requests confirmation to list local managed no-project
+chat summaries for the current turn. Reuse the flag with `offset` for each
+page. The result has `projectless: true` instead of a single `cwd`. Listing
+does not grant access to the conversations. Pass an exact `sessionId` to
+`follow_conversation` (even without listing first) to request the usual
+per-source folder grant for that chat and its same-directory branches.
+Both confirmations use the source chat's folder confirmation policy.
+
+`list_conversations` also accepts a specific managed chat directory for this
+folder grant. It must match a live or saved, eligible bridge-created chat
+under `<dataDir>/chats/<uuid>`; neither the data root nor an arbitrary UUID
+directory is eligible. The bridge can recognize a missing flattened path
+such as `.codeaw-data/chats/<uuid>` in a list request only. Do not derive
+paths from native agent history. No grant allows creating a project in
+another chat's private directory. Remote ownership and scope are unchanged.
+
 | tool | arguments | result |
 |---|---|---|
-| `list_conversations` | `offset?`, `cwd?` | Configured eligible ACP agents, the listed `cwd`, and a page of up to 50 conversations in that folder (default: the source chat's); reuse `nextOffset` when non-null |
+| `list_conversations` | `offset?`, `cwd?`, `projectless?` | Configured eligible ACP agents and up to 50 conversations in `cwd` (default: the source chat's) or local no-project summaries; reuse `nextOffset` when non-null |
 | `create_conversation` | `agentId?`, `cwd?` | Creates an empty chat (`agentId` defaults to the source agent, `cwd` to the source chat's) and returns its `sessionId` and `cwd` |
 | `continue_conversation` | `sessionId`, `message`, `permissions?` | Starts a turn in an idle chat and returns `promptId` and a cursor positioned after the sent prompt; run completion is asynchronous |
 | `steer_conversation` | `sessionId`, `message`, `promptId?` | Inserts text into a running turn. Pass `activePromptId` as `promptId` to reject a turn change. Returns `steered: true`, the new input's `promptId`, original `turnPromptId` and `runId`, `state` and `cursor` on acknowledgement. |

@@ -91,6 +91,36 @@ it("keeps no-project uploads, metadata, activity and conversation history throug
   expect((await next.request("session/resume", { sessionId: s.sessionId, cwd: "", mcpServers: [] }))._meta.codeaw).toMatchObject({ cwd, projectless: true });
 });
 
+it("confirms a saved no-project chat by ID without workspaces or native discovery, and reuses the grant after restart", async () => {
+  const options = { mcpHttp: true, mcp: { conversations: true }, keepHome: true };
+  bridge = await startTestBridge(options);
+  retainedHome = bridge.home;
+  bridge.loaded.config.workspaces = [];
+  const c = await connect();
+  const source = (await newFakeSession(c, "", { projectless: true, autoAccept: "all" })).sessionId;
+  const target = await newFakeSession(c, "", { projectless: true });
+  await c.request("session/prompt", promptText(target.sessionId, "echo from disk"));
+  c.close();
+  await bridge.stop();
+
+  bridge = await startTestBridge({ ...options, home: retainedHome });
+  bridge.loaded.config.workspaces = [];
+  const next = await connect();
+  await next.request("session/resume", { sessionId: source, cwd: "", mcpServers: [] });
+  expect(bridge.bridge.manager.knownCwds()).not.toContain(target._meta.codeaw.cwd);
+  await next.request("session/prompt", promptText(source, `mcp follow_conversation ${JSON.stringify({ sessionId: target.sessionId })}`));
+  expect(next.text(source)).toContain("from disk");
+  expect(next.events(source, "permission_request")).toHaveLength(1);
+  next.close();
+  await bridge.stop();
+
+  bridge = await startTestBridge({ ...options, home: retainedHome });
+  bridge.loaded.config.workspaces = [];
+  const result = await bridge.bridge.manager.mcpFollowConversation(source, target.sessionId);
+  expect(result.chunks.map(c => c.text).join("")).toContain("from disk");
+  expect(bridge.bridge.registry.get("fake").running).toBe(false);
+});
+
 it("cleans empty allocations after agent creation failure but preserves any files written by the agent", async () => {
   bridge = await startTestBridge();
   const c = await connect();
