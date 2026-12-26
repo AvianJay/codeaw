@@ -12,17 +12,13 @@ String formatTurnElapsed(Duration elapsed) {
 }
 
 class TurnSpeed extends StatelessWidget {
-  const TurnSpeed({super.key, required this.turn, required this.now});
-  final TurnSummaryItem? turn;
-  final DateTime now;
+  const TurnSpeed({super.key, required this.speed});
+  final double speed;
 
   @override
   Widget build(BuildContext context) {
-    // Nothing to estimate from until the turn has written something.
-    final speed = turn?.tokensPerSecondAt(now);
-    if (speed == null) return const SizedBox.shrink();
     return Tooltip(
-      message: '估算平均輸出速度：含思考文字，耗時包含工具執行與等待。',
+      message: '估算平均生成速度：只計算思考與回覆文字連續輸出的時間，不含工具執行與等待。',
       child: Text(
         '≈${speed.toStringAsFixed(1)} TPS',
         style: TextStyle(
@@ -75,8 +71,7 @@ class TurnSummaryView extends StatelessWidget {
                 runSpacing: 4,
                 crossAxisAlignment: WrapCrossAlignment.center,
                 children: [
-                  if (turn.tokensPerSecondAt(now) != null)
-                    TurnSpeed(turn: turn, now: now),
+                  if (turn.tokensPerSecondAt(now) case final speed?) TurnSpeed(speed: speed),
                   Text(
                     '耗時 ${formatTurnElapsed(turn.elapsedAt(now))}',
                     style: TextStyle(

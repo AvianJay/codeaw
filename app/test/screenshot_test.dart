@@ -514,10 +514,12 @@ void main() {
     final h = _Harness();
     final start = DateTime.utc(2026, 10, 2, 12);
     final timelines = List.generate(4, (_) => Timeline()..setTurnState('running', startedAt: start.millisecondsSinceEpoch));
-    timelines[1].apply('session/update', {
-      'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': '回覆'}},
-      '_meta': {'codeaw': {'t': start.add(const Duration(seconds: 1)).millisecondsSinceEpoch}},
-    });
+    for (final (offset, text) in [(82000, '正在'), (82500, '整理測試結果與建議')]) {
+      timelines[1].apply('session/update', {
+        'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': text}},
+        '_meta': {'codeaw': {'t': start.millisecondsSinceEpoch + offset}},
+      });
+    }
     timelines[2].apply('session/update', {
       'update': {'sessionUpdate': 'tool_call', 'toolCallId': 'test', 'kind': 'execute', 'status': 'in_progress', 'title': 'flutter test test/working_indicator_test.dart'},
       '_meta': {'codeaw': {'t': start.add(const Duration(seconds: 1)).millisecondsSinceEpoch}},
@@ -533,6 +535,7 @@ void main() {
     );
     await _shoot(tester, page(Brightness.light), 'working');
     expect(find.text('回覆中…'), findsOneWidget);
+    expect(find.text('≈18.0 TPS'), findsOneWidget);
     expect(find.text('執行指令中…'), findsOneWidget);
     await _shoot(tester, page(Brightness.dark), 'working_dark');
     await tester.pumpWidget(const SizedBox());
@@ -550,7 +553,8 @@ void main() {
       'event': e,
       '_meta': {'codeaw': {'t': start.add(Duration(seconds: seconds)).millisecondsSinceEpoch}},
     });
-    void message(String mid, String text, {bool user = false, String? promptId}) => c.timeline.apply('session/update', {
+    void message(String mid, String text, {bool user = false, String? promptId, int? atMs}) => c.timeline.apply('session/update', {
+      if (atMs != null) '_meta': {'codeaw': {'t': start.millisecondsSinceEpoch + atMs}},
       'update': {
         'sessionUpdate': user ? 'user_message_chunk' : 'agent_message_chunk',
         'content': {'type': 'text', 'text': text},
@@ -562,13 +566,16 @@ void main() {
       final seconds = i * 100;
       message('u-$promptId', i == 0 ? '思考中右邊放 TPS，每回合結束也顯示耗時和複製按鈕。' : '重新開啟對話後還會保留嗎？', user: true, promptId: promptId);
       event({'type': 'state', 'state': 'running', 'turnStartedAt': start.add(Duration(seconds: seconds)).millisecondsSinceEpoch, 'turnPromptId': promptId}, seconds);
-      message('m$i', i == 0 ? '已加入回合統計與操作列。\n\n- 狀態右側顯示估算 **TPS**\n- 回合底部保留 **耗時**\n- 可複製完整回覆、重新使用提示' : '會，回合統計會隨歷史一起載入，複製也包含該回合的完整回覆。');
+      final reply = i == 0 ? '已加入回合統計與操作列。\n\n- 狀態右側顯示估算 **TPS**\n- 回合底部保留 **耗時**\n- 可複製完整回覆、重新使用提示' : '會，回合統計會隨歷史一起載入，複製也包含該回合的完整回覆。';
+      message('m$i', reply.substring(0, 1), atMs: seconds * 1000 + 4000);
+      message('m$i', reply.substring(1), atMs: seconds * 1000 + 5500);
       event({'type': 'state', 'state': 'idle', 'stopReason': 'end_turn'}, seconds + (i == 0 ? 83 : 8));
     }
     c.timeline.title = '回合統計與操作';
     c.timeline.flush();
     await _shoot(tester, h.wrap(ChatPage(sessionId: c.sessionId, cwd: c.cwd)), 'turn_summary');
     expect(find.byTooltip('複製回覆'), findsNWidgets(2));
+    expect(find.textContaining(RegExp(r'^≈\d+\.\d TPS$')), findsNWidgets(2));
     await _shoot(tester, h.wrap(ChatPage(sessionId: c.sessionId, cwd: c.cwd), brightness: Brightness.dark), 'turn_summary_dark');
     await tester.pumpWidget(const SizedBox());
     // A bridge that can branch a chat: every sent message gets its edit button.

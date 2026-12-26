@@ -1,5 +1,6 @@
 import type { LogEntry, UpdateEntry } from "./types.js";
 import { codeawMeta, isChunk, noticeKey } from "./types.js";
+import { pauseGeneration, recordGeneration, type GenerationCheckpoint } from "./generation.js";
 import { parentToolCallId } from "./subagent.js";
 import { emptyToolCall, mergeToolCall, toolCallToUpdate, type ToolCallState } from "./toolcall.js";
 
@@ -25,7 +26,7 @@ export interface CompactGroup {
  *   placed where the message first appeared
  * - a tool call and all its updates become one `tool_call` at its first position
  * - snapshot updates keep only their last occurrence; `session_info_update`s merge into one
- * - `state` events keep turn boundaries and the last state, so clients retain turn footers
+ * - `state` events keep turn boundaries and generation timing before text chunks are merged
  * - a `notice` repeating an earlier one is dropped; older logs hold one copy per resume
  * Output entries keep the highest `seq` they absorbed, so seqs are not monotonic.
  */
@@ -48,15 +49,34 @@ export function compactGroups(entries: LogEntry[]): CompactGroup[] {
   const notices = new Set<string>();
   let inTurn = false;
   let turnStartedAt: number | undefined;
+  let waiting = false;
+  let generation: GenerationCheckpoint | undefined;
 
   entries.forEach((e, i) => {
+    // Even a cosmetic update can become the highest seq on a folded tool.
+    const sample = generation && e.seq > generation.throughSeq ? generation : undefined;
+    if (sample) sample.throughSeq = e.seq;
     if (e.kind === "event") {
       if (e.event.type === "state") {
         const active = e.event.state !== "idle";
         const start = active && (!inTurn || (e.event.turnStartedAt !== undefined && e.event.turnStartedAt !== turnStartedAt));
         const end = !active && (e.event.stopReason || e.event.completedTurn);
         inTurn = active;
-        if (active) turnStartedAt = e.event.turnStartedAt;
+        if (start) {
+          turnStartedAt = e.event.turnStartedAt ?? e.t;
+          generation = { throughSeq: e.seq, durationMs: 0, tokenQuarters: 0 };
+        }
+        waiting = e.event.state === "requires_action";
+        if (e.event.generation) generation = { ...e.event.generation };
+        if (generation) {
+          if (waiting || !active) pauseGeneration(generation);
+          // An active turn's last state can precede its last chunk. The checkpoint
+          // keeps accumulating until the end of the log, including on tail pages.
+          if (end || (active && i === lastState)) {
+            e = { ...e, event: { ...e.event, generation } };
+          }
+          if (!active) generation = undefined;
+        }
         if (i !== lastState && !start && !end) return;
       }
       slots.push({ kind: "entry", entry: e });
@@ -65,7 +85,13 @@ export function compactGroups(entries: LogEntry[]): CompactGroup[] {
     const u = e.update as any;
     if (isChunk(e.update)) {
       const mid = codeawMeta(u).mid ?? `seq${e.seq}`;
-      const key = JSON.stringify([u.sessionUpdate, parentToolCallId(u), mid]);
+      const parent = parentToolCallId(u);
+      if (sample && !parent && u.sessionUpdate !== "user_message_chunk" &&
+          u.content?.type === "text" && typeof u.content.text === "string" && u.content.text) {
+        if (waiting || (turnStartedAt !== undefined && e.t < turnStartedAt)) pauseGeneration(sample);
+        else recordGeneration(sample, u.content.text, e.t);
+      }
+      const key = JSON.stringify([u.sessionUpdate, parent, mid]);
       let slot = messages.get(key);
       if (!slot) {
         slot = { kind: "message", seq: e.seq, t: e.t, at: e.seq, first: u, parts: [] };
@@ -106,7 +132,12 @@ export function compactGroups(entries: LogEntry[]): CompactGroup[] {
       if (typeof response?.status === "string" || response?.isAsync === true || typeof u.rawOutput?.status === "string") {
         slot.lifecycleSeq = codeawMeta(u).toolLifecycleSeq ?? e.seq;
       }
+      const priorStatus = slot.state.status;
       slot.state = mergeToolCall(slot.state, u);
+      if (sample && (u.sessionUpdate === "tool_call" || priorStatus !== slot.state.status) &&
+          !parentToolCallId({ _meta: slot.state.meta })) {
+        pauseGeneration(sample);
+      }
       return;
     }
     if (u.sessionUpdate === "session_info_update") {

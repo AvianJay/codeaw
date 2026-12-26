@@ -136,7 +136,7 @@ class _WorkingIndicatorState extends State<WorkingIndicator> {
                                 runSpacing: 4,
                                 crossAxisAlignment: WrapCrossAlignment.center,
                                 children: [
-                                  if (turn?.tokensPerSecondAt(now) != null) TurnSpeed(turn: turn, now: now),
+                                  if (turn?.tokensPerSecondAt(now) case final speed?) TurnSpeed(speed: speed),
                                   Text(
                                     elapsed,
                                     semanticsLabel: '已處理 $elapsed',

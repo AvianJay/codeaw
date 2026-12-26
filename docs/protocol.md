@@ -461,7 +461,7 @@ Every session has an append-only log. Each entry has a per-session `seq`
 
 | event `type` | fields | meaning |
 |---|---|---|
-| `state` | `state`, `stopReason?`, `queued`, `turnStartedAt?`, `turnPromptId?`, `runId?`, `completedTurn?` | `running` / `requires_action` / `idle`; active turn fields are omitted when idle; `completedTurn` carries `{ promptId, startedAt, endedAt }` in Unix milliseconds |
+| `state` | `state`, `stopReason?`, `queued`, `turnStartedAt?`, `turnPromptId?`, `runId?`, `completedTurn?`, `generation?` | `running` / `requires_action` / `idle`; active turn fields are omitted when idle; `completedTurn` carries `{ promptId, startedAt, endedAt }` in Unix milliseconds; `generation` is a compact replay checkpoint |
 | `permission_request` | `requestId`, `toolCall`, `options` | an agent asked for permission |
 | `permission_resolved` | `requestId`, `outcome`, `optionName?`, `by?` | answered (by device name) or cancelled |
 | `elicitation_request` | `requestId`, `request` | an agent asked for structured input |
@@ -485,12 +485,23 @@ snapshots and activity notifications, and end if the agent process exits.
 Notification `_meta.codeaw.t` is the log entry's Unix time in milliseconds.
 
 Full replay retains each turn's first active state and completed idle state so clients
-can reconstruct per-turn output, elapsed time and action footers. The app labels TPS
-with `≈`: it estimates tokens from streamed thought/response text (one per CJK or
-full-width character, roughly one per four other characters) and divides by total
-turn duration, including tool execution and permission waits. Context usage is not
-an output token count. Before any text arrives, the speed is shown as `— TPS`.
-Replays preserve it, allowing clients to distinguish current activity from old turns.
+can reconstruct per-turn output, elapsed time and action footers. Elapsed time covers
+the whole turn. Estimated generation speed (`≈ TPS`) uses only intervals between
+nonempty, top-level thought and response text batches at `_meta.codeaw.t`. A tool
+call or status change, `requires_action`, or a gap over 2,000 ms starts a new burst.
+The first batch in each burst establishes the baseline: neither its text nor the
+wait for it counts. Chunks at the same millisecond form one batch. Subsequent text
+counts as one token per CJK/full-width character and one quarter per other character.
+The app divides the measured tokens by the sum of the measured intervals and hides
+TPS below 100 ms of samples. Context usage is not an output token count.
+
+Before merging chunks, the bridge records `generation` on each completed idle
+state and on the last active state of an unfinished turn. It contains
+`{ throughSeq, durationMs, tokenQuarters, lastTextAt?, timedBatch? }` for the
+entire turn, including any earlier pages. Only updates after `throughSeq` extend
+the measurement. `lastTextAt` and `timedBatch` let live and delta streams resume
+an open burst, including another chunk at the same timestamp. This checkpoint is
+optional and does not change the durable log or live event format.
 
 Subagent activity uses ordinary ACP tool calls and attributed message chunks.
 The bridge advertises `_meta["subagent-transcript"]: true` to receive Claude's

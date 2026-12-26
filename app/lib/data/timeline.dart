@@ -281,6 +281,69 @@ class CardItem extends TimelineItem {
   bool get inline => kind != 'replies';
 }
 
+/// Only a pair of text arrivals tells us how much output took how long.
+/// Keep this in sync with the bridge's compact replay in session/generation.ts.
+class _Generation {
+  static const _maxGapMs = 2000;
+  static const _minSampleMs = 100;
+
+  _Generation([Map? data])
+      : _durationMs = (data?['durationMs'] as num?)?.toInt() ?? 0,
+        _tokenQuarters = (data?['tokenQuarters'] as num?)?.toInt() ?? 0,
+        _lastTextAt = (data?['lastTextAt'] as num?)?.toInt(),
+        _timedBatch = data?['timedBatch'] == true,
+        _throughSeq = (data?['throughSeq'] as num?)?.toInt();
+
+  int _durationMs;
+  int _tokenQuarters;
+  int? _lastTextAt;
+  bool _timedBatch;
+  // A compact replay checkpoint already includes the folded updates that follow it.
+  final int? _throughSeq;
+
+  // Don't extrapolate a speed from a single packet or a few milliseconds of jitter.
+  bool get ready => _durationMs >= _minSampleMs && _tokenQuarters > 0;
+  double? get speed => ready ? (_tokenQuarters / 4) * 1000 / _durationMs : null;
+
+  void pause([int? seq]) {
+    if (seq != null && _throughSeq != null && seq <= _throughSeq) return;
+    _lastTextAt = null;
+    _timedBatch = false;
+  }
+
+  void record(int quarters, int? at, int seq) {
+    if (_throughSeq != null && seq <= _throughSeq) return;
+    if (at == null) return pause();
+    final previous = _lastTextAt;
+    if (previous != null && at < previous) return;
+    _lastTextAt = at;
+    // The first batch after a pause has no observable generation time.
+    if (previous == null || at - previous > _maxGapMs) {
+      _timedBatch = false;
+      return;
+    }
+    if (at > previous) _timedBatch = true;
+    if (!_timedBatch) return;
+    _durationMs += at - previous;
+    _tokenQuarters += quarters;
+  }
+
+  Map<String, dynamic> toSnapshot() => {
+    'durationMs': _durationMs,
+    'tokenQuarters': _tokenQuarters,
+    'lastTextAt': ?_lastTextAt,
+    if (_timedBatch) 'timedBatch': true,
+    'throughSeq': ?_throughSeq,
+  };
+
+  void prepend(_Generation older) {
+    // Checkpoints describe the entire turn, even when its prompt is on another page.
+    if (_throughSeq != null) return;
+    _durationMs += older._durationMs;
+    _tokenQuarters += older._tokenQuarters;
+  }
+}
+
 /// One turn's output and wall time, retained after completion and during replay.
 class TurnSummaryItem extends TimelineItem {
   TurnSummaryItem(super.key, {required this.startedAt, this.prompt});
@@ -292,6 +355,7 @@ class TurnSummaryItem extends TimelineItem {
   final steeredPrompts = <MessageItem>[];
   int _narrowCharacters = 0;
   int _wideCharacters = 0;
+  _Generation _generation = _Generation();
 
   String get responseText => messages.where((m) => m.role == MessageRole.agent).map((m) => m.text).where((s) => s.isNotEmpty).join('\n\n');
   String get thoughtText => messages.where((m) => m.role == MessageRole.thought).map((m) => m.text).where((s) => s.isNotEmpty).join('\n\n');
@@ -317,7 +381,9 @@ class TurnSummaryItem extends TimelineItem {
   // other characters as one quarter. Chunk boundaries do not affect the count.
   int get estimatedTokens => _wideCharacters + (_narrowCharacters / 4).ceil();
 
-  void recordText(String text) {
+  void recordText(String text, {int? atMs, int seq = 0}) {
+    if (text.isEmpty) return;
+    var quarters = 0;
     for (final rune in text.runes) {
       if ((rune >= 0x2e80 && rune <= 0xa4cf) ||
           (rune >= 0xac00 && rune <= 0xd7af) ||
@@ -325,10 +391,13 @@ class TurnSummaryItem extends TimelineItem {
           (rune >= 0xfe10 && rune <= 0xffef) ||
           rune >= 0x1f000) {
         _wideCharacters++;
+        quarters += 4;
       } else {
         _narrowCharacters++;
+        quarters++;
       }
     }
+    _generation.record(quarters, atMs, seq);
   }
 
   Duration elapsedAt(DateTime now) {
@@ -336,10 +405,8 @@ class TurnSummaryItem extends TimelineItem {
     return elapsed.isNegative ? Duration.zero : elapsed;
   }
 
-  double? tokensPerSecondAt(DateTime now) {
-    final milliseconds = elapsedAt(now).inMilliseconds;
-    return milliseconds <= 0 || estimatedTokens == 0 ? null : estimatedTokens * 1000 / milliseconds;
-  }
+  // The wall clock can advance while nothing is being generated.
+  double? tokensPerSecondAt(DateTime _) => _generation.speed;
 }
 
 /// Reduces `session/update` + `_codeaw/event` messages into a conversation and the
@@ -589,6 +656,7 @@ class Timeline extends ChangeNotifier {
   /// The bridge's start time survives replay, permission waits and queued prompts.
   /// Older bridges fall back to the time the running state was first observed.
   void setTurnState(String value, {num? startedAt, DateTime? observedAt, String? promptId}) {
+    if (value != 'running') currentTurn?._generation.pause();
     state = value;
     if (running) {
       turnStartedAt = startedAt != null
@@ -740,6 +808,7 @@ class Timeline extends ChangeNotifier {
       'steered': t.steeredPrompts.map((m) => m.key).toList(),
       'narrow': t._narrowCharacters,
       'wide': t._wideCharacters,
+      'generation': t._generation.toSnapshot(),
     };
     return {
       'version': 1,
@@ -963,7 +1032,8 @@ class Timeline extends ChangeNotifier {
               (j['steered'] as List).map(message).whereType<MessageItem>(),
             )
             .._narrowCharacters = (j['narrow'] as num).toInt()
-            .._wideCharacters = (j['wide'] as num).toInt();
+            .._wideCharacters = (j['wide'] as num).toInt()
+            .._generation = _Generation(j['generation'] as Map?);
       timeline._byKey[t.key] = t;
     }
     final notices = <String>{};
@@ -999,7 +1069,9 @@ class Timeline extends ChangeNotifier {
       ..state = s['state'] as String? ?? 'idle'
       ..queued = (s['queued'] as num?)?.toInt() ?? 0
       ..turnStartedAt = time(s['turnStartedAt'])
-      ..currentTurn = timeline._byKey[s['currentTurn']] as TurnSummaryItem?
+      // Only completed turns live in _byKey; otherwise a resumed turn's first
+      // idle event looks like a duplicate and its footer is never added.
+      ..currentTurn = timeline._byKey.remove(s['currentTurn']) as TurnSummaryItem?
       .._activity = TurnActivity.values.byName(s['activity'] as String)
       .._activityAt = time(s['activityAt'])
       .._hierarchyDirty = true;
@@ -1088,7 +1160,9 @@ class Timeline extends ChangeNotifier {
         ..messages.addAll({...start.messages, ...end.messages})
         ..steeredPrompts.addAll({...start.steeredPrompts, ...end.steeredPrompts})
         .._narrowCharacters = start._narrowCharacters + end._narrowCharacters
-        .._wideCharacters = start._wideCharacters + end._wideCharacters;
+        .._wideCharacters = start._wideCharacters + end._wideCharacters
+        .._generation = _Generation(end._generation.toSnapshot());
+      joined._generation.prepend(start._generation);
       if (identical(currentTurn, end)) currentTurn = joined;
       final index = items.indexOf(end);
       if (index >= 0) {
@@ -1147,24 +1221,27 @@ class Timeline extends ChangeNotifier {
 
   /// Applies one message. Returns true if it was understood.
   bool apply(String method, Map<String, dynamic> params) {
-    final timestamp = (((params['_meta'] as Map?)?['codeaw'] as Map?)?['t'] as num?)?.toInt();
-    final at = timestamp == null ? DateTime.now() : DateTime.fromMillisecondsSinceEpoch(timestamp, isUtc: true);
+    final meta = (params['_meta'] as Map?)?['codeaw'] as Map?;
+    final timestamp = (meta?['t'] as num?)?.toInt();
+    final at = timestamp == null ? null : DateTime.fromMillisecondsSinceEpoch(timestamp, isUtc: true);
     if (method == 'session/update') {
       final u = params['update'];
-      final seq = (((params['_meta'] as Map?)?['codeaw'] as Map?)?['seq'] as num?)?.toInt();
+      final seq = (meta?['seq'] as num?)?.toInt();
       if (seq != null && seq > _revision) _revision = seq;
       if (u is Map<String, dynamic>) _applyUpdate(u, at, seq ?? ++_revision);
       return true;
     }
     if (method == '_codeaw/event') {
       final e = params['event'];
-      if (e is Map<String, dynamic>) _applyEvent(e, at);
+      if (e is Map<String, dynamic>) _applyEvent(e, at ?? DateTime.now());
       return true;
     }
     return false;
   }
 
-  void _applyUpdate(Map<String, dynamic> u, DateTime at, int revision) {
+  void _applyUpdate(Map<String, dynamic> u, DateTime? loggedAt, int revision) {
+    // Local time is fine for activity, never for timing a replayed text stream.
+    final at = loggedAt ?? DateTime.now();
     final type = u['sessionUpdate'];
     switch (type) {
       case 'user_message_chunk' || 'agent_message_chunk' || 'agent_thought_chunk':
@@ -1215,7 +1292,17 @@ class Timeline extends ChangeNotifier {
           if (turn != null) {
             if (role != MessageRole.user && parent == null) {
               if (!turn.messages.contains(item)) turn.messages.add(item);
-              if (content['type'] == 'text') turn.recordText(content['text'] as String? ?? '');
+              if (content['type'] == 'text') {
+                final hadSpeed = turn._generation.ready;
+                turn.recordText(
+                  content['text'] as String? ?? '',
+                  atMs: state == 'running' && !at.isBefore(turn.startedAt) ? loggedAt?.millisecondsSinceEpoch : null,
+                  seq: revision,
+                );
+                // Show the first estimate immediately. The indicator's timer
+                // refreshes it thereafter without rebuilding for every token.
+                if (!hadSpeed && turn._generation.ready) _snapshotChanged = true;
+              }
             } else if (item.steered && !turn.steeredPrompts.contains(item)) {
               turn.steeredPrompts.add(item);
             }
@@ -1237,6 +1324,11 @@ class Timeline extends ChangeNotifier {
         final wasSubagent = item.subagent != null;
         final priorStatus = item.status;
         item.merge(u);
+        // Loading old details or repeating a status isn't a new tool boundary.
+        if (revision > item.activityRevision && item.parentToolCallId == null &&
+            (type == 'tool_call' || priorStatus != item.status)) {
+          currentTurn?._generation.pause(revision);
+        }
         // A folded read can become visible again if the provider corrects its result.
         if (priorStatus != item.status || (item.status == 'completed' && (u['content'] != null || u['rawOutput'] != null))) {
           _structureChanged = true;
@@ -1313,6 +1405,9 @@ class Timeline extends ChangeNotifier {
           );
         }
         setTurnState('${e['state'] ?? 'idle'}', startedAt: e['turnStartedAt'] as num?, observedAt: at, promptId: e['turnPromptId'] as String?);
+        if (e['generation'] case final Map generation) {
+          (running ? currentTurn : turn)?._generation = _Generation(generation);
+        }
         queued = (e['queued'] as num?)?.toInt() ?? 0;
         final stop = e['stopReason'];
         if (state == 'idle' && stop is String && stop != 'end_turn') _add(StopItem('stop:$anonScope${_anon++}', stop));
@@ -1441,7 +1536,7 @@ class Timeline extends ChangeNotifier {
               ErrorItem e => {'error': e.message},
               StopItem s => {'stop': s.stopReason},
               CardItem c => {'k': c.key, 'card': c.card},
-              TurnSummaryItem t => {'k': t.key, 'response': t.responseText, 'tokens': t.estimatedTokens},
+              TurnSummaryItem t => {'k': t.key, 'response': t.responseText, 'tokens': t.estimatedTokens, 'tps': t._generation.speed},
               _ => {'k': i.key},
             },
         ],

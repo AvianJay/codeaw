@@ -50,7 +50,7 @@ void main() {
   });
 
   BridgeClient connect() {
-    final client = BridgeClient(HostConfig(name: 'test', urls: [info['url'] as String], token: info['token'] as String, deviceId: 'd', deviceName: 'flutter-test'))..start();
+    final client = BridgeClient(HostConfig(name: 'test', urls: [info['url'] as String], token: info['token'] as String, deviceId: info['deviceId'] as String, deviceName: 'flutter-test'))..start();
     cleanups.add(client.dispose);
     return client;
   }
@@ -105,8 +105,10 @@ void main() {
     expect(c.lastSeq, greaterThan(before));
     final slow = c.timeline.items.whereType<MessageItem>().where((m) => m.role == MessageRole.agent && m.text.startsWith('0 1 2')).single;
     expect(slow.text, List.generate(25, (i) => '$i ').join());
+    final streamed = c.timeline.items.whereType<TurnSummaryItem>().last;
+    expect(streamed.tokensPerSecondAt(DateTime.now()), greaterThan(0));
 
-    // A second device gets a compacted full replay that reduces to the same timeline.
+    // The second device gets a single folded reply but must show the same TPS.
     final other = connect();
     await other.connected.first.timeout(const Duration(seconds: 15));
     final hub2 = SessionHub(other);

@@ -10,7 +10,9 @@ The model chip offers the agent's model list and a “自訂模型名稱” acti
 
 Side gutters beside scrollable content also accept mouse-wheel scrolling while the content stays within its reading width.
 
-The working indicator shows estimated average TPS beside the current activity. Each completed turn keeps its estimated TPS, total elapsed time, and buttons to copy the full response, reuse the prompt in the composer, or copy the turn and thought text from the overflow menu. TPS includes visible thought/response text over the whole turn, including tools and waits; `≈` marks the text-based estimate. Reusing a prompt preserves any existing draft and lets you edit it before sending.
+The working indicator and completed turn footer show estimated average generation speed (`≈ TPS`) for visible thought and reply text. Only time between consecutive text batches counts. Waiting for the first batch, running tools, waiting for approval and pauses longer than two seconds do not lower the speed. A single batch has no measurable rate, so TPS stays hidden. The separate elapsed timer still covers the entire turn.
+
+The footer also lets you copy the full response, reuse the prompt in the composer, or copy the turn and thought text from the overflow menu. Reusing a prompt preserves any existing draft and lets you edit it before sending.
 
 For agents that accept images, Ctrl+V / Command+V in the message box pastes clipboard pictures as removable preview attachments. The image menu also offers “貼上剪貼簿圖片”. PNG, JPEG, WebP, and GIF are supported, along with Android keyboard image insertion. Ordinary text paste and undo keep their normal behavior. In browsers, use the keyboard shortcut if clipboard permission for the image-menu action is unavailable.
 
