@@ -153,9 +153,10 @@ configuration, workspace checks, or the executor's own worker limits.
   request is ambiguous, leave it to the user on the executing Bridge.
 - There is one delegation hop. Workers cannot redelegate. Each remote send
   reserves a child slot against the interactive root on the initiating Bridge,
-  including uncertain deliveries. The executor applies its own concurrent
-  worker, high-effort, time, model and tool budgets. These are per-Bridge
-  limits, not a distributed quota. The caller's `_codeaw/runs/get` records
+  including uncertain deliveries. The executor applies its own limits on
+  concurrent workers, high-effort workers, time and model calls. Tool calls
+  are counted but uncapped. These limits apply per Bridge, not across the
+  network. The caller's `_codeaw/runs/get` records
   `peerChildren` references. The executor's delegated run records qualified
   `peerSourceSessionId`, `parentRunId` and `rootRunId`. Databases and running
   processes are never copied.

@@ -8,6 +8,7 @@ import { RunLedger } from "../src/runtime/runs.js";
 import { openDatabase } from "../src/runtime/sqlite.js";
 import { extId, parseExtId } from "../src/session/identity.js";
 import { continuationBackoff, retryDelay } from "../src/session/quota.js";
+import { TurnControl } from "../src/session/turn-control.js";
 import { newFakeSession, promptText, startTestBridge, TestClient, type TestBridge } from "./helpers.js";
 
 const session = { id: "fake:opaque:1", agentId: "fake", backendId: "opaque:1" };
@@ -305,7 +306,7 @@ describe("bridge run recording", () => {
     expect(manager.runDetails({ ...original }).budget).toMatchObject({ models: 1 });
   });
 
-  it("holds an automatic continuation until the provider's own retry time, past the time limit", async () => {
+  it("holds an automatic continuation until the provider's own retry time", async () => {
     const { client, sessionId, manager } = await connect({ agentId: "claude-acp" });
     const limited = failPrompts(1, "API Error: Request rejected (429) · This request would exceed your account's rate limit. Please try again later. (retry after 1h58m34s)");
     await expect(client.request("session/prompt", promptText(sessionId, "echo work"))).rejects.toThrow();
@@ -456,8 +457,8 @@ describe("durable decisions and budgets", () => {
     expect(open(dir).get(id)).toMatchObject({ state: "interrupted", attempt: 2 });
   });
 
-  it("charges the same root across children, restarts and quota resumes", () => {
-    const dir = home(), ledger = new RunLedger(dir, { modelCalls: 2, toolCalls: 1 });
+  it("shares usage across children and quota resumes without restoring old tool or time limits", () => {
+    const dir = home(), ledger = new RunLedger(dir, { modelCalls: 2 });
     ledgers.push(ledger);
     const root = ledger.create(session, "root", "interactive")!;
     ledger.start(root, "root");
@@ -477,16 +478,24 @@ describe("durable decisions and budgets", () => {
     ledger.transition(root, "paused", "quota");
     const before = ledger.budget(root);
     ledger.close();
+    // A paused run from an older bridge still has both ceilings in its saved profile.
+    const db = openDatabase(dir);
+    const saved = JSON.parse(String(db.prepare("SELECT profile FROM budgets WHERE id=?").get(root)!.profile));
+    db.prepare("UPDATE budgets SET profile=?,deadline=? WHERE id=?").run(JSON.stringify({ ...saved, tools: 1, minutes: 30 }), Date.now() - 1, root);
+    db.close();
     const again = open(dir);
     again.start(root, "resume", "root");
-    expect(again.budget(root)).toEqual({ ...before, deadline: expect.any(Number) });
+    expect(again.budget(root)).toEqual({ ...before, deadline: 0 });
     expect(before).toMatchObject({ tokens: 15, usage: "partial", models: 2, tools: 1, children: 1 });
-    expect(() => again.consume(root, "tools")).toThrow(/exhausted/);
+    expect(again.budget(root)?.limits).not.toHaveProperty("tools");
+    expect(again.budget(root)?.limits).not.toHaveProperty("minutes");
+    again.consume(root, "tools", 1000);
+    expect(again.budget(root)?.tools).toBe(1001);
     expect(() => again.consume(root, "models")).toThrow(/exhausted/);
     expect(again.available).toBe(true);
   });
 
-  it("gives a quota resume a new time limit but no new calls, and none to a cancelled root", () => {
+  it("leaves a resumed interactive run untimed without resetting calls or reviving a cancelled root", () => {
     const ledger = new RunLedger(home(), { modelCalls: 2, minutes: 30 });
     ledgers.push(ledger);
     const root = ledger.create(session, "root", "interactive")!, stopped = ledger.create(session, "stopped", "interactive")!;
@@ -496,13 +505,81 @@ describe("durable decisions and budgets", () => {
       ledger.transition(id, "paused", "quota");
     }
     ledger.cancelTree(stopped);
-    const { deadline } = ledger.budget(root)!;
+    expect(ledger.budget(root)?.deadline).toBe(0);
     clock(5 * 3_600_000);
     expect(() => ledger.start(stopped, "again", "stopped")).toThrow(/cancelled/);
     expect(ledger.start(root, "resume", "root")).toBe(root);
-    expect(Number(ledger.budget(root)!.deadline) - Number(deadline)).toBeGreaterThanOrEqual(5 * 3_600_000);
+    expect(ledger.budget(root)?.deadline).toBe(0);
     ledger.consume(root, "models");
     expect(() => ledger.consume(root, "models")).toThrow(/exhausted/);
+  });
+
+  it("admits local work and dispatches reviewed operations long after an interactive prompt started", () => {
+    const ledger = new RunLedger(home(), { minutes: 1 });
+    ledgers.push(ledger);
+    const root = ledger.create(session, "root", "interactive")!;
+    ledger.start(root, "root");
+    clock(3_600_000);
+    ledger.consume(root, "models");
+    ledger.reservePeerChild(root, "peer/request", "hash");
+    const child = ledger.create(session, "child", "delegated", { parentRunId: root })!;
+    ledger.start(child, "child");
+    clock(3_600_000);
+    for (const id of [root, child]) {
+      expect(ledger.budget(id)?.deadline).toBe(0);
+      expect(ledger.budget(id)?.limits).not.toHaveProperty("minutes");
+      ledger.consume(id, "tools");
+      const op = ledger.controls.prepare(session.id, id, "call", "provider", "digest")!;
+      expect(ledger.controls.dispatch(op, "digest")).toBe(true);
+      ledger.controls.finish(op, "confirmed");
+    }
+    const pending = ledger.controls.prepare(session.id, child, "next", "provider", "digest")!;
+    ledger.cancelTree(root);
+    expect(ledger.controls.dispatch(pending, "digest")).toBe(false);
+    expect(() => ledger.consume(child, "tools")).toThrow(/stopped/);
+    expect(() => ledger.reservePeerChild(root, "peer/later", "hash")).toThrow(/exhausted/);
+  });
+
+  it("keeps deadlines for unattended roots, their children and incoming peer work", () => {
+    const ledger = new RunLedger(home(), { minutes: 1, allowBackgroundDelegation: true });
+    ledgers.push(ledger);
+    const scheduled = ledger.create(session, "schedule", "scheduled")!;
+    const background = ledger.create(session, "background", "background")!;
+    ledger.start(scheduled, "schedule");
+    ledger.start(background, "background");
+    const child = ledger.create(session, "child", "delegated", { parentRunId: background }, false)!;
+    ledger.start(child, "child");
+    const peer = `b_${"1".repeat(32)}`;
+    const remote = ledger.create(session, "remote", "delegated", {
+      parentRunId: `${peer}/${randomUUID()}`, peerSourceSessionId: `${peer}/fake:parent`,
+    })!;
+    ledger.start(remote, "remote");
+    expect(ledger.budget(child)?.deadline).toBe(ledger.budget(background)?.deadline);
+    clock(61_000);
+    for (const id of [scheduled, background, child, remote]) {
+      expect(ledger.budget(id)?.limits.minutes).toBe(1);
+      expect(() => ledger.consume(id, "tools")).toThrow(/expired/);
+      const op = ledger.controls.prepare(session.id, id, "call", "provider", "digest")!;
+      expect(ledger.controls.dispatch(op, "digest")).toBe(false);
+    }
+    expect(() => ledger.create(session, "late", "delegated", { parentRunId: scheduled }, false)).toThrow(/expired/);
+  });
+
+  it("keeps an idle local ACP caller's daily counters but does not time out its worker", () => {
+    const ledger = new RunLedger(home(), { minutes: 1, children: 2 });
+    ledgers.push(ledger);
+    const delegate = (name: string) => ledger.create(session, name, "delegated", {}, false, "legacy-source")!;
+    const first = delegate("first");
+    ledger.start(first, "first");
+    ledger.consume(first, "tools", 60);
+    ledger.transition(first, "completed");
+    const second = delegate("second");
+    ledger.start(second, "second");
+    expect(ledger.budget(second)).toMatchObject({ children: 2, tools: 60, deadline: 0 });
+    expect(() => delegate("third")).toThrow(/child budget/);
+    clock(3_600_000);
+    ledger.consume(second, "tools");
+    expect(ledger.budget(second)?.tools).toBe(61);
   });
 
   it("blocks unattended delegation and shares the daily cap across schedules", () => {
@@ -510,11 +587,18 @@ describe("durable decisions and budgets", () => {
     ledgers.push(ledger);
     const a = ledger.create(session, "a", "scheduled")!, b = ledger.create(session, "b", "background")!;
     ledger.start(a, "a"); ledger.start(b, "b");
+    for (const id of [a, b]) {
+      ledger.consume(id, "tools", 60);
+      expect(ledger.budget(id)?.tools).toBe(60);
+      expect(ledger.budget(id)?.limits).not.toHaveProperty("tools");
+    }
     ledger.consume(a, "models");
     expect(() => ledger.consume(b, "models")).toThrow(/Daily/);
     expect(() => ledger.create(session, "c", "delegated", { parentRunId: b }, false)).toThrow(/disabled/);
     expect(ledger.find(session.id, "c")).toBeUndefined();
     expect(ledger.budget(b)).toMatchObject({ children: 0, models: 0 });
+    ledger.cancelTree(a);
+    expect(() => ledger.consume(a, "tools")).toThrow(/stopped/);
   });
 
   it("exposes a redacted request to an unattached device and accepts one racing answer", async () => {
@@ -568,6 +652,40 @@ describe("durable decisions and budgets", () => {
     await root;
   });
 
+  it("lets delegated tools pass 50 calls, then still asks permission and counts each tool once", async () => {
+    const { client, sessionId, manager } = await connect({ mcpHttp: true, mcp: { conversations: true } });
+    const arm = vi.spyOn(TurnControl.prototype, "arm");
+    const target = (await newFakeSession(client, tb!.home)).sessionId;
+    const root = client.request("session/prompt", promptText(sessionId, "perm"));
+    await client.waitFor(() => manager.inbox().pending.length === 1);
+    const [parent] = manager.inbox().pending;
+    const child = await manager.startDelegatedConversation(sessionId, target, "tools 60");
+    expect(await child.done).toMatchObject({ status: "completed", summary: "done" });
+    const next = await manager.startDelegatedConversation(sessionId, target, "perm");
+    await client.waitFor(() => manager.inbox().pending.some(p => p.runId === next.runId));
+    const approval = manager.inbox().pending.find(p => p.runId === next.runId)!;
+    await client.request("_codeaw/inbox/respond", { ...approval, optionId: "allow" });
+    expect(await next.done).toMatchObject({ status: "completed", summary: "allowed" });
+    expect(manager.runDetails(next).receipts).toMatchObject([{ status: "confirmed" }]);
+    await client.request("_codeaw/inbox/respond", { ...parent, optionId: "reject" });
+    expect((await root).stopReason).toBe("end_turn");
+    const { budget } = manager.runDetails(parent);
+    expect(budget).toMatchObject({ tools: 62, children: 2 });
+    expect(budget?.limits).not.toHaveProperty("tools");
+    expect(arm).not.toHaveBeenCalled();
+  });
+
+  it("arms a background timer without treating the tool count as a stop signal", async () => {
+    const { sessionId, manager } = await connect({ runtime: { minutes: 1, toolCalls: 1 } });
+    const arm = vi.spyOn(TurnControl.prototype, "arm");
+    const turn = await manager.startBridgeTurn(sessionId, "tools 30", {}, { queueIfBusy: false });
+    expect((await turn.done).stopReason).toBe("end_turn");
+    const [run] = manager.listRuns({ sessionId }).runs;
+    const { budget } = manager.runDetails({ ...run });
+    expect(budget).toMatchObject({ tools: 30, limits: { minutes: 1 } });
+    expect(arm).toHaveBeenCalledExactlyOnceWith(budget!.deadline, expect.any(Function));
+  });
+
   it("cancels queued work alone, then stops a root and child but preserves another queued prompt", async () => {
     const { client, sessionId, manager } = await connect({ mcpHttp: true, mcp: { conversations: true } });
     const target = (await newFakeSession(client, tb!.home)).sessionId;
@@ -575,6 +693,7 @@ describe("durable decisions and budgets", () => {
     await client.waitFor(() => client.text(sessionId).length > 0);
     const child = await manager.mcpContinueConversation(sessionId, target, "slow 200");
     await client.waitFor(() => client.text(target).length > 0);
+    clock(3_600_000);
     const remove = await manager.startBridgeTurn(sessionId, "echo never", {}, { queueIfBusy: true });
     const keep = await manager.startBridgeTurn(sessionId, "echo preserved", {}, { queueIfBusy: true });
     const [, queued, active] = manager.listRuns({ sessionId }).runs;

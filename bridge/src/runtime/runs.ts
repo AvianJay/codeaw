@@ -1,4 +1,4 @@
-import { RuntimeDenied, reserve, budgetView, startAttempt, charge, report, type Policy, type providerFailure } from "./budget.js";
+import { RuntimeDenied, reserve, budgetView, startAttempt, charge, recordTools, report, type Policy, type providerFailure } from "./budget.js";
 import { Controls, reconcileLost } from "./controls.js";
 import { Delegations, audit, type Delegation } from "./delegation.js";
 import { logger } from "../util/log.js";
@@ -338,7 +338,7 @@ export class RunLedger {
         if (Number(counts.active) >= policy.maxConcurrency) throw new RuntimeDenied("Delegation policy concurrency limit reached");
       }
       if (this.policy.workers === 0 || !db.prepare(`UPDATE budgets SET children=children+1
-          WHERE id=? AND children<? AND cancelled=0 AND deadline>? RETURNING id`).get(parent, max, Date.now())) {
+          WHERE id=? AND children<? AND cancelled=0 AND (deadline=0 OR deadline>?) RETURNING id`).get(parent, max, Date.now())) {
         throw new RuntimeDenied("Root child budget exhausted, disabled or expired");
       }
       db.prepare("INSERT INTO peer_children(id,digest,parent,policy,fingerprint,generation) VALUES (?,?,?,NULLIF(?,''),NULLIF(?,''),?)")
@@ -384,6 +384,9 @@ export class RunLedger {
   }
 
   report(id: string, tokens?: number) { this.access(db => report(db, id, tokens)); }
+
+  /** Provider events describe work already in progress, not requests to authorize it. */
+  reportTool(id: string) { this.access(db => recordTools(db, id, 1)); }
 
   cancelTree(id: string) {
     return this.access(db => transaction(db, () => {

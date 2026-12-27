@@ -1983,7 +1983,7 @@ export class SessionManager implements AgentHandlers, McpHost {
     const tool = params.update;
     if (!s.replaying && s.meta.connection !== "desktop" && s.turn?.runId && !s.turn.autonomous && agentId !== "companion" &&
         (tool.sessionUpdate === "tool_call" || tool.sessionUpdate === "tool_call_update") && !parentToolCallId(tool)) {
-      if (tool.sessionUpdate === "tool_call") this.countProviderTool(s, tool.toolCallId);
+      if (tool.sessionUpdate === "tool_call") this.recordProviderTool(s, tool.toolCallId);
       const operation = s.turn?.operations?.get(tool.toolCallId);
       if (operation && (tool.status === "completed" || tool.status === "failed")) {
         this.runs.controls.finish(operation, tool.status === "completed" ? "confirmed" : "failed");
@@ -2206,20 +2206,14 @@ export class SessionManager implements AgentHandlers, McpHost {
     if (update.sessionUpdate === "session_info_update") this.activity(s);
   }
 
-  private countProviderTool(s: BridgeSession, id: string): boolean {
+  private recordProviderTool(s: BridgeSession, id: string): void {
     const turn = s.turn;
-    if (!turn?.runId || turn.autonomous) return true;
-    // A person's own prompt is theirs to stop: only delegated, scheduled and
-    // background work is held to a tool budget.
-    if (this.runs.get(turn.runId)?.kind === "interactive") return true;
+    if (!turn?.runId || turn.autonomous || turn.cancelled) return;
+    // A tool notification and a permission request can describe the same call.
     const seen = turn.tools ??= new Set();
-    if (seen.has(id)) return !turn.cancelled;
+    if (seen.has(id)) return;
     seen.add(id);
-    try { this.runs.consume(turn.runId, "tools"); return true; }
-    catch {
-      void this.stopTurn(s, turn).catch(() => log.warn("Tool budget stop not confirmed"));
-      return false;
-    }
+    this.runs.reportTool(turn.runId);
   }
 
   async onPermission(agentId: string, params: acp.RequestPermissionRequest, signal: AbortSignal): Promise<acp.RequestPermissionResponse> {
@@ -2234,7 +2228,7 @@ export class SessionManager implements AgentHandlers, McpHost {
     // Companion policy has already decided a human must answer this request.
     // Never infer consent from a tool title, a delegation or generic auto-accept.
     const companion = this.registry.get(agentId).config.transport === "companion";
-    if (!companion && !this.countProviderTool(s, id)) return { outcome: { outcome: "cancelled" } };
+    if (!companion) this.recordProviderTool(s, id);
     if (!companion && !s.turn?.task && this.mcp && isOwnToolCall(params.toolCall, reported)) {
       const allow = allowOnce ?? params.options.find(o => o.kind === "allow_always");
       if (allow) return { outcome: { outcome: "selected", optionId: allow.optionId } };
@@ -3255,10 +3249,11 @@ export class SessionManager implements AgentHandlers, McpHost {
       try {
         this.recorded(this.runs.start(runId, promptId, retryOf));
         const { deadline } = this.recorded(this.runs.budget(runId));
-        // A person's own prompt to a provider agent runs until it ends or they stop it.
-        const companion = this.registry.has(s.meta.agentId) && this.registry.get(s.meta.agentId).config.transport === "companion";
-        if (companion || this.runs.get(runId)?.kind !== "interactive") {
-          control.arm(Math.min(Number(deadline), this.runs.get(runId)?.delegationDeadline ?? Number.MAX_SAFE_INTEGER), () => {
+        // User turns and their local workers have no clock. An incoming
+        // delegation's explicit grant can still shorten the executor deadline.
+        const expires = Math.min(Number(deadline) || Infinity, this.runs.get(runId)?.delegationDeadline ?? Infinity);
+        if (Number.isFinite(expires)) {
+          control.arm(expires, () => {
             if (s.turn !== turn) return;
             void this.cancelRun({ sessionId: s.id, runId }).catch(() => log.warn("Provider did not confirm timeout cancellation"));
           });

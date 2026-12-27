@@ -85,9 +85,9 @@ class _Client extends BridgeClient {
       'budget': {
         'usage': 'partial',
         'models': 3,
-        'tools': 2,
+        'tools': 62,
         'children': 0,
-        'limits': {'models': 8, 'tools': 12, 'children': 0},
+        'limits': {'models': 8, 'children': 0},
         'tokens': 740,
       },
     };
@@ -272,6 +272,8 @@ void main() {
         );
         await tester.pumpAndSettle();
         expect(find.text('3 / 8'), findsOneWidget);
+        expect(find.textContaining('工具呼叫 62 次'), findsOneWidget);
+        expect(find.textContaining('62 /'), findsNothing);
         expect(find.textContaining('部分回報'), findsOneWidget);
         expect(find.text('子任務 · worker'), findsOneWidget);
         expect(find.text('Report.txt'), findsOneWidget);
@@ -284,6 +286,7 @@ void main() {
           'artifacts': true,
         });
         await tester.scrollUntilVisible(find.text('執行時間軸'), 100);
+        await tester.pumpAndSettle();
         await tester.tap(find.text('執行時間軸'));
         await tester.pumpAndSettle();
         expect(client.calls.last, {
@@ -294,6 +297,24 @@ void main() {
       },
     );
   }
+  testWidgets('older bridges still show an enforced tool limit', (tester) async {
+    await tester.pumpWidget(
+      const MaterialApp(
+        home: Scaffold(
+          body: RunBudget(
+            budget: {
+              'tools': 2,
+              'limits': {'tools': 12, 'minutes': 10},
+            },
+          ),
+        ),
+      ),
+    );
+    expect(find.text('2 / 12'), findsOneWidget);
+    expect(find.textContaining('上限 10 分鐘'), findsOneWidget);
+    expect(find.textContaining('工具呼叫 2 次'), findsNothing);
+  });
+
   testWidgets('activity pagination keeps the first page', (tester) async {
     final client = _Client();
     final state = AppState(HostStore(), openSession: (_) {})..client = client;

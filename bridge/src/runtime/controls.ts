@@ -67,7 +67,7 @@ export class Controls {
     return this.atomic(db => !!db.prepare(`UPDATE operations SET status='dispatching',revision=revision+1,updatedAt=?
       WHERE operationId=? AND digest=? AND status='prepared' AND EXISTS
       (SELECT 1 FROM runs r JOIN allocations a ON r.id=a.run JOIN budgets b ON b.id=a.budget
-        WHERE r.id=operations.runId AND r.state IN ('running','waiting') AND b.cancelled=0 AND b.deadline>?) RETURNING operationId`)
+        WHERE r.id=operations.runId AND r.state IN ('running','waiting') AND b.cancelled=0 AND (b.deadline=0 OR b.deadline>?)) RETURNING operationId`)
       .get(Date.now(), id, fingerprint, Date.now()));
   }
 

@@ -226,7 +226,7 @@ describe("sessions", () => {
     expect(edit.state.content.map((c: any) => c.type)).toEqual(["diff", "content"]);
   });
 
-  it("lets a person's own turn use more tools than a background budget allows", async () => {
+  it("lets a person's own turn use more than 50 tools", async () => {
     tb = await startTestBridge();
     const c = await client();
     const s = await newFakeSession(c, tb.home);

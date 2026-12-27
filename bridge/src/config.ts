@@ -198,7 +198,6 @@ export const ConfigSchema = z.object({
     highWorkers: z.number().int().min(0).max(16).optional(),
     children: z.number().int().min(0).max(50).optional(),
     modelCalls: z.number().int().min(1).max(500).optional(),
-    toolCalls: z.number().int().min(1).max(1000).optional(),
     minutes: z.number().int().min(1).max(1440).optional(),
     dailyBackgroundCalls: z.number().int().min(0).max(10000).optional(),
     allowBackgroundDelegation: z.boolean().optional(),

@@ -700,12 +700,17 @@ run proves exactly-once external execution.
 
 ### Admission and quota
 
-A root shares its counters, wall deadline and cancellation with its children.
+A root shares its counters and any wall deadline with its local children.
+Interactive prompts (including Companion) and their local delegates have no
+run timer, even when `runtime.minutes` is configured. Stopping the root
+explicitly still cancels its local children. Background and scheduled work,
+including their children, and incoming peer delegations remain time-limited.
 The same SQLite transaction creates a child, checks worker slots and reserves
 its first model call. Rejections are not queued. Unknown effort costs a high
 slot. Delegation depth is one; all worker slots are bridge-wide. A legacy idle
-source uses a shared per-source/day bucket. `follow_conversation` can wait up
-to 25 seconds for a child to finish or request input, without a scheduled poll.
+source uses a shared per-source/day bucket without a run timer.
+`follow_conversation` can wait up to 25 seconds for a child to finish or
+request input, without a scheduled poll.
 
 Optional `runtime` keys in `config.yaml` (omit for defaults):
 
@@ -714,17 +719,19 @@ Optional `runtime` keys in `config.yaml` (omit for defaults):
 | `workers`, `highWorkers`, `children` | 2 concurrent, 1 high concurrently, 3 cumulative per interactive root |
 | `allowBackgroundDelegation` | false; if enabled, at most one non-high child per background/scheduled root |
 | `modelCalls` | 30 interactive, 15 background, 8 scheduled |
-| `toolCalls` | 50 interactive, 25 background, 12 scheduled |
-| `minutes` | 30 interactive/background, 10 scheduled, starting at dispatch |
+| `minutes` | 30 background or incoming peer, 10 scheduled, starting at dispatch; a peer grant may be shorter |
 | `dailyBackgroundCalls` | 100 background/scheduled model calls per bridge-local calendar day |
 
 Budget views include `models`, `tools`, `children`, `tokens`, `deadline`,
-`limits` and `usage` (`reported`, `partial` or `unknown`). Zero recorded tokens
-with unknown usage is **not** a claim of zero cost. Companion charges model
-attempts including retries and utility calls, and reserves local tool batches
-before invocation. External ACP metering is limited to prompt dispatches and
-observable top-level tool calls; cancellation is best effort. Desktop-owned
-work is observed, not governed by these limits.
+`limits` and `usage` (`reported`, `partial` or `unknown`). `deadline: 0`
+means no clock is armed; untimed runs omit `limits.minutes`. `tools` is
+a usage count, never a ceiling. There is no `limits.tools` and an old
+`runtime.toolCalls` setting is ignored. Companion records tool batches before
+invocation and charges model attempts including retries and utility calls.
+External ACP metering is limited to prompt dispatches and observable tool
+calls; cancellation is best effort. Individual approvals and tool requests
+retain their own timeouts. Zero recorded tokens with unknown usage is **not**
+a claim of zero cost. Desktop-owned work is observed, not governed by these limits.
 
 `managedQuota: true` tells clients not to send a second automatic continuation.
 Recovery uses the bridge's saved CPA configuration and provider-level main
@@ -735,9 +742,10 @@ has passed, because the session's model may be pinned to one account or have a
 limit of its own. An automatic continuation that hits the limit again holds the
 next one for 15 minutes, doubling up to two hours. Authentication, context and
 overload errors do not trigger quota recovery. A supported paused root resumes
-with the calls it already spent, a new attempt and a new time limit, not a new
-call allowance. Delegated, scheduled, observed and uncertain work is not
-automatically retried. A new user prompt supersedes the pending marker.
+with the calls it already spent and a new attempt, not a new call allowance.
+Only timed roots renew a time limit. Delegated, scheduled, observed and
+uncertain work is not automatically retried. A new user prompt supersedes
+the pending marker.
 
 ## Prompts
 

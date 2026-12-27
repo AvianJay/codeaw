@@ -786,8 +786,7 @@ export class CompanionBackend implements AgentBackend {
         }
         // A partial "[silent]" before tool calls is not an answer; the next step decides.
         held = "";
-        // Reserve the entire batch before launching concurrent operations. A
-        // rejected batch must not leave siblings executing past the turn.
+        // Check the turn is still active and record the batch before launching siblings.
         runtime.beforeTools(result.calls.length);
         // Never let a fabricated runtime call fall back to unrestricted shell,
         // including sibling calls in the same batch.

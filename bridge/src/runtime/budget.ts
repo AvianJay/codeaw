@@ -6,15 +6,21 @@ import type { Database } from "./sqlite.js";
 export type Policy = NonNullable<Config["runtime"]>;
 export class RuntimeDenied extends Error {}
 
-function limits(kind: Run["kind"], policy: Policy) {
+// Children inherit the root's profile. A local legacy ACP caller may not
+// report its own turn; incoming peer work always has a qualified parent.
+function untimedRoot(run: Run) {
+  return run.kind === "interactive" || (run.kind === "delegated" && !run.parentRunId);
+}
+
+function limits(run: Run, policy: Policy) {
+  const { kind } = run;
   const scheduled = kind === "scheduled", background = scheduled || kind === "background";
   return {
     workers: background ? 1 : policy.workers ?? 2,
     highWorkers: background ? 0 : policy.highWorkers ?? 1,
     children: background ? (policy.allowBackgroundDelegation ? 1 : 0) : policy.children ?? 3,
     models: policy.modelCalls ?? (scheduled ? 8 : background ? 15 : 30),
-    tools: policy.toolCalls ?? (scheduled ? 12 : background ? 25 : 50),
-    minutes: policy.minutes ?? (scheduled ? 10 : 30),
+    minutes: untimedRoot(run) ? undefined : policy.minutes ?? (scheduled ? 10 : 30),
   };
 }
 
@@ -25,7 +31,15 @@ export function highEffort(meta: SessionMeta): boolean {
 }
 
 function profile(row: Record<string, unknown>): ReturnType<typeof limits> {
-  return JSON.parse(String(row.profile));
+  const saved = JSON.parse(String(row.profile));
+  // Old profiles survive upgrades and quota pauses. Tools are usage only.
+  delete saved.tools;
+  return saved;
+}
+
+// Zero is an unarmed deadline, including for the lifetime of an untimed run.
+function expired(row: Record<string, unknown>) {
+  return Number(row.deadline) > 0 && Number(row.deadline) <= Date.now();
 }
 
 function day() {
@@ -60,16 +74,9 @@ export function reserve(db: Database, run: Run, parent: Run | undefined, policy:
   // Such calls share a bounded bucket per source/day, not a fresh budget per call.
   const legacy = child && !parent && !run.peerSourceSessionId && source;
   const budget = legacy ? `legacy:${day()}:${source}` : run.rootRunId;
-  if (legacy) {
-    // The daily counters survive idle gaps. The wall clock applies to a burst,
-    // not to every subsequent request for the rest of the day.
-    db.prepare(`UPDATE budgets SET deadline=0 WHERE id=? AND deadline<=? AND NOT EXISTS
-      (SELECT 1 FROM allocations a JOIN runs r ON r.id=a.run WHERE a.budget=? AND r.state IN ('queued','running','waiting','cancelling'))`)
-      .run(budget, Date.now(), budget);
-  }
-  if (!parent) db.prepare("INSERT OR IGNORE INTO budgets(id,profile) VALUES (?,?)").run(budget, JSON.stringify(limits(run.kind, policy)));
+  if (!parent) db.prepare("INSERT OR IGNORE INTO budgets(id,profile) VALUES (?,?)").run(budget, JSON.stringify(limits(run, policy)));
   const row = db.prepare("SELECT * FROM budgets WHERE id=?").get(budget);
-  if (!row || row.cancelled || (row.deadline && Number(row.deadline) <= Date.now())) throw new RuntimeDenied("Root budget unavailable or expired");
+  if (!row || row.cancelled || (!legacy && expired(row))) throw new RuntimeDenied("Root budget unavailable or expired");
   const direct = run.kind === "scheduled" && !!run.taskId && run.agentId !== "companion";
   if (direct) {
     if (!policy.allowBackgroundDelegation) throw new RuntimeDenied("Background workers disabled");
@@ -108,29 +115,38 @@ export function budgetView(db: Database, id: string) {
 
 export function startAttempt(db: Database, run: Run, policy: Policy, resumed = false) {
   const row = current(db, run.runId), max = profile(row);
-  // Waiting for a provider's quota is not work. A paused root comes back with the calls
-  // it already spent and a new time limit: under the old one, no wait longer than the
-  // limit itself could ever resume.
+  // Waiting for a provider's quota is not work. A timed root renews its clock,
+  // never its counters. A local root may still have a pre-upgrade deadline.
   const renew = resumed && run.rootRunId === run.runId;
-  if (row.cancelled || (!renew && row.deadline && Number(row.deadline) <= Date.now())) throw new RuntimeDenied("Root budget expired or cancelled");
+  const untimed = untimedRoot(run);
+  if (row.cancelled || (!renew && !untimed && expired(row))) throw new RuntimeDenied("Root budget expired or cancelled");
   if (row.worker) capacity(db, run.runId, !!row.high, policy, String(row.id), max);
-  if (renew || !row.deadline) db.prepare("UPDATE budgets SET deadline=? WHERE id=?").run(Date.now() + max.minutes * 60_000, String(row.id));
+  if (untimed && (row.deadline || max.minutes !== undefined)) {
+    db.prepare("UPDATE budgets SET deadline=0,profile=? WHERE id=?").run(JSON.stringify({ ...max, minutes: undefined }), String(row.id));
+  } else if (max.minutes !== undefined && (renew || !row.deadline)) {
+    db.prepare("UPDATE budgets SET deadline=? WHERE id=?").run(Date.now() + max.minutes * 60_000, String(row.id));
+  }
 }
 
 /** Called immediately before each observable model dispatch or native tool invocation. */
 export function charge(db: Database, id: string, dimension: "models" | "tools", policy: Policy, count = 1) {
   const row = current(db, id);
-  if (row.cancelled || !["running", "waiting"].includes(String(row.state)) || Number(row.deadline) <= Date.now()) throw new RuntimeDenied("Run stopped or time budget expired");
-  const held = dimension === "models" ? reserved(db, String(row.id), id) : 0;
-  if (!Number.isSafeInteger(count) || count < 1 || Number(row[dimension]) + held + count > profile(row)[dimension]) throw new RuntimeDenied(`Root ${dimension} budget exhausted`);
-  if (row.background && dimension === "models") {
+  if (row.cancelled || !["running", "waiting"].includes(String(row.state)) || expired(row)) throw new RuntimeDenied("Run stopped or time budget expired");
+  if (!Number.isSafeInteger(count) || count < 1) throw new RuntimeDenied("Invalid usage count");
+  if (dimension === "tools") return recordTools(db, id, count);
+  if (Number(row.models) + reserved(db, String(row.id), id) + count > profile(row).models) throw new RuntimeDenied("Root models budget exhausted");
+  if (row.background) {
     const today = day();
     const used = db.prepare("SELECT calls FROM background_usage WHERE day=?").get(today);
     if (Number(used?.calls ?? 0) + count > (policy.dailyBackgroundCalls ?? 100)) throw new RuntimeDenied("Daily background budget exhausted");
     db.prepare("INSERT INTO background_usage VALUES (?,?) ON CONFLICT(day) DO UPDATE SET calls=calls+excluded.calls").run(today, count);
   }
-  if (dimension === "models" && row.worker) db.prepare("UPDATE allocations SET reserved=0 WHERE run=?").run(id);
-  db.prepare(`UPDATE budgets SET ${dimension}=${dimension}+? WHERE id=?`).run(count, String(row.id));
+  if (row.worker) db.prepare("UPDATE allocations SET reserved=0 WHERE run=?").run(id);
+  db.prepare("UPDATE budgets SET models=models+? WHERE id=?").run(count, String(row.id));
+}
+
+export function recordTools(db: Database, id: string, count: number) {
+  db.prepare("UPDATE budgets SET tools=tools+? WHERE id=(SELECT budget FROM allocations WHERE run=?)").run(count, id);
 }
 
 export function report(db: Database, id: string, tokens?: number) {

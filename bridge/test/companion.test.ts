@@ -641,15 +641,46 @@ describe("companion agent", () => {
     }
   });
 
-  it("rejects an over-budget parallel batch before either tool starts", async () => {
+  it("counts a large parallel batch without enforcing a legacy runtime.toolCalls setting", async () => {
     const gateway = new FakeGateway();
     const { c, sessionId } = await setup(gateway, {}, "off", { toolCalls: 1 });
-    const items = [1, 2].map(n => ({ type: "function_call", call_id: `t${n}`, name: "now", arguments: "{}" }));
+    const items = Array.from({ length: 60 }, (_, n) => ({ type: "function_call", call_id: `t${n}`, name: "now", arguments: "{}" }));
     gateway.steps.push(() => sseResponse([...items.map((item, output_index) => ({ type: "response.output_item.done", item, output_index })),
-      { type: "response.completed", response: { status: "completed", output: items } }]));
-    await expect(prompt(c, sessionId, "test")).rejects.toThrow();
-    expect(c.updates(sessionId).some(u => u.update.sessionUpdate === "tool_call")).toBe(false);
-    expect(tb!.bridge.manager.listRuns({ sessionId }).runs[0]).toMatchObject({ state: "failed", reason: "budget" });
+      { type: "response.completed", response: { status: "completed", output: items } }]), say("done"));
+    expect((await prompt(c, sessionId, "test")).stopReason).toBe("end_turn");
+    expect(c.updates(sessionId).filter(u => u.update.sessionUpdate === "tool_call_update" && u.update.status === "completed")).toHaveLength(items.length);
+    const [run] = tb!.bridge.manager.listRuns({ sessionId }).runs;
+    expect(tb!.bridge.manager.runDetails({ ...run })).toMatchObject({ run: { state: "completed" }, budget: { tools: 60, models: 2 } });
+  });
+
+  it("lets Companion delegate after an hour and follow the worker past 50 tools", async () => {
+    const gateway = new FakeGateway();
+    const { c, sessionId } = await setup(gateway, { orchestratorMode: true }, "off", { minutes: 1 });
+    const now = Date.now.bind(Date);
+    const time = vi.spyOn(Date, "now");
+    c.permissionAnswer = () => ({ outcome: { outcome: "selected", optionId: "allow_once" } });
+    gateway.steps.push(
+      (body, signal) => {
+        time.mockImplementation(() => now() + 3_600_000);
+        return call("subagent_orchestrate", { action: "spawn", agentId: "fake", prompt: "tools 60" }, "spawn")(body, signal);
+      },
+      (body, signal) => {
+        const output = body.input.find((item: any) => item.type === "function_call_output" && item.call_id === "spawn");
+        const worker = JSON.parse(output.output);
+        return call("subagent_orchestrate", { action: "status", id: worker.runId, waitMs: 10_000 })(body, signal);
+      },
+      say("finished"),
+    );
+    try {
+      expect((await prompt(c, sessionId, "delegate")).stopReason).toBe("end_turn");
+      const manager = tb!.bridge.manager;
+      const [root] = manager.listRuns({ sessionId }).runs;
+      expect(manager.runDetails({ ...root })).toMatchObject({
+        run: { state: "completed" }, children: [{ state: "completed", kind: "delegated" }],
+        budget: { tools: 62, deadline: 0 }, receipts: [{ status: "confirmed" }],
+      });
+      expect(tb!.bridge.companion.orchestrator.listSubAgents()).toMatchObject([{ status: "completed", summary: "done" }]);
+    } finally { time.mockRestore(); }
   });
 
   it("checks queued reminders again after the user disables them", async () => {
