@@ -1,8 +1,13 @@
 import 'package:flutter/material.dart';
-import '../../data/bridge_image.dart';
+import 'package:flutter_svg/flutter_svg.dart';
 import 'package:go_router/go_router.dart';
 
+import '../../app_state.dart';
+import '../../data/bridge_client.dart';
+import '../../data/bridge_image.dart';
+import '../../data/file_kind.dart';
 import '../../data/session_controller.dart';
+import '../../data/text_preview.dart';
 import '../../data/timeline.dart';
 import '../companion/art_card.dart';
 import '../common/app_theme.dart';
@@ -92,15 +97,25 @@ class _SharedFile extends StatelessWidget {
     final size = file['size'];
     final caption = file['caption'] as String?;
     final mimeType = file['mimeType'] as String? ?? '';
-    // The path is exact, so it is not parsed like a Markdown image source. SVG is not decodable here.
-    final preview = mimeType.startsWith('image/') && mimeType != 'image/svg+xml'
+    // The path is exact, so it is not parsed like a Markdown image source.
+    final kind = FileKind.of(path, mimeType: mimeType);
+    final preview = kind == FileKind.image
         ? bridgeImage(controller.client.httpUri('/api/fs/raw', {'path': path}), controller.client.authHeaders)
         : null;
+    void open() => context.push(Uri(path: '/file', queryParameters: {'path': path}).toString());
     final detail = [
       if (size is num) formatBytes(size),
       if (caption != null && caption.isNotEmpty) caption,
     ].join(' · ');
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      if (kind == FileKind.svg && size is num && size > 0 && size <= _SvgThumbnail.limit &&
+          controller.client.isOnline && context.dependOnInheritedWidgetOfExactType<AppScope>()?.notifier?.dataSaver != true)
+        _SvgThumbnail(
+          key: ValueKey((controller.client, path, size)),
+          client: controller.client,
+          path: path,
+          onTap: open,
+        ),
       if (preview != null)
         Padding(
           padding: const EdgeInsets.fromLTRB(14, 10, 14, 2),
@@ -128,7 +143,7 @@ class _SharedFile extends StatelessWidget {
           ),
         ),
       InkWell(
-        onTap: () => context.push(Uri(path: '/file', queryParameters: {'path': path}).toString()),
+        onTap: open,
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
           child: Row(children: [
@@ -159,6 +174,56 @@ class _SharedFile extends StatelessWidget {
       ),
     ]);
   }
+}
+
+/// Fetch only small SVGs inline. Keep a single read across streaming rebuilds.
+/// Larger, invalid and data-saver previews remain available via the file row.
+class _SvgThumbnail extends StatefulWidget {
+  const _SvgThumbnail({super.key, required this.client, required this.path, required this.onTap});
+  static const limit = 64 * 1024;
+  final BridgeClient client;
+  final String path;
+  final VoidCallback onTap;
+
+  @override
+  State<_SvgThumbnail> createState() => _SvgThumbnailState();
+}
+
+class _SvgThumbnailState extends State<_SvgThumbnail> {
+  late final Future<String?> _text = _load();
+
+  Future<String?> _load() async {
+    final result = await widget.client.request('_codeaw/fs/read', {
+      'path': widget.path,
+      'maxBytes': _SvgThumbnail.limit,
+    });
+    if (!mounted || result is! Map || result['truncated'] == true) return null;
+    final text = result['text'];
+    return text is String && canRenderSvg(text) ? text : null;
+  }
+
+  @override
+  Widget build(BuildContext context) => FutureBuilder<String?>(
+    future: _text,
+    builder: (context, result) {
+      final text = result.data;
+      if (text == null) return const SizedBox.shrink();
+      return Padding(
+        padding: const EdgeInsets.fromLTRB(14, 10, 14, 2),
+        child: InkWell(
+          onTap: widget.onTap,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxHeight: 280),
+            child: SvgPicture.string(
+              text,
+              semanticsLabel: 'SVG 圖片，點擊開啟',
+              errorBuilder: (_, _, _) => const SizedBox.shrink(),
+            ),
+          ),
+        ),
+      );
+    },
+  );
 }
 
 class _NoticeCard extends StatelessWidget {

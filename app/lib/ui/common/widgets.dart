@@ -3,6 +3,7 @@ import 'package:flutter_svg/flutter_svg.dart';
 
 import '../../app_state.dart';
 import '../../data/bridge_client.dart';
+import '../../data/file_kind.dart';
 import 'app_theme.dart';
 import '../companion/pet_sprite.dart';
 
@@ -24,22 +25,25 @@ String formatBytes(num n) {
 }
 
 IconData fileIcon(String name) {
-  final n = name.toLowerCase();
-  if (RegExp(r'\.(png|jpe?g|gif|webp|bmp|svg|ico)$').hasMatch(n)) {
-    return Icons.image_outlined;
-  }
-  if (n.endsWith('.pdf')) return Icons.picture_as_pdf_outlined;
-  if (RegExp(r'\.(wav|mp3|m4a|flac|ogg|midi?)$').hasMatch(n)) {
-    return Icons.audio_file_outlined;
-  }
-  if (RegExp(r'\.(zip|7z|rar|tar|gz)$').hasMatch(n)) {
-    return Icons.folder_zip_outlined;
-  }
-  if (RegExp(r'\.(md|txt|rst)$').hasMatch(n)) return Icons.article_outlined;
-  if (RegExp(r'\.(json|ya?ml|toml|ini|xml|lock)$').hasMatch(n)) {
-    return Icons.data_object_rounded;
-  }
-  return Icons.insert_drive_file_outlined;
+  return switch (FileKind.of(name)) {
+    FileKind.image || FileKind.svg => Icons.image_outlined,
+    FileKind.pdf => Icons.picture_as_pdf_outlined,
+    FileKind.audio => Icons.audio_file_outlined,
+    FileKind.video => Icons.video_file_outlined,
+    FileKind.zip => Icons.folder_zip_outlined,
+    FileKind.markdown || FileKind.docx => Icons.article_outlined,
+    FileKind.pptx => Icons.slideshow_rounded,
+    FileKind.csv || FileKind.tsv || FileKind.xlsx => Icons.table_chart_outlined,
+    FileKind.html => Icons.language_rounded,
+    FileKind.json || FileKind.jsonLines => Icons.data_object_rounded,
+    _ => switch (name.toLowerCase().split('.').last) {
+      'mid' || 'midi' => Icons.audio_file_outlined,
+      '7z' || 'rar' || 'tar' || 'gz' => Icons.folder_zip_outlined,
+      'txt' || 'rst' || 'doc' => Icons.article_outlined,
+      'yaml' || 'yml' || 'toml' || 'ini' || 'xml' || 'lock' => Icons.data_object_rounded,
+      _ => Icons.insert_drive_file_outlined,
+    },
+  };
 }
 
 String compactTokens(num n) {

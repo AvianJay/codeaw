@@ -17,14 +17,6 @@ class _ImagePreview extends StatefulWidget {
 
 class _ImagePreviewState extends State<_ImagePreview> {
   final _transform = TransformationController();
-  Offset _tapPosition = Offset.zero;
-
-  void _toggleZoom() {
-    _transform.value = _transform.value.getMaxScaleOnAxis() > 1
-        ? Matrix4.identity()
-        : (Matrix4.diagonal3Values(2, 2, 1)
-            ..setTranslationRaw(-_tapPosition.dx, -_tapPosition.dy, 0));
-  }
 
   @override
   void dispose() {
@@ -48,11 +40,10 @@ class _ImagePreviewState extends State<_ImagePreview> {
             icon: const Icon(Icons.zoom_in_rounded),
             onPressed: () {
               final size = MediaQuery.sizeOf(context);
-              _tapPosition = Offset(
-                size.width / 2,
-                (size.height - kToolbarHeight) / 2,
+              ZoomableImage.toggle(
+                _transform,
+                Offset(size.width / 2, (size.height - kToolbarHeight) / 2),
               );
-              _toggleZoom();
             },
           ),
           IconButton(
@@ -63,24 +54,48 @@ class _ImagePreviewState extends State<_ImagePreview> {
         ],
       ),
       body: SafeArea(
-        child: GestureDetector(
-          onDoubleTapDown: (details) => _tapPosition = details.localPosition,
-          onDoubleTap: _toggleZoom,
-          child: InteractiveViewer(
-            transformationController: _transform,
-            minScale: 1,
-            maxScale: 8,
-            child: SizedBox.expand(
-              child: Image(
-                image: widget.provider,
-                fit: BoxFit.contain,
-                semanticLabel: '圖片，可雙指縮放、拖曳或點兩下放大',
-                errorBuilder: (_, _, _) => const Center(child: Text('無法載入圖片')),
-              ),
-            ),
+        child: ZoomableImage(
+          controller: _transform,
+          child: Image(
+            image: widget.provider,
+            fit: BoxFit.contain,
+            semanticLabel: '圖片，可雙指縮放、拖曳或點兩下放大',
+            errorBuilder: (_, _, _) => const Center(child: Text('無法載入圖片')),
           ),
         ),
       ),
     ),
   );
+}
+
+/// Same pinch, pan and double-tap behavior for raster and vector file views.
+class ZoomableImage extends StatelessWidget {
+  const ZoomableImage({
+    super.key,
+    required this.controller,
+    required this.child,
+  });
+  final TransformationController controller;
+  final Widget child;
+
+  static void toggle(TransformationController controller, Offset point) {
+    controller.value = controller.value.getMaxScaleOnAxis() > 1
+        ? Matrix4.identity()
+        : (Matrix4.diagonal3Values(2, 2, 1)
+            ..setTranslationRaw(-point.dx, -point.dy, 0));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    var tap = Offset.zero;
+    return GestureDetector(
+      onDoubleTapDown: (details) => tap = details.localPosition,
+      onDoubleTap: () => toggle(controller, tap),
+      child: InteractiveViewer(
+        transformationController: controller,
+        maxScale: 8,
+        child: SizedBox.expand(child: child),
+      ),
+    );
+  }
 }

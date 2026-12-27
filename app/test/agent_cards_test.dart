@@ -1,4 +1,6 @@
+import 'package:codeaw/app_state.dart';
 import 'package:codeaw/data/bridge_client.dart';
+import 'package:codeaw/data/data_saver.dart';
 import 'package:codeaw/data/host.dart';
 import 'package:codeaw/data/notifications.dart';
 import 'package:codeaw/data/session_controller.dart';
@@ -7,6 +9,7 @@ import 'package:codeaw/ui/chat/agent_cards.dart';
 import 'package:codeaw/ui/chat/items.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
+import 'package:flutter_svg/flutter_svg.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
 
@@ -53,10 +56,15 @@ class _Client extends BridgeClient {
 
   final prompts = <List<dynamic>>[];
   final states = <Map<String, dynamic>>[];
+  final reads = <Map<String, dynamic>>[];
 
   @override
   Future<dynamic> request(String method, [Map<String, dynamic>? params]) async {
     if (method == 'session/prompt') prompts.add(params!['prompt'] as List);
+    if (method == '_codeaw/fs/read') {
+      reads.add(params!);
+      return {'text': '<svg viewBox="0 0 128 32"><rect width="128" height="32"/></svg>'};
+    }
     return <String, dynamic>{};
   }
 
@@ -217,7 +225,7 @@ void main() {
     expect(find.text('2.0 KB · Latency'), findsOneWidget);
     expect(find.text('report.pdf'), findsOneWidget);
     expect(find.text('5.0 MB'), findsOneWidget);
-    // Only the decodable image is previewed, with this device's credentials and its exact path.
+    // Raster images keep their authenticated URL and exact path.
     final preview = tester.widget<Image>(find.byType(Image)).image as NetworkImage;
     expect(Uri.parse(preview.url).path, '/api/fs/raw');
     expect(Uri.parse(preview.url).queryParameters['path'], r'C:\out\我的 chart #1.png');
@@ -233,6 +241,39 @@ void main() {
     await tester.pumpAndSettle();
     expect(opened, [r'C:\out\report.pdf']);
     expect(find.text('file viewer'), findsOneWidget);
+  });
+
+  testWidgets('inline SVG respects data saver and size limits, reads once across rebuilds', (tester) async {
+    final client = _Client();
+    final controller = SessionController(client, 'claude:one');
+    final state = AppState(HostStore(), openSession: (_) {})..client = client;
+    addTearDown(state.dispose);
+    addTearDown(controller.dispose);
+    final item = CardItem('card:svg', 'svg', {
+      'kind': 'files',
+      'files': [
+        {'path': '/out/chart #1.svg', 'size': 100, 'mimeType': 'image/svg+xml'},
+        {'path': '/out/large.svg', 'size': 1000000, 'mimeType': 'image/svg+xml'},
+      ],
+    });
+    Future<void> show(DataSaverMode mode) async {
+      state.dataSaverMode = mode;
+      await tester.pumpWidget(AppScope(
+        state: state,
+        child: MaterialApp(home: Scaffold(body: AgentCardView(item, controller: controller))),
+      ));
+      await tester.pump();
+    }
+
+    await show(DataSaverMode.on);
+    expect(client.reads, isEmpty);
+    expect(find.text('chart #1.svg'), findsOneWidget);
+    await show(DataSaverMode.off);
+    await show(DataSaverMode.off);
+    expect(client.reads.single, {'path': '/out/chart #1.svg', 'maxBytes': 65536});
+    expect(find.byType(SvgPicture), findsOneWidget);
+    expect(find.text('large.svg'), findsOneWidget);
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('places scoped file groups above, between, and below streamed reply text', (tester) async {

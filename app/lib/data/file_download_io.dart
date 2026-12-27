@@ -14,6 +14,9 @@ import '../acp/jsonrpc.dart';
 import 'file_download.dart';
 import 'tls_io.dart';
 
+Future<Uint8List> readDownloadBytes(DownloadedFile file) =>
+    File(file.path).readAsBytes();
+
 Future<DownloadedFile> fetchDownload(
   Uri uri,
   Map<String, String> headers, {

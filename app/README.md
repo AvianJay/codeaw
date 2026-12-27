@@ -10,6 +10,15 @@ The model chip offers the agent's model list and a “自訂模型名稱” acti
 
 Side gutters beside scrollable content also accept mouse-wheel scrolling while the content stays within its reading width.
 
+The file viewer is shared by the browser, chat cards and file links. It renders SVG, Markdown, inert HTML text, formatted JSON/JSONL, CSV/TSV tables, PDFs, Office Open XML text/sheets and searchable ZIP listings. Android, iOS, macOS and browsers also offer local audio/video playback where the device supports the codec. Downloads and sharing always use the original file.
+
+PDF (32 MiB), Office/ZIP (16 MiB), and media (256 MiB) previews reuse the authenticated download transport. They require a tap above 4 MiB, in data saver mode or for any media. ZIP listings read only the directory; Office readers expand bounded XML parts only. No remote viewer service, WebView, scripts or formula evaluation are involved. PDFium is bundled at build time (native binaries on the first build; bundled WASM on web).
+
+```sh
+flutter test test/file_preview_data_test.dart test/file_preview_test.dart test/file_preview_io_test.dart test/file_exports_test.dart
+flutter test --platform chrome --wasm test/file_preview_web_test.dart test/file_preview_data_test.dart
+```
+
 The working indicator and completed turn footer show estimated average generation speed (`≈ TPS`) for visible thought and reply text. Only time between consecutive text batches counts. Waiting for the first batch, running tools, waiting for approval and pauses longer than two seconds do not lower the speed. A single batch has no measurable rate, so TPS stays hidden. The separate elapsed timer still covers the entire turn.
 
 The footer also lets you copy the full response, reuse the prompt in the composer, or copy the turn and thought text from the overflow menu. Reusing a prompt preserves any existing draft and lets you edit it before sending.

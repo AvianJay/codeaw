@@ -26,6 +26,7 @@ import 'package:codeaw/ui/common/adaptive.dart';
 import 'package:codeaw/ui/common/app_theme.dart';
 import 'package:codeaw/ui/common/diff_view.dart';
 import 'package:codeaw/ui/common/markdown.dart';
+import 'package:codeaw/ui/files/file_view_page.dart';
 import 'package:codeaw/ui/pair/pair_page.dart';
 import 'package:codeaw/ui/remote_desktop/desktop_stream_settings.dart';
 import 'package:codeaw/ui/remote_desktop/remote_desktop_gesture_guide.dart';
@@ -168,6 +169,50 @@ void main() {
     await _font('MaterialIcons', ['$_sdkFonts/materialicons-regular.otf']);
     await _font('NotoSansTC', ['C:/Windows/Fonts/NotoSansTC-VF.ttf']);
     await _font('monospace', ['C:/Windows/Fonts/CascadiaMono.ttf', 'C:/Windows/Fonts/consola.ttf']);
+  });
+
+  testWidgets('file previews on a phone', (tester) async {
+    for (final (name, filename, brightness, text) in [
+      ('file-table', '十二月支出.csv', Brightness.light, '''
+日期,項目,類別,金額
+12/01,咖啡,餐飲,85
+12/02,捷運,交通,40
+12/03,書籍,學習,380
+12/04,午餐,餐飲,120
+12/05,車票,交通,760
+12/06,筆記本,文具,65
+12/07,雨傘,日用,290
+12/08,早餐,餐飲,75
+12/09,影印,文具,20
+12/10,公車,交通,15
+12/11,晚餐,餐飲,240
+12/12,明信片,文具,45
+12/13,咖啡豆,餐飲,420
+12/14,電影票,休閒,300
+12/15,手機費,通訊,499
+12/16,單車,交通,25'''),
+      ('file-reader', '行程筆記.html', Brightness.dark, '''
+<!doctype html><html><body><h1>大稻埕散步日記</h1>
+<p>從北門出發，沿著老街慢慢走到淡水河邊。這一天只排了三站，留點時間逛逛巷弄裡的小店。</p>
+<h2>上午 · 老街與市場</h2><p>先去市場吃碗熱湯麵，再到布市挑幾塊花布。街屋立面有很多細緻的花紋，抬頭才看得見。</p>
+<h2>下午 · 茶行</h2><p>坐在靠窗的位置喝一壺烏龍茶，記下喜歡的香氣。離開前帶走一小包茶葉，回家也能泡。</p>
+<h2>傍晚 · 河岸</h2><p>沿著河堤散步，等水面從金色慢慢轉藍。</p></body></html>'''),
+      ('file-json', 'project.json', Brightness.dark,
+       '{"project":"明信片小舖","version":3,"locales":["繁體中文","English"],"pages":[{"title":"首頁","published":true},{"title":"關於我們","published":false}]}'),
+    ]) {
+      final h = _Harness(replies: {'_codeaw/fs/read': {'text': text, 'binary': false}});
+      tester.view.physicalSize = const Size(1080, 2160);
+      tester.view.devicePixelRatio = 2.625;
+      addTearDown(tester.view.reset);
+      await tester.pumpWidget(h.wrap(const Scaffold(), brightness: brightness));
+      tester.state<NavigatorState>(find.byType(Navigator)).push(
+        MaterialPageRoute<void>(builder: (_) => FileViewPage(path: 'D:/文件/$filename')),
+      );
+      await tester.pumpAndSettle();
+      await _capture(tester, name);
+      await tester.pumpWidget(const SizedBox.shrink());
+      h.state.dispose();
+    }
   });
 
   testWidgets('sessions list', (tester) async {

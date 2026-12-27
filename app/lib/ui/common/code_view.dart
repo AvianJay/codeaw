@@ -17,6 +17,8 @@ const _extToLang = <String, String>{
   'json': 'json', 'yaml': 'yaml', 'yml': 'yaml', 'toml': 'ini', 'ini': 'ini', 'xml': 'xml', 'html': 'xml', 'svg': 'xml',
   'css': 'css', 'scss': 'scss', 'less': 'less', 'md': 'markdown', 'sql': 'sql', 'gradle': 'gradle', 'dockerfile': 'dockerfile',
   'vue': 'xml', 'diff': 'diff', 'patch': 'diff',
+  'markdown': 'markdown', 'mdown': 'markdown', 'mkd': 'markdown', 'htm': 'xml',
+  'jsonl': 'json', 'ndjson': 'json', 'geojson': 'json', 'ipynb': 'json',
 };
 
 const _aliases = <String, String>{
@@ -58,7 +60,7 @@ TextSpan highlightSpan(String code, String? language, TextStyle base, Brightness
 
 TextStyle monoStyle(BuildContext context, {double size = 12.5, Color? color}) => TextStyle(
       fontFamily: 'monospace',
-      fontFamilyFallback: const ['Roboto Mono', 'Noto Sans Mono', 'Courier'],
+      fontFamilyFallback: [...?Theme.of(context).textTheme.bodyMedium?.fontFamilyFallback, 'Roboto Mono', 'Noto Sans Mono', 'Courier'],
       fontSize: size,
       height: 1.35,
       color: color ?? Theme.of(context).colorScheme.onSurface,

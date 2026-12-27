@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:js_interop';
 import 'dart:js_interop_unsafe';
+import 'dart:typed_data';
 import 'dart:ui';
 
 import 'package:web/web.dart' as web;
@@ -9,6 +10,9 @@ import '../acp/jsonrpc.dart';
 import 'file_download.dart';
 
 final _blobs = <String, web.Blob>{};
+
+Future<Uint8List> readDownloadBytes(DownloadedFile file) async =>
+    (await _blobs[file.path]!.arrayBuffer().toDart).toDart.asUint8List();
 
 Future<DownloadedFile> fetchDownload(
   Uri uri,
