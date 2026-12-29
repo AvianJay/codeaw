@@ -129,6 +129,23 @@ void main() {
 
   setUp(() => FlutterSecureStorage.setMockInitialValues({}));
 
+  testWidgets('Termux shortcut replaces a pending remote pairing and still requires a code', (tester) async {
+    final state = _state();
+    addTearDown(state.dispose);
+    state.pendingPairing = PairingLink(['ws://remote:7860/acp'], 'example', 'remote', bootstrap: 'fixture');
+    await tester.pumpWidget(AppScope(state: state, child: const MaterialApp(home: PairPage())));
+    await tester.pumpAndSettle();
+    final fields = find.byType(TextField);
+    expect(tester.widget<TextField>(fields.at(1)).controller!.text, 'example');
+    await tester.tap(find.text('使用本機 Termux'));
+    await tester.pumpAndSettle();
+    expect(tester.widget<TextField>(fields.first).controller!.text, 'ws://127.0.0.1:7860/acp');
+    expect(tester.widget<TextField>(fields.at(1)).controller!.text, isEmpty);
+    expect(tester.widget<TextField>(fields.at(1)).focusNode!.hasFocus, isTrue);
+    expect(state.host, isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
   test('a stale switcher row cannot re-add a forgotten device grant', () async {
     final main = _host('first').withUrls(['wss://primary/acp'], bridgeId: 'main');
     final grant = HostConfig(

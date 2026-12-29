@@ -197,6 +197,20 @@ Widget _wrap(AppState state, Widget child) => AppScope(
 );
 
 void main() {
+  testWidgets('a Bridge without PTY support cannot open a tab from a deep link', (tester) async {
+    final client = _TerminalClient();
+    expect(client.supportsTerminal, isTrue);
+    client.supportsTerminal = false;
+    final state = _state(client);
+    addTearDown(client.dispose);
+    addTearDown(state.terminals!.dispose);
+    await tester.pumpWidget(_wrap(state, const TerminalPage(cwd: _cwd)));
+    await tester.pumpAndSettle();
+    expect(find.text('這台 Bridge 不支援互動式終端機'), findsOneWidget);
+    expect(client.opens, isEmpty);
+    expect(state.terminals!.canCreate, isFalse);
+  });
+
   test('inbox links attach only the selected tab; a stale ID never starts a shell', () async {
     final client = _TerminalClient();
     addTearDown(client.dispose);

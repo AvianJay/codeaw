@@ -195,18 +195,20 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
                           icon: Icon(Icons.donut_large_rounded),
                           label: Text('用量'),
                         ),
-                        const NavigationRailDestination(
-                          icon: Icon(Icons.terminal_rounded),
-                          label: Text('終端機'),
+                        NavigationRailDestination(
+                          disabled: state.client?.supportsTerminal == false,
+                          icon: const Icon(Icons.terminal_rounded),
+                          label: const Text('終端機'),
                         ),
                         const NavigationRailDestination(
                           icon: Icon(Icons.settings_outlined),
                           selectedIcon: Icon(Icons.settings_rounded),
                           label: Text('設定'),
                         ),
-                        const NavigationRailDestination(
-                          icon: Icon(Icons.desktop_windows_outlined),
-                          label: Text('桌面'),
+                        NavigationRailDestination(
+                          disabled: state.client?.supportsRemoteDesktop == false,
+                          icon: const Icon(Icons.desktop_windows_outlined),
+                          label: const Text('桌面'),
                         ),
                         if (state.client?.companion?.enabled == true)
                           NavigationRailDestination(

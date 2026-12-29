@@ -5,6 +5,7 @@ import type { PathGuard } from "../server/ext.js";
 import type { ClientHandle } from "../session/manager.js";
 import { spawnShell, type AttachCommand, type ShellProcess } from "./pty.js";
 import { Tmux, type ManagedTab, type TmuxOptions } from "./tmux.js";
+import { termux } from "../util/termux.js";
 
 const MAX_HISTORY = 512 * 1024;
 const MAX_TERMINALS = 8;
@@ -119,12 +120,13 @@ export class TerminalManager {
         backend: s.managed ? "tmux" : "pty",
       })),
       activeTerminalId: this.active.get(owner),
-      maxTerminals: MAX_TERMINALS,
+      maxTerminals: termux ? 0 : MAX_TERMINALS,
       tmuxAvailable: !!this.tmux,
     };
   }
 
   open(owner: string, client: ClientHandle, params: Record<string, unknown>) {
+    if (termux) throw acp.RequestError.invalidParams(undefined, "Interactive terminals are not available on Termux");
     this.discover(owner);
     const cols = dimension(params.cols, 80);
     const rows = dimension(params.rows, 24);

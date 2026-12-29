@@ -13,6 +13,7 @@ import { BridgeUpdater, verifiedBridgeInstaller } from "../updater.js";
 import { VERSION, BUILD_NUMBER, UPDATE_CHANNEL } from "../version.js";
 import { manageDesktopService } from "../remote-desktop/service.js";
 import { logger } from "../util/log.js";
+import { termux } from "../util/termux.js";
 export type DesktopPage = "pair" | "settings" | "devices" | "agents" | "updates";
 
 const log = logger("runtime");
@@ -35,7 +36,7 @@ export class BridgeRuntime {
   constructor(public loaded: LoadedConfig, private options: BridgeOptions = {}, private onQuit: () => void = () => undefined) {
     this.installer = new AgentInstaller(loaded.file, (agent) => this.serialize(async () => registerInstalledAgent(loaded.file, agent)));
     this.updater = new BridgeUpdater(loaded.file);
-    this.autoUpdate = options.autoUpdate ?? true;
+    this.autoUpdate = !termux && (options.autoUpdate ?? true);
     this.agentUpdater = new AgentAutoUpdater(loaded.file, {
       live: () => this.state === "running" ? this.bridge : undefined,
       commit: (agent) => this.serialize(async () => registerInstalledAgent(loaded.file, agent)),
@@ -122,6 +123,10 @@ export class BridgeRuntime {
   }
 
   private async handle(request: ControlRequest): Promise<unknown> {
+    if (termux && !["status", "pair", "pairingStatus", "stop", "restart", "devices", "revoke",
+      "denStatus", "denRefresh", "denRuns"].includes(request.command)) {
+      throw new Error("This control is unavailable on Termux");
+    }
     switch (request.command) {
       case "status": return this.status();
       // Local IPC only. Pairing and selection edits never traverse an HTTP

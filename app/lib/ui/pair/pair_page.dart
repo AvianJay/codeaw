@@ -23,6 +23,7 @@ class PairPage extends StatefulWidget {
 class _PairPageState extends State<PairPage> {
   final _url = TextEditingController();
   final _code = TextEditingController();
+  final _codeFocus = FocusNode();
   final _name = TextEditingController(
     text: kIsWeb
         ? '瀏覽器'
@@ -47,6 +48,7 @@ class _PairPageState extends State<PairPage> {
   void dispose() {
     _url.dispose();
     _code.dispose();
+    _codeFocus.dispose();
     _name.dispose();
     super.dispose();
   }
@@ -78,6 +80,17 @@ class _PairPageState extends State<PairPage> {
   }
 
   PairingLink? _pending;
+
+  void _useTermux() {
+    setState(() {
+      // Never send another host's QR bootstrap or code to the local listener.
+      _pending = null;
+      _error = null;
+      _code.clear();
+      _url.text = 'ws://127.0.0.1:7860/acp';
+    });
+    _codeFocus.requestFocus();
+  }
 
   Future<void> _scan() async {
     final raw = await Navigator.of(context).push<String>(MaterialPageRoute(builder: (_) => const _ScanPage()));
@@ -143,6 +156,7 @@ class _PairPageState extends State<PairPage> {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final android = !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
     final paired = AppScope.of(context).paired;
     return Scaffold(
       appBar: AppBar(
@@ -165,7 +179,7 @@ class _PairPageState extends State<PairPage> {
       body: ContentScrollFrame(maxWidth: 560, padding: const EdgeInsets.all(20), builder: (context, padding) => ListView(
         padding: padding,
         children: [
-          Text('在電腦上執行', style: Theme.of(context).textTheme.titleMedium),
+          Text(android ? '在電腦或本機 Termux 執行' : '在電腦上執行', style: Theme.of(context).textTheme.titleMedium),
           const SizedBox(height: 8),
           Container(
             padding: const EdgeInsets.all(12),
@@ -173,7 +187,16 @@ class _PairPageState extends State<PairPage> {
             child: const SelectableText('codeaw-bridge pair', style: TextStyle(fontFamily: 'monospace')),
           ),
           const SizedBox(height: 8),
-          Text(_desktop ? '輸入 bridge 網址與配對碼，或從本機系統匣選擇「開啟 App」。' : kIsWeb ? '這台裝置需先連上 Tailscale，再輸入電腦上的配對碼或掃描 QR code。' : '手機需先開啟 Tailscale，再掃描終端機上的 QR code。', style: TextStyle(color: scheme.outline)),
+          Text(
+            android
+                ? '連電腦時，請開啟 Tailscale 並掃描 QR code。連本機 Termux 時，請先執行 codeaw-bridge start，再輸入配對碼，不需 VPN。'
+                : _desktop
+                ? '輸入 bridge 網址與配對碼，或從本機系統匣選擇「開啟 App」。'
+                : kIsWeb
+                ? '這台裝置需先連上 Tailscale，再輸入電腦上的配對碼或掃描 QR code。'
+                : '手機需先開啟 Tailscale，再掃描終端機上的 QR code。',
+            style: TextStyle(color: scheme.outline),
+          ),
           if (!_secureBrowser)
             Padding(
               padding: const EdgeInsets.only(top: 12),
@@ -187,6 +210,12 @@ class _PairPageState extends State<PairPage> {
               label: const Text('掃描 QR code'),
               style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(52)),
             ),
+            if (android)
+              TextButton.icon(
+                onPressed: _busy ? null : _useTermux,
+                icon: const Icon(Icons.phone_android_rounded),
+                label: const Text('使用本機 Termux'),
+              ),
             const SizedBox(height: 28),
             Row(children: [
               const Expanded(child: Divider()),
@@ -204,6 +233,7 @@ class _PairPageState extends State<PairPage> {
           const SizedBox(height: 12),
           TextField(
             controller: _code,
+            focusNode: _codeFocus,
             textCapitalization: TextCapitalization.characters,
             autocorrect: false,
             decoration: const InputDecoration(labelText: '配對碼', hintText: 'XXXX-XXXX'),

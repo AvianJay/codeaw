@@ -30,6 +30,7 @@ class TerminalHub extends ChangeNotifier {
   List<ShellController> get controllers => List.unmodifiable(_controllers);
   bool get canCreate =>
       client.isOnline &&
+      client.supportsTerminal &&
       initialized &&
       !loading &&
       error == null &&
@@ -74,7 +75,7 @@ class TerminalHub extends ChangeNotifier {
       _refreshing ??= _refresh().whenComplete(() => _refreshing = null);
 
   Future<void> _refresh() async {
-    if (_disposed || !client.isOnline) return;
+    if (_disposed || !client.isOnline || !client.supportsTerminal) return;
     loading = true;
     error = null;
     notifyListeners();

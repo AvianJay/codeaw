@@ -8,6 +8,7 @@ import { codeawHome, expandHome } from "./util/paths.js";
 import { DEFAULT_COMPANION_PERSONA, hasLegacyCompanionIdentity, LEGACY_COMPANION_PERSONALITY, personaLimits, PERSONA_PRESETS } from "./companion/persona.js";
 import { ChannelsSchema } from "./companion/channels/config.js";
 import { resolveCommand } from "./util/environment.js";
+import { checkTermuxPath, termux } from "./util/termux.js";
 import { AutoAcceptModeSchema } from "./session/auto-accept.js";
 
 const AgentConfigSchema = z.object({
@@ -219,6 +220,7 @@ export function defaultConfigFile(): string {
 }
 
 export function loadConfig(file = defaultConfigFile()): LoadedConfig {
+  checkTermuxPath(file);
   const raw = YAML.parse(fs.readFileSync(file, "utf8")) ?? {};
   const parsed = ConfigSchema.safeParse(raw);
   if (!parsed.success) {
@@ -228,6 +230,14 @@ export function loadConfig(file = defaultConfigFile()): LoadedConfig {
   const config = parsed.data;
   const home = path.dirname(file);
   const dataDir = path.resolve(home, expandHome(config.dataDir ?? "data"));
+  if (termux) {
+    checkTermuxPath(dataDir);
+    for (const workspace of config.workspaces) checkTermuxPath(workspace);
+    if (config.filesystem.allowAllPaths) throw new Error("Termux requires explicit workspaces");
+    if (config.listen.hosts !== "auto" && config.listen.hosts.some(h => h !== "127.0.0.1")) {
+      throw new Error("The Termux Bridge only supports 127.0.0.1");
+    }
+  }
   return { config, file, home, dataDir };
 }
 
@@ -271,7 +281,20 @@ export function detectAgents(): Record<string, AgentConfig> {
 
 /** Writes a commented starter config. Returns false when one already exists. */
 export function writeDefaultConfig(file = defaultConfigFile()): boolean {
+  checkTermuxPath(file);
   if (fs.existsSync(file)) return false;
+  if (termux) {
+    const workspace = path.join(os.homedir(), "projects");
+    checkTermuxPath(workspace);
+    fs.mkdirSync(workspace, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(file, YAML.stringify({
+      listen: { hosts: ["127.0.0.1"], port: 7860 },
+      workspaces: [workspace], agents: {}, autoUpdateAgents: false,
+      companion: { enabled: true, mode: "ask", briefing: { enabled: false }, checkins: { enabled: false } },
+    }), { flag: "wx", mode: 0o600 });
+    return true;
+  }
   const agents = detectAgents();
   const topic = "codeaw-" + crypto.randomBytes(12).toString("hex");
   const doc = {

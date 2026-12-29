@@ -79,7 +79,7 @@ class _TerminalPageState extends State<TerminalPage> {
   }
 
   Future<void> _loadRoots() async {
-    if (!_client.isOnline || _loadingRoots) return;
+    if (!_client.isOnline || !_client.supportsTerminal || _loadingRoots) return;
     setState(() {
       _loadingRoots = true;
       _error = null;
@@ -119,6 +119,12 @@ class _TerminalPageState extends State<TerminalPage> {
   }
 
   Widget _buildPage(BuildContext context) {
+    if (!_client.supportsTerminal) {
+      return Scaffold(
+        appBar: AppBar(title: const Text('終端機')),
+        body: const Center(child: Text('這台 Bridge 不支援互動式終端機')),
+      );
+    }
     final c = _shell;
     final state = AppScope.of(context);
     final owner = state.showBridgeOwner ? state.bridgeLabel(_client.host) : null;

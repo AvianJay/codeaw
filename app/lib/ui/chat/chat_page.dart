@@ -178,7 +178,7 @@ class _ChatPageState extends State<ChatPage> {
                     ),
                   if (c.desktopSync && !c.desktopConnected)
                     IconButton(tooltip: '重新連接桌面', icon: const Icon(Icons.sync_rounded), onPressed: c.loading ? null : () => c.attach()),
-                  if (!compact)
+                  if (!compact && c.client.supportsTerminal)
                     IconButton(
                       tooltip: '終端機',
                       icon: const Icon(Icons.terminal_rounded),
@@ -230,7 +230,7 @@ class _ChatPageState extends State<ChatPage> {
                       const PopupMenuItem(value: 'usage', child: Text('CPA 用量')),
                       if (subagentCount > 0 && quotaConfigured && constraints.maxWidth < 430) const PopupMenuItem(value: 'subagents', child: Text('所有子代理')),
                       if (quotaConfigured && constraints.maxWidth < 360) PopupMenuItem(value: 'files', enabled: c.cwd.isNotEmpty, child: const Text('檔案')),
-                      if (compact) PopupMenuItem(value: 'terminal', enabled: c.cwd.isNotEmpty, child: const Text('終端機')),
+                      if (compact && c.client.supportsTerminal) PopupMenuItem(value: 'terminal', enabled: c.cwd.isNotEmpty, child: const Text('終端機')),
                       if (compact && !c.projectless) PopupMenuItem(value: 'git', enabled: c.cwd.isNotEmpty, child: const Text('Git 變更')),
                       const PopupMenuItem(value: 'reimport', child: Text('從電腦重新載入歷史')),
                       PopupMenuItem(value: 'close', child: Text(c.desktopSync ? '停止桌面同步' : '釋放 agent 資源')),

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart' show TargetPlatform, defaultTargetPlatform, kIsWeb;
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:http/http.dart' as http;
 
@@ -314,6 +315,10 @@ Future<HostConfig> pairWithBridge(PairingLink link, String deviceName, {HostConf
     }
   } finally {
     client.close();
+  }
+  if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android &&
+      link.urls.isNotEmpty && link.urls.every((url) => Uri.tryParse(url)?.host == '127.0.0.1')) {
+    throw PairingException('連不上本機 Bridge。請確認 Termux 中的 codeaw-bridge start 仍在執行，且連接埠正確。');
   }
   throw PairingException('連不上 bridge。請確認手機已連上 Tailscale、電腦上的 bridge 正在執行。\n${errors.join('\n')}');
 }

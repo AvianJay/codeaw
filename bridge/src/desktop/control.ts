@@ -3,6 +3,7 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { termux } from "../util/termux.js";
 
 export interface ControlRequest { command: string; [key: string]: unknown }
 const MAX_MESSAGE = 128 * 1024;
@@ -11,9 +12,9 @@ const MAX_MESSAGE = 128 * 1024;
 export function controlAddress(file: string): string {
   const absolute = path.resolve(file);
   const key = crypto.createHash("sha256").update(process.platform === "win32" ? absolute.toLowerCase() : absolute).digest("hex").slice(0, 24);
-  return process.platform === "win32"
-    ? `\\\\.\\pipe\\codeaw-${key}`
-    : path.join(os.tmpdir(), `codeaw-${process.getuid?.() ?? "user"}-${key}`, "control.sock");
+  if (process.platform === "win32") return `\\\\.\\pipe\\codeaw-${key}`;
+  const tmp = termux ? path.join(termux, "tmp") : os.tmpdir();
+  return path.join(tmp, `codeaw-${process.getuid?.() ?? "user"}-${key}`, "control.sock");
 }
 
 export function requestControl<T = any>(file: string, request: ControlRequest, timeout = 15_000): Promise<T> {

@@ -19,6 +19,7 @@ import { SessionStore } from "./session/store.js";
 import { AutoAcceptStore, baseAutoAcceptFromConfig } from "./session/auto-accept.js";
 import { logger } from "./util/log.js";
 import { tailscaleIPv4 } from "./util/tailscale.js";
+import { termux } from "./util/termux.js";
 import { TerminalManager } from "./terminal/manager.js";
 import { AgentTerminals } from "./terminal/agent.js";
 import { terminalDirectory } from "./terminal/tmux.js";
@@ -85,6 +86,8 @@ export interface Bridge {
 
 export async function startBridge(loaded: LoadedConfig, opts: BridgeOptions = {}): Promise<Bridge> {
   const { config, home, dataDir } = loaded;
+  // Pin all starts, restarts and retries, including legacy "auto" configs.
+  if (termux) opts = { ...opts, hosts: ["127.0.0.1"], updater: undefined };
   let gateway = gatewayRegistration(loaded.file);
   opts = { ...opts, gatewayPipe: opts.gatewayPipe ?? gateway?.backendPipe };
   const webRoot = opts.webRoot ?? findWebRoot();
@@ -99,7 +102,7 @@ export async function startBridge(loaded: LoadedConfig, opts: BridgeOptions = {}
       delegate: config.mcp.enabled && config.mcp.conversations && !!manager.mcp,
     }),
     delegate: (id, payload) => manager.peerConversation(id, payload),
-    terminal: (id, generation, grantId, payload) => {
+    terminal: termux ? undefined : (id, generation, grantId, payload) => {
       agentTerminals ??= new AgentTerminals(guard,
         (peer, epoch, grant) => subbridges.permitsTerminal(peer, epoch, grant));
       return manager.peerTerminal(agentTerminals, id, generation, grantId, payload);

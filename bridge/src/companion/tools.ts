@@ -8,6 +8,7 @@ import type * as acp from "@agentclientprotocol/sdk";
 import { isInside, realPath } from "../util/paths.js";
 import type { LoadedConfig } from "../config.js";
 import { desktopEnvironment } from "../util/environment.js";
+import { termux } from "../util/termux.js";
 import { nativeFiles } from "./native-files.js";
 import { imageTool } from "./image-tool.js";
 import { personaTool } from "./persona.js";
@@ -153,6 +154,9 @@ interface Job { id: string; runId?: string; owner: string; command: string; chil
 const jobs = new Map<string, Job>();
 
 function shellInvocation(command: string): { file: string; args: string[] } {
+  // Termux supplies PATH and the execution environment. A login shell can
+  // replace them, run interactive startup files or change the project's cwd.
+  if (termux) return { file: path.join(termux, "bin/bash"), args: ["-c", command] };
   if (process.platform === "win32") {
     // UTF-8 output keeps Chinese text intact on Windows PowerShell 5.1.
     const prefix = "[Console]::OutputEncoding=[Text.Encoding]::UTF8;$OutputEncoding=[Text.Encoding]::UTF8;$ProgressPreference='SilentlyContinue';";

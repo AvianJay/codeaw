@@ -177,13 +177,14 @@ class _FilesPageState extends State<FilesPage> {
                       title: Text('新增資料夾'),
                     ),
                   ),
-                  const PopupMenuItem(
-                    value: 'terminal',
-                    child: ListTile(
-                      leading: Icon(Icons.terminal_rounded),
-                      title: Text('終端機'),
+                  if (AppScope.read(context).client?.supportsTerminal == true)
+                    const PopupMenuItem(
+                      value: 'terminal',
+                      child: ListTile(
+                        leading: Icon(Icons.terminal_rounded),
+                        title: Text('終端機'),
+                      ),
                     ),
-                  ),
                   PopupMenuItem(
                     value: 'hidden',
                     child: ListTile(

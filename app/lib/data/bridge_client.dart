@@ -175,6 +175,9 @@ class BridgeClient extends ChangeNotifier {
   /// The bridge can branch a chat from an edited, already sent message.
   bool supportsPromptEditing = false;
   bool supportsFileArchives = false;
+  // Older Bridges predate these capability flags.
+  bool supportsTerminal = true;
+  bool supportsRemoteDesktop = true;
   bool supportsAutoAccept = false;
   AutoAcceptConfig autoAccept = const AutoAcceptConfig();
   BridgeUpdateInfo? bridgeUpdate;
@@ -346,6 +349,8 @@ class BridgeClient extends ChangeNotifier {
         companion = CompanionBrief.fromJson(meta?['companion']);
         supportsPromptEditing = meta?['editPrompts'] == true;
         supportsFileArchives = meta?['fileArchives'] == true;
+        supportsTerminal = meta?['terminal'] != false;
+        supportsRemoteDesktop = meta?['remoteDesktop'] != false;
         final autoAcceptConfig = AutoAcceptConfig.fromJson(meta?['autoAccept']);
         supportsAutoAccept = autoAcceptConfig != null;
         autoAccept = autoAcceptConfig ?? const AutoAcceptConfig();

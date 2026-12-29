@@ -27,6 +27,7 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "smoke": "tsx scripts/smoke.ts",
+    "smoke:termux": "node scripts/termux-smoke.mjs",
     "smoke:omp": "tsx scripts/omp-smoke.ts",
     "smoke:terminal": "tsx scripts/terminal-smoke.ts",
     "smoke:terminal:web": "tsx scripts/terminal-web-smoke.ts",

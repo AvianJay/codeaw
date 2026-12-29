@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { controlAddress, runningStatus } from "./control.js";
 import { DIALOG_SCRIPT } from "./windows-dialogs.js";
 import { desktopEnvironment } from "../util/environment.js";
+import { termux } from "../util/termux.js";
 import { writeFileAtomic } from "../util/paths.js";
 import { launchWindowsProcess, windowsLauncher } from "./windows-launcher.js";
 
@@ -80,7 +81,9 @@ export function bridgeInvocation(): { executable: string; args: string[] } {
   if (bundled) return { executable: process.execPath, args: [] };
   const entry = fileURLToPath(new URL("../index.js", import.meta.url));
   const source = !fs.existsSync(entry);
-  return { executable: process.execPath, args: [...(source && !process.versions.bun ? ["--import", import.meta.resolve("tsx")] : []),
+  // With termux-exec, /proc/self/exe (and process.execPath) can be linker64.
+  const executable = termux ? path.join(termux, "bin/node") : process.execPath;
+  return { executable, args: [...(source && !process.versions.bun ? ["--import", import.meta.resolve("tsx")] : []),
     source ? entry.replace(/\.js$/, ".ts") : entry] };
 }
 

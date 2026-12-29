@@ -23,6 +23,7 @@ import { manageDesktopService } from "./remote-desktop/service.js";
 import { gatewayRegistration } from "./remote-desktop/gateway-config.js";
 import { MCP_EXTERNAL_COMMAND, MCP_STDIO_COMMAND, runExternalMcpStdio, runMcpStdio } from "./mcp/stdio.js";
 import { leaveClaudeSession } from "./util/environment.js";
+import { checkTermuxPath, termux } from "./util/termux.js";
 import { enroll, Identity } from "./subbridge/identity.js";
 
 const log = logger("main");
@@ -63,12 +64,25 @@ Options:
   -h, --help           Show this help
 `;
 
+const TERMUX_COMMANDS = ["start", "init", "status", "stop", "restart", "pair", "devices", "revoke", "den"];
+const TERMUX_HELP = `codeaw-bridge ${VERSION} · Termux
+
+Usage: codeaw-bridge [${TERMUX_COMMANDS.join("|")}] [--config <file>] [--port <port>]
+Run start in the foreground. Pair this phone manually at ws://127.0.0.1:7860/acp
+(default port). Use pair in a second Termux session for a new one-time code.
+Projects: ~/projects · Settings: ${defaultConfigFile()}
+`;
+
 function ensureConfig(file: string): LoadedConfig {
   if (writeDefaultConfig(file)) log.info(`created ${file}`);
   return loadConfig(file);
 }
 
 async function printPairing(pair: Awaited<ReturnType<typeof createPairing>>): Promise<void> {
+  if (termux) {
+    process.stdout.write(`\n  在同一支手機開啟 codeaw → 手動配對（5 分鐘內有效、只能用一次）\n  網址 ${pair.urls[0]}\n  配對碼 ${pair.code}\n\n`);
+    return;
+  }
   process.stdout.write("\n" + await terminalQr(pair.link));
   process.stdout.write("\n  用 codeaw App 掃描上方 QR code 配對（5 分鐘內有效、只能用一次）\n");
   process.stdout.write(`  手動輸入：網址 ${pair.urls[0]}\n            配對碼 ${pair.code}\n\n`);
@@ -84,12 +98,19 @@ async function main(): Promise<void> {
     headless: { type: "boolean" }, debug: { type: "boolean" }, help: { type: "boolean", short: "h" },
     channel: { type: "string" },
   } });
-  if (values.help) { process.stdout.write(HELP); return; }
+  if (values.help) { process.stdout.write(termux ? TERMUX_HELP : HELP); return; }
   if (values.debug) setLogLevel("debug");
   const inherited = leaveClaudeSession();
   if (inherited.length && positionals[0] !== "subbridge") log.info(`started from a Claude Code session; not passing its ${inherited.length} session variables to agents`);
   const file = path.resolve(values.config ?? defaultConfigFile());
   const command = positionals[0] ?? (["win32", "darwin"].includes(process.platform) ? "tray" : "start");
+  if (termux) {
+    checkTermuxPath(file);
+    process.umask(0o077);
+    if (values.background || values.tray || values.window || !TERMUX_COMMANDS.includes(command)) {
+      throw new Error("Not supported on Termux. Run codeaw-bridge --help for foreground commands.");
+    }
+  }
   const port = values.port === undefined ? undefined : Number(values.port);
   if (port !== undefined && (!Number.isInteger(port) || port < 0 || port > 65535)) throw new Error("Port must be an integer from 0 to 65535");
   if (values.tray || command === "tray" || command === "settings" || values.window) {

@@ -39,6 +39,8 @@ Android App ══ WebSocket（ACP + codeaw 擴充）══▶ bridge（電腦�
 
 ## 1. 電腦端（bridge）
 
+**Android 同機使用（Termux 實驗版）**：手機也可以自己執行 Bridge。使用原生 Termux Node.js 與主機預先建置的 JS，不需要 root、PRoot 或 Tailscale。此版本只監聽 `127.0.0.1`，支援夥伴、經批准的 shell 指令、專案檔案與 Git，不含互動式終端機。請參閱 [Termux 建置與配對](docs/termux-plan.md)，不要使用下方的 Linux 安裝器。
+
 需求：[Tailscale](https://tailscale.com/download)，以及要用的 agent 的 ACP adapter。下列 npm 安裝方式與從原始碼執行 bridge 需要 Node ≥ 22.12（22.12 版需設定 `NODE_OPTIONS=--experimental-sqlite`，建議使用 22.13 以上）；預先編譯的 bridge 安裝包內含 runtime：
 
 ```powershell

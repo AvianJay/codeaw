@@ -409,18 +409,22 @@ class _SessionsPageState extends State<SessionsPage> {
                 padding: const EdgeInsets.all(8),
                 child: Row(
                   children: [
-                    Expanded(
-                      child: TextButton.icon(
-                        onPressed: () => _navigate('/terminal'),
-                        icon: const Icon(Icons.terminal_rounded, size: 18),
-                        label: const Text('終端機'),
+                    if (client.supportsTerminal)
+                      Expanded(
+                        child: TextButton.icon(
+                          onPressed: () => _navigate('/terminal'),
+                          icon: const Icon(Icons.terminal_rounded, size: 18),
+                          label: const Text('終端機'),
+                        ),
+                      )
+                    else
+                      const Spacer(),
+                    if (client.supportsRemoteDesktop)
+                      IconButton(
+                        tooltip: '遠端桌面',
+                        icon: const Icon(Icons.desktop_windows_outlined),
+                        onPressed: () => _navigate('/desktop'),
                       ),
-                    ),
-                    IconButton(
-                      tooltip: '遠端桌面',
-                      icon: const Icon(Icons.desktop_windows_outlined),
-                      onPressed: () => _navigate('/desktop'),
-                    ),
                     IconButton(
                       tooltip: '用量與額度',
                       icon: const Icon(Icons.donut_large_rounded),
@@ -480,21 +484,23 @@ class _SessionsPageState extends State<SessionsPage> {
               ],
             ),
             actions: [
-              IconButton(
-                icon: const Icon(Icons.desktop_windows_outlined),
-                tooltip: '遠端桌面',
-                onPressed: () => context.push('/desktop'),
-              ),
+              if (client.supportsRemoteDesktop)
+                IconButton(
+                  icon: const Icon(Icons.desktop_windows_outlined),
+                  tooltip: '遠端桌面',
+                  onPressed: () => context.push('/desktop'),
+                ),
               IconButton(
                 icon: const Icon(Icons.donut_large_rounded),
                 tooltip: '用量與額度',
                 onPressed: () => context.push('/usage'),
               ),
-              IconButton(
-                icon: const Icon(Icons.terminal_rounded),
-                tooltip: '終端機',
-                onPressed: () => context.push('/terminal'),
-              ),
+              if (client.supportsTerminal)
+                IconButton(
+                  icon: const Icon(Icons.terminal_rounded),
+                  tooltip: '終端機',
+                  onPressed: () => context.push('/terminal'),
+                ),
               IconButton(
                 icon: const Icon(Icons.settings_outlined),
                 tooltip: '設定',

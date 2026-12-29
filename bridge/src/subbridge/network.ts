@@ -5,6 +5,7 @@ import { VERSION } from "../version.js";
 import { ToolError } from "../mcp/tools.js";
 import { PeerRejected } from "../mcp/peers.js";
 import type { TerminalTarget } from "../mcp/terminal.js";
+import { termux } from "../util/termux.js";
 import { Identity, type Link } from "./identity.js";
 import { receive, send } from "./transport.js";
 
@@ -88,7 +89,7 @@ export class Subbridges extends Identity {
     return {
       versions: [1], version: VERSION, agents: agents.map(({ id, name }) => ({ id, name })), activeSessions,
       cpuPercent: this.usage, ramTotalBytes: os.totalmem(), ramUsedBytes: os.totalmem() - os.freemem(),
-      capabilities: ["acp", "terminal", "files", "git", ...(devices ? ["devices"] : []),
+      capabilities: ["acp", ...(termux ? [] : ["terminal"]), "files", "git", ...(devices ? ["devices"] : []),
         ...(delegate && peer.scopes.includes("delegate") ? ["delegate", "delegatePolicy"] : []),
         ...(terminalGrantId ? ["agentTerminal"] : [])],
       terminalGrantId,
@@ -153,7 +154,7 @@ export class Subbridges extends Identity {
       bridgeId: this.bridgeId, canManage,
       peers: this.links().filter(p => canManage || p.bridgeId === device.issuer?.bridgeId).map(p => ({
         ...this.summary(p), urls: p.urls, scopes: p.scopes,
-        ...(canManage && { ssh: p.ssh, allowAgentTerminal: !!this.terminalGrant(p) }),
+        ...(canManage && { ssh: p.ssh, allowAgentTerminal: this.runtime.terminal ? !!this.terminalGrant(p) : undefined }),
       })),
       devices: canManage ? this.store.list().map(({ id, name, issuer }) => ({ id, name, issuer })) : undefined,
     };
@@ -188,7 +189,7 @@ export class Subbridges extends Identity {
 
   permitsTerminal(id: string, generation: string, grantId: string): boolean {
     const peer = this.find(id);
-    return !this.stopSignal.signal.aborted && !!peer && peer.generation === generation &&
+    return !!this.runtime.terminal && !this.stopSignal.signal.aborted && !!peer && peer.generation === generation &&
       this.terminalGrant(peer) === grantId && this.runtime.describe().delegate;
   }
 
