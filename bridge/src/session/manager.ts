@@ -13,6 +13,7 @@ export { extId, parseExtId } from "./identity.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import * as acp from "@agentclientprotocol/sdk";
 import type { AgentHandlers } from "../backend/agent-process.js";
 import type { AgentBackend } from "../backend/backend.js";
@@ -43,6 +44,7 @@ import { parsePeerRequest, peerAdmission, peerLookup, PeerRejected, type Convers
 import { ToolError, isOwnToolCall, type DelegatedPermissions, type McpHost, type NotifyDelivery } from "../mcp/tools.js";
 import { isInside, normalizeSessionCwd, normalizeWindowsDrivePath, pathKey, realPath, samePath } from "../util/paths.js";
 import { normalizeToolCallPaths } from "./toolcall.js";
+import { agentCommand, parseCommand, type GoalChange } from "./commands.js";
 import { newEpoch, type SessionStore } from "./store.js";
 import { autoAcceptOption, AutoAcceptStore, isAutoAcceptMode, type AutoAcceptMode, type AutoAcceptState } from "./auto-accept.js";
 import {
@@ -94,10 +96,16 @@ export interface Turn {
   promptId: string;
   startedAt: number;
   done: Promise<acp.PromptResponse>;
-  /** A Claude cycle started by a monitor, cron job or task notification. */
+  /**
+   * Started without a prompt: a Claude cycle after a monitor, cron job or task notification,
+   * or, with `thread`, a turn Codex began by itself to go on with the chat's goal.
+   */
   autonomous?: {
     resolve: (result: acp.PromptResponse) => void;
     reject: (error: Error) => void;
+    thread?: boolean;
+    /** Settles once a stop has worked or was given up. */
+    stopping?: Promise<void>;
   };
 }
 
@@ -149,6 +157,16 @@ export class BridgeSession {
   stale = false;
   emitted?: { state: TurnState; queued: number; desktopConnected?: boolean; nativeTurnId?: string };
   metaTimer?: NodeJS.Timeout;
+  /** The thread status codex-acp last reported; undefined when the thread is not open there. */
+  threadStatus?: string;
+  threadTimer?: NodeJS.Timeout;
+  /** The chat has worked on a Codex goal, so its next turn may start without a prompt. */
+  goal = false;
+  /** Names of the commands the agent offers in this chat. */
+  commands?: Set<string>;
+  /** The state devices last got in `_codeaw/activity`, and the report of a goal's pause held back from them. */
+  reported?: TurnState;
+  idleTimer?: NodeJS.Timeout;
 
   constructor(public meta: SessionMeta) {}
 
@@ -187,6 +205,14 @@ const MOVED_SLACK_MS = 1000;
 /** A transcript that stopped mid-turn this long ago is not being written any more. */
 const ABANDONED_TURN_MS = 2 * 60_000;
 const FOLLOW_RETRY_MS = 60_000;
+/** A turn cancelled before it began still starts briefly, and the reason of a failure follows its status. */
+const THREAD_SETTLE_MS = 300;
+/** Codex takes up to about a second between two turns of a goal. */
+const GOAL_PAUSE_MS = 3000;
+/** Codex ends a cancelled turn well within this time. */
+const THREAD_STOP_MS = 1500;
+/** codex-acp refuses a change of the goal well within this time. */
+const GOAL_REFUSAL_MS = 3000;
 
 function sameJson(a: unknown, b: unknown): boolean {
   return JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
@@ -636,7 +662,7 @@ export class SessionManager implements AgentHandlers, McpHost {
     for (const timer of this.quotaTimers.values()) clearTimeout(timer);
     this.quotaTimers.clear();
     for (const s of this.sessions.values()) {
-      if (s.workTimer) clearTimeout(s.workTimer);
+      for (const timer of [s.workTimer, s.threadTimer, s.idleTimer]) clearTimeout(timer);
       s.turn?.control?.close();
       for (const pr of [...s.pending.values()]) this.permissions.settle(s, pr, pr.cancelValue, undefined);
       if (s.turn?.autonomous) {
@@ -941,6 +967,8 @@ export class SessionManager implements AgentHandlers, McpHost {
       const moved = this.movedElsewhere(s);
       if (!moved || !this.turnOver(s, moved, now)) return;
       if (!(await this.catchUp(s))) return;
+      // Opening the chat made Codex go on with an active goal; closing it again would only hide that.
+      if (s.threadStatus === "active") return;
       if (!s.turn && !s.activating && !s.queue.length && !s.pending.size) await this.releaseBackend(s);
     })().finally(() => this.followingSessions.delete(s.id));
     this.followingSessions.set(s.id, follow);
@@ -1698,6 +1726,9 @@ export class SessionManager implements AgentHandlers, McpHost {
       return { parent, chat, ...live };
     };
     const { parent, chat, turn, agent, runId } = check();
+    const blocks: acp.ContentBlock[] = [{ type: "text", text: message }];
+    const command = this.commandOf(chat, agent, blocks);
+    if (command && !command.goal) throw new ToolError(`The agent runs /${command.name} only between turns. Send it with continue_conversation once the chat is idle.`);
     // The original grant covered a specific task, not a later change of instructions.
     if (turn.delegation && turn.delegation.permissions !== "user" && parent instanceof BridgeSession) {
       await this.confirmMcpAction(parent, "delegation", "插入訊息到已授權的回合",
@@ -1705,12 +1736,12 @@ export class SessionManager implements AgentHandlers, McpHost {
       if (check().turn !== turn) throw new ToolError("The authorized turn is no longer active");
     }
     const promptId = crypto.randomUUID();
-    const blocks: acp.ContentBlock[] = [{ type: "text", text: message }];
     this.logUserMessage(chat, blocks, promptId, { sourceSessionId: source, queued: true, steered: false });
     this.receipt(chat, promptId, "received");
     const cursor = `${chat.meta.epoch}:${this.ensureEntries(chat).length}:0`;
-    const outcome = await this.steerPrompt(chat, agent, runId, promptId, blocks).catch(() => {
+    const outcome = await this.steerPrompt(chat, agent, runId, promptId, blocks).catch((err) => {
       this.logUserMessage(chat, [{ type: "text", text: "" }], promptId, { queued: false });
+      if (command) throw new ToolError(errorMessage(err));
       throw new ToolError("Delivery was not confirmed. Check follow_conversation before sending again; nothing was queued.");
     });
     if (outcome !== "injected") {
@@ -1984,6 +2015,8 @@ export class SessionManager implements AgentHandlers, McpHost {
       this.orphans.set(id, list);
       return;
     }
+    this.trackThread(s, params.update);
+    if (params.update.sessionUpdate === "available_commands_update") s.commands = new Set(params.update.availableCommands.map((c) => c.name));
     if (s.suppressUpdates) return;
     this.observeAutonomousTurn(s, params.update);
     const tool = params.update;
@@ -2002,7 +2035,7 @@ export class SessionManager implements AgentHandlers, McpHost {
     // Claude emits cost only for the SDK's terminal result. Streaming usage,
     // compaction and rate-limit updates have no cost and do not end a cycle.
     const update = params.update as any;
-    if (s.turn?.autonomous && !parentToolCallId(update) && update.sessionUpdate === "usage_update" && typeof update.cost?.amount === "number") {
+    if (s.turn?.autonomous && !s.turn.autonomous.thread && !parentToolCallId(update) && update.sessionUpdate === "usage_update" && typeof update.cost?.amount === "number") {
       this.finishAutonomousTurn(s, "end_turn");
       this.startNext(s);
     }
@@ -2017,7 +2050,40 @@ export class SessionManager implements AgentHandlers, McpHost {
     const active = (update.sessionUpdate === "agent_message_chunk" || update.sessionUpdate === "agent_thought_chunk")
       ? update.content.type !== "text" || update.content.text.length > 0
       : update.sessionUpdate === "tool_call" && (update.status === "pending" || update.status === "in_progress");
-    if (!active) return;
+    if (active) this.startAutonomousTurn(s);
+  }
+
+  /**
+   * Codex starts turns by itself while a chat has an active goal: when a turn ends and when the
+   * chat is reopened. codex-acp tells about those only through the status of the thread.
+   */
+  private trackThread(s: BridgeSession, update: acp.SessionUpdate): void {
+    const status = update.sessionUpdate === "session_info_update" ? (update._meta as any)?.codex?.threadStatus?.type : undefined;
+    if (typeof status !== "string" || s.meta.connection === "desktop") return;
+    s.threadStatus = status;
+    if (status === "idle") this.syncThread(s);
+    else this.syncThreadSoon(s);
+  }
+
+  private syncThreadSoon(s: BridgeSession): void {
+    clearTimeout(s.threadTimer);
+    s.threadTimer = setTimeout(() => this.syncThread(s), THREAD_SETTLE_MS);
+    s.threadTimer.unref();
+  }
+
+  /** Begins or ends the bridge's own turn for what Codex is doing without a prompt. */
+  private syncThread(s: BridgeSession): void {
+    clearTimeout(s.threadTimer);
+    if (this.shuttingDown || s.replaying || !s.threadStatus) return;
+    if (s.threadStatus === "active") {
+      if (!s.turn) this.startAutonomousTurn(s, true);
+    } else if (s.turn?.autonomous?.thread) {
+      this.finishAutonomousTurn(s, s.threadStatus !== "idle" ? "error" : s.turn.cancelled ? "cancelled" : "end_turn");
+      this.startNext(s);
+    }
+  }
+
+  private startAutonomousTurn(s: BridgeSession, thread = false): void {
     let resolve!: (result: acp.PromptResponse) => void;
     let reject!: (error: Error) => void;
     const done = new Promise<acp.PromptResponse>((res, rej) => { resolve = res; reject = rej; });
@@ -2025,7 +2091,8 @@ export class SessionManager implements AgentHandlers, McpHost {
     const promptId = crypto.randomUUID();
     const runId = this.runs.create(s.meta, promptId, "observed");
     if (runId) this.runs.start(runId, promptId);
-    s.turn = { runId, promptId, startedAt: Date.now(), done, autonomous: { resolve, reject } };
+    s.turn = { runId, promptId, startedAt: Date.now(), done, autonomous: { resolve, reject, thread } };
+    if (thread) s.goal = true;
     s.work.reset();
     s.completedTurn = undefined;
     s.stopReason = undefined;
@@ -2041,7 +2108,7 @@ export class SessionManager implements AgentHandlers, McpHost {
     this.emitState(s, stopReason, completedTurn);
     if (stopReason === "error") turn.autonomous.reject(acp.RequestError.internalError(undefined, "Agent stopped during a background turn"));
     else turn.autonomous.resolve({ stopReason });
-    this.push(s, stopReason === "error" ? "error" : "turn_end", undefined, () => !s.turn);
+    if (!s.idleTimer) this.push(s, stopReason === "error" ? "error" : "turn_end", undefined, () => !s.turn);
   }
 
   /** Desktop snapshots are authoritative; an edited history gets a new replay epoch. */
@@ -2280,8 +2347,10 @@ export class SessionManager implements AgentHandlers, McpHost {
 
   onExit(agentId: string, generation: number, detail: string): void {
     for (const s of this.sessions.values()) {
-      if (s.meta.connection === "desktop") continue;
-      if (s.meta.agentId !== agentId || s.backendGen !== generation) continue;
+      if (s.meta.connection === "desktop" || s.meta.agentId !== agentId) continue;
+      s.threadStatus = undefined;
+      // Codex may go on with a goal in a chat that could not be opened completely.
+      if (s.backendGen !== generation && !s.turn?.autonomous?.thread) continue;
       s.backendGen = 0;
       for (const pr of [...s.pending.values()]) this.permissions.settle(s, pr, pr.cancelValue, undefined);
       const queued = s.queue.splice(0);
@@ -2292,6 +2361,18 @@ export class SessionManager implements AgentHandlers, McpHost {
       }
       if (s.turn) this.appendEvent(s, { type: "error", message: `Agent process ${detail}` });
       this.finishAutonomousTurn(s, "error");
+    }
+  }
+
+  /** codex-acp starts another app-server for the next prompt; the turns of the last one ended without a word. */
+  onBackendLost(agentId: string): void {
+    for (const s of this.sessions.values()) {
+      if (s.meta.connection === "desktop" || s.meta.agentId !== agentId) continue;
+      s.threadStatus = undefined;
+      if (!s.turn?.autonomous?.thread) continue;
+      this.appendEvent(s, { type: "error", message: "The Codex app-server stopped. Send a message to go on" });
+      this.finishAutonomousTurn(s, "error");
+      this.startNext(s);
     }
   }
 
@@ -2482,7 +2563,7 @@ export class SessionManager implements AgentHandlers, McpHost {
     const agent = this.requireAgent(agentId);
     if (agent.inflight > 0) return false;
     return ![...this.sessions.values()].some((s) => s.meta.agentId === agentId && s.meta.connection !== "desktop"
-      && (this.isBusy(s) || s.activating !== undefined || agent.hasBackgroundWork?.(s.meta.backendId) === true));
+      && (this.isBusy(s) || s.activating !== undefined || s.idleTimer !== undefined || agent.hasBackgroundWork?.(s.meta.backendId) === true));
   }
 
   /** Reopen chats a client is viewing so their model pickers show the updated adapter's catalog. */
@@ -2511,6 +2592,20 @@ export class SessionManager implements AgentHandlers, McpHost {
   }
 
   private activity(s: BridgeSession, silent = false): void {
+    // Every device would announce the pause between two turns of a goal as the end of the work.
+    if (s.goal && s.threadStatus && s.state === "idle" && s.stopReason === "end_turn" && s.reported !== "idle") {
+      s.idleTimer ??= setTimeout(() => {
+        this.reportActivity(s, silent);
+        if (!silent) this.push(s, "turn_end", undefined, () => !s.turn);
+      }, GOAL_PAUSE_MS);
+      s.idleTimer.unref();
+    } else this.reportActivity(s, silent);
+  }
+
+  private reportActivity(s: BridgeSession, silent: boolean): void {
+    clearTimeout(s.idleTimer);
+    s.idleTimer = undefined;
+    s.reported = s.state;
     const params = {
       ...(silent && { silent: true }),
       ...(s.state === "idle" && s.stopReason && { stopReason: s.stopReason }),
@@ -2797,6 +2892,7 @@ export class SessionManager implements AgentHandlers, McpHost {
         this.applySetup(s, chosen);
       }
     }
+    this.syncThreadSoon(s); // The status that came with the history was only noted.
     s.meta.updatedAt = new Date().toISOString();
     this.saveMeta(s, true);
     log.info(`imported ${id} (${s.meta.lastSeq} events)`);
@@ -2861,6 +2957,7 @@ export class SessionManager implements AgentHandlers, McpHost {
       }
     }
     s.backendGen = 0;
+    s.threadStatus = undefined;
     this.store.truncate(s.id);
     s.entries = [];
     s.meta = { ...s.meta, lastSeq: 0, epoch: newEpoch() };
@@ -3154,9 +3251,10 @@ export class SessionManager implements AgentHandlers, McpHost {
 
   /** Share the ACP acknowledgement and run bookkeeping. Only device prompts may fall back to a queue. */
   private async steerPrompt(s: BridgeSession, agent: AgentBackend, runId: string, promptId: string, blocks: acp.ContentBlock[]) {
+    const goal = this.commandOf(s, agent, blocks)?.goal;
     s.steering.add(promptId);
     try {
-      const r = await agent.request<{ outcome?: string }>("_session/steering", {
+      const r = goal ? await this.changeGoal(s, agent, goal) : await agent.request<{ outcome?: string }>("_session/steering", {
         sessionId: s.meta.backendId,
         prompt: this.withImageData(blocks),
         _meta: { steering: { idleBehavior: "promptRequired" }, codeaw: { promptId } },
@@ -3178,6 +3276,20 @@ export class SessionManager implements AgentHandlers, McpHost {
     } finally {
       s.steering.delete(promptId);
     }
+  }
+
+  private commandOf(s: BridgeSession, agent: AgentBackend, blocks: acp.ContentBlock[]) {
+    return s.meta.connection === "desktop" ? undefined : agentCommand(blocks, agent.describe().agentInfo, s.commands);
+  }
+
+  /** Changes the goal of a chat while its turn goes on; a paused or cleared goal just starts no further turn. */
+  private async changeGoal(s: BridgeSession, agent: AgentBackend, goal: GoalChange): Promise<{ outcome: string }> {
+    s.goal = true;
+    const answer = agent.request("_session/goal", { sessionId: s.meta.backendId, ...goal });
+    // A goal to work on is answered only when the running turn ends, unless it is refused.
+    const activates = goal.action === "set" || goal.action === "resume";
+    await (activates ? Promise.race([answer, delay(GOAL_REFUSAL_MS, undefined, { ref: false })]) : answer);
+    return { outcome: "injected" };
   }
 
   async prompt(c: ClientHandle, params: acp.PromptRequest, externalAccepted?: () => void): Promise<acp.PromptResponse> {
@@ -3206,13 +3318,23 @@ export class SessionManager implements AgentHandlers, McpHost {
     this.requireRuntime();
     this.supersedeQuota(s);
 
-    const busy = s.turn !== undefined || (s.desktop?.connected && s.desktop.state !== "idle");
+    // Steering hands the model a command as text, and a turn Codex began by itself is broken off by `/compact`
+    // or `/review`. So a command waits for the turn to end; only a change of the goal takes effect during it.
+    const command = this.commandOf(s, agent, blocks);
+    // Codex adds a prompt to the turn it began by itself, and asks for approvals only from then on. That
+    // turn can last hours, so do not wait for it.
+    const joined = s.turn?.autonomous?.thread && !s.turn.cancelled && delivery !== "queue" && (!command || command.goal) ? s.turn : undefined;
+    const busy = !joined && (s.turn !== undefined || (s.desktop?.connected && s.desktop.state !== "idle"));
     // An unrelated prompt must not inherit an elevated delegated turn's authorization.
     const steerTarget = s.turn?.runId ?? s.observedDesktopRun;
-    const steering = busy && steerTarget && !s.turn?.task && !s.turn?.delegation && delivery !== "queue" && agent.supportsSteering &&
-      (s.meta.connection === "desktop" || s.backendGen === agent.generation);
+    const steering = busy && steerTarget && !s.turn?.task && !s.turn?.delegation && !s.turn?.autonomous?.thread && delivery !== "queue" && agent.supportsSteering &&
+      (!command || (command.goal && !s.turn?.cancelled)) && (s.meta.connection === "desktop" || s.backendGen === agent.generation);
     const create = () => this.recorded(this.runs.create(s.meta, promptId, "interactive"));
     const initialRun = steering ? undefined : create();
+    if (joined) {
+      this.finishAutonomousTurn(s, "end_turn");
+      s.emitted = undefined; // Announce the new turn even while a question from the last one is open.
+    }
     this.logUserMessage(s, blocks, promptId, { queued: busy, steered: !!steering && agent.config.transport !== "companion" });
     this.receipt(s, promptId, "received");
     externalAccepted?.();
@@ -3230,8 +3352,10 @@ export class SessionManager implements AgentHandlers, McpHost {
     }
     // Only a live, device-authored prompt can authorize an immediate image
     // command. A queue, retry or fork must not inherit this authority.
-    return this.runTurn(s, runId, promptId, blocks, undefined,
+    const done = this.runTurn(s, runId, promptId, blocks, undefined,
       !externalAccepted ? { pairedPrompt: true } : undefined);
+    if (joined) for (const pr of s.pending.values()) if (pr.turn === joined) pr.turn = s.turn;
+    return done;
   }
 
   private runTurn(s: BridgeSession, runId: string, promptId: string, blocks: acp.ContentBlock[], delegation?: Turn["delegation"], promptMeta?: Record<string, unknown>, retryOf?: string, task?: Turn["task"]): Promise<acp.PromptResponse> {
@@ -3244,6 +3368,7 @@ export class SessionManager implements AgentHandlers, McpHost {
     done.catch(() => undefined);
     const control = new TurnControl();
     const turn: Turn = { runId, promptId, startedAt: Date.now(), done, delegation, control, task };
+    if (parseCommand(blocks)?.goal) s.goal = true;
     s.turn = turn;
     s.work.reset();
     s.completedTurn = undefined;
@@ -3280,6 +3405,10 @@ export class SessionManager implements AgentHandlers, McpHost {
           result = await agent.request<acp.PromptResponse>("session/prompt", { sessionId: s.meta.backendId, prompt: this.withImageData(blocks),
             _meta: { codeaw: { ...(turn.devicePrompt && !native ? undefined : promptMeta), promptId, ...(native ? { runId } : {}) } } });
           if (!native) this.runs.report(runId, result.usage?.totalTokens);
+          // Nobody stopped it: a goal's next turn began just before this command replaced it, and codex-acp
+          // took that turn for the command's own. The command goes on.
+          const replaced = result.stopReason === "cancelled" && !turn.cancelled && s.goal ? this.commandOf(s, agent, blocks) : undefined;
+          if (replaced && !replaced.goal) result = { ...result, stopReason: "end_turn" };
         }
       } catch (err) {
         error = err;
@@ -3300,7 +3429,7 @@ export class SessionManager implements AgentHandlers, McpHost {
         this.runs.transition(runId, state, control.timedOut ? "timeout" : blocked ? "blocked" : undefined, muted && state === "completed");
         if (silent) this.appendEvent(s, { type: "wakeup_silent", promptId });
         this.emitState(s, result.stopReason, completedTurn, muted);
-        if (!muted) this.push(s, "turn_end", undefined, () => !s.turn);
+        if (!muted && !s.idleTimer) this.push(s, "turn_end", undefined, () => !s.turn);
         resolveDone(result);
       } else {
         this.receipt(s, promptId, "failed");
@@ -3326,6 +3455,8 @@ export class SessionManager implements AgentHandlers, McpHost {
       }
       if (this.runs.controls.uncertain(runId)) this.inboxChanged();
       this.startNext(s);
+      // A command like `/goal resume` is answered while the turn Codex began by itself goes on.
+      if (!s.turn && s.threadStatus === "active") this.syncThreadSoon(s);
       // A turn that failed may still have written the message it was given.
       if (!s.turn) void this.handBack(s);
     })();
@@ -3588,6 +3719,7 @@ export class SessionManager implements AgentHandlers, McpHost {
   async cancel(_c: ClientHandle, params: acp.CancelNotification): Promise<void> {
     const s = this.sessions.get(params.sessionId);
     if (!s) return;
+    this.syncThread(s); // Codex may have begun a turn a moment ago.
     for (const q of s.queue.splice(0)) {
       this.runs.transition(q.runId, "cancelled");
       this.appendEvent(s, { type: "dequeued", promptId: q.promptId, cancelled: true });
@@ -3603,6 +3735,12 @@ export class SessionManager implements AgentHandlers, McpHost {
     this.runs.transition(turn?.runId ?? s.observedDesktopRun, "cancelling");
     for (const pr of [...s.pending.values()]) if (!turn || pr.turn === turn) this.permissions.settle(s, pr, pr.cancelValue, undefined);
     this.emitState(s);
+    const own = turn?.autonomous;
+    if (turn && own?.thread && s.meta.connection !== "desktop") {
+      own.stopping ??= this.stopThread(s, turn).catch((error) => log.warn(`could not stop ${s.id}: ${errorMessage(error)}`))
+        .finally(() => { own.stopping = undefined; });
+      return;
+    }
     if ((!turn || turn.autonomous || turn.dispatched) && (s.turn || (s.desktop?.connected && s.desktop.state !== "idle")) && this.registry.has(s.meta.agentId)) {
       const agent = this.requireAgent(s.meta.agentId);
       if (s.meta.connection === "desktop" || s.backendGen === agent.generation) {
@@ -3617,6 +3755,25 @@ export class SessionManager implements AgentHandlers, McpHost {
       this.finishAutonomousTurn(s, "cancelled");
       this.startNext(s);
     }
+  }
+
+  /**
+   * Stops a turn Codex began by itself; the thread's status then ends it here. codex-acp forgets such
+   * a turn when a command like `/goal resume` returns during it, and ignores `session/cancel` from then
+   * on. A blank prompt joins the turn again and leaves nothing in the chat, so that cancelling works.
+   */
+  private async stopThread(s: BridgeSession, turn: Turn): Promise<void> {
+    const agent = this.requireAgent(s.meta.agentId);
+    const sessionId = s.meta.backendId;
+    const ended = () => Promise.race([turn.done.then(() => true, () => true), delay(THREAD_STOP_MS, false, { ref: false })]);
+    await agent.notify("session/cancel", { sessionId });
+    if (await ended()) return;
+    void agent.request("session/prompt", { sessionId, prompt: [{ type: "text", text: " " }] }).catch(() => undefined);
+    await delay(0); // The prompt has to reach the agent before the cancel.
+    await agent.notify("session/cancel", { sessionId });
+    if (await ended()) return;
+    turn.cancelled = false;
+    this.appendEvent(s, { type: "error", message: "Codex did not stop this turn. Try again" });
   }
 
   private async applyConfigOption(s: BridgeSession, agent: AgentBackend, configId: string, value: unknown): Promise<any> {
@@ -3654,8 +3811,13 @@ export class SessionManager implements AgentHandlers, McpHost {
 
   async closeSession(c: ClientHandle, params: acp.CloseSessionRequest): Promise<acp.CloseSessionResponse> {
     const s = this.requireLoaded(params.sessionId);
-    if (s.meta.connection !== "desktop") await this.cancel(c, { sessionId: s.id });
-    else {
+    if (s.meta.connection !== "desktop") {
+      await this.cancel(c, { sessionId: s.id });
+      // Closing the chat would not end a turn Codex began by itself; it would go on unseen.
+      const own = s.turn?.autonomous;
+      await own?.stopping;
+      if (own?.thread && s.turn?.autonomous === own) throw acp.RequestError.invalidRequest(undefined, "Codex is still working in this chat; stop it before closing the chat");
+    } else {
       for (const queued of s.queue.splice(0)) {
         this.runs.transition(queued.runId, "cancelled");
         this.appendEvent(s, { type: "dequeued", promptId: queued.promptId, cancelled: true });
@@ -3680,6 +3842,8 @@ export class SessionManager implements AgentHandlers, McpHost {
     }
     this.contacted(s);
     s.backendGen = 0;
+    s.threadStatus = undefined;
+    this.finishAutonomousTurn(s, "cancelled");
   }
 
   async deleteSession(_c: ClientHandle, params: acp.DeleteSessionRequest): Promise<acp.DeleteSessionResponse> {
@@ -3721,8 +3885,7 @@ export class SessionManager implements AgentHandlers, McpHost {
         }
       }
       if (s) {
-        if (s.metaTimer) clearTimeout(s.metaTimer);
-        if (s.workTimer) clearTimeout(s.workTimer);
+        for (const timer of [s.metaTimer, s.workTimer, s.threadTimer, s.idleTimer]) clearTimeout(timer);
         for (const sub of s.subscribers) this.clients.attachedTo.get(sub)?.delete(s);
       }
       this.store.delete(id);

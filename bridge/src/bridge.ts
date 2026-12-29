@@ -122,6 +122,7 @@ export async function startBridge(loaded: LoadedConfig, opts: BridgeOptions = {}
       onPermission: (a, p, s) => manager.onPermission(a, p, s),
       onElicitation: (a, p, s) => manager.onElicitation(a, p, s),
       onExit: (a, g, d) => manager.onExit(a, g, d),
+      onBackendLost: (a) => manager.onBackendLost(a),
       onHistoryReset: (a, id, updates) => manager.onHistoryReset(a, id, updates),
       onSessionState: (a, id, state) => manager.onSessionState(a, id, state),
       onSessionError: (a, id, message) => manager.onSessionError(a, id, message),

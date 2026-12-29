@@ -482,6 +482,19 @@ streaming usage updates and child activity do not. History replay does not start
 live turns. Autonomous turns support cancellation, prompt queueing, reconnect
 snapshots and activity notifications, and end if the agent process exits.
 
+Codex also starts turns by itself while a chat has an active goal: when a turn
+ends, and when the chat is reopened. `codex-acp` reports those only as
+`session_info_update` with `_meta.codex.threadStatus`. A thread that stays
+`active` for 300 ms without a prompt starts an autonomous turn, also after a
+command such as `/goal resume` was answered during it; `idle` completes the turn,
+and `systemError` or the loss of the app-server fails it. Unlike in a Claude
+cycle, an `auto` prompt then goes to the agent at once and takes the turn over:
+Codex adds it to the running turn, and asks for approvals in that turn only from
+then on. Commands other than a change of the goal are queued (see
+[Prompts](#prompts)). `session/cancel` ends the turn when Codex reports it as
+stopped, not before; if `codex-acp` has lost track of the turn, the bridge first
+joins it with a blank prompt that is not logged.
+
 Notification `_meta.codeaw.t` is the log entry's Unix time in milliseconds.
 
 Full replay retains each turn's first active state and completed idle state so clients
@@ -634,8 +647,9 @@ not confirmation. Terminal events are `run.completed`, `run.failed`,
 `run.cancelled` and `run.interrupted`. `run.steered` records another input ID on
 the original run. Only an explicit `promptRequired` queues a declined steer;
 a lost acknowledgement fails the receipt rather than sending the message twice.
-Observed runs use live Claude cycles or active Desktop owner state, not history
-chunks or completed snapshots. A lost owner is not proof of cancellation.
+Observed runs use live Claude cycles, the live status of a Codex thread or active
+Desktop owner state, not history chunks or completed snapshots. A lost owner is
+not proof of cancellation.
 
 `<dataDir>/runtime.sqlite` is separate from session JSONL. No history backfill.
 A single writer holds an exclusive SQLite lock; schema upgrades use
@@ -752,8 +766,16 @@ the pending marker.
 `session/prompt` is standard. Optional `_meta.codeaw.delivery`:
 
 - `auto` (default): idle → start a turn; running → steer into the running turn
-  if the agent supports `_session/steering`, otherwise queue.
+  if the agent supports `_session/steering`, otherwise queue. A turn Codex began
+  by itself is taken over instead (see the event log).
 - `queue`: always queue behind the running turn.
+
+Codex commands are never steered, because `codex-acp` would hand the model their
+text. During a prompt's turn, `/goal pause`, `/goal resume`, `/goal clear` and
+`/goal <objective>` go to the agent's `_session/goal` at once and are logged as
+steered; the turn goes on. If the agent refuses the change, the prompt fails with
+its reason and the turn is not affected. Every other command the agent advertises,
+such as `/compact`, is queued. This applies to `codex-acp` 1.1.14 and later.
 
 The app sends `@` file mentions in place as `resource_link` blocks
 (`name` is the path relative to the session folder, `uri` a `file:` URI), so a
@@ -1026,7 +1048,7 @@ another chat's private directory. Remote ownership and scope are unchanged.
 | `list_conversations` | `offset?`, `cwd?`, `projectless?` | Configured eligible ACP agents and up to 50 conversations in `cwd` (default: the source chat's) or local no-project summaries; reuse `nextOffset` when non-null |
 | `create_conversation` | `agentId?`, `cwd?` | Creates an empty chat (`agentId` defaults to the source agent, `cwd` to the source chat's) and returns its `sessionId` and `cwd` |
 | `continue_conversation` | `sessionId`, `message`, `permissions?` | Starts a turn in an idle chat and returns `promptId` and a cursor positioned after the sent prompt; run completion is asynchronous |
-| `steer_conversation` | `sessionId`, `message`, `promptId?` | Inserts text into a running turn. Pass `activePromptId` as `promptId` to reject a turn change. Returns `steered: true`, the new input's `promptId`, original `turnPromptId` and `runId`, `state` and `cursor` on acknowledgement. |
+| `steer_conversation` | `sessionId`, `message`, `promptId?` | Inserts text into a running turn. In a Codex chat `/goal …` changes the goal and other commands are refused. Pass `activePromptId` as `promptId` to reject a turn change. Returns `steered: true`, the new input's `promptId`, original `turnPromptId` and `runId`, `state` and `cursor` on acknowledgement. |
 | `follow_conversation` | `sessionId`, `cursor?`, `waitMs?` (0–25000) | Reads a bounded page of user/assistant text chunks with `state`, `activePromptId?`, `canSteer`, `nextCursor`, and `hasMore`. Chunks include `promptId` when known. The cursor is valid until the log is rebuilt. It excludes raw tool payloads, thoughts and image bytes. In `review` mode the source chat can see up to ten pending tool requests (title, kind, locations and available one-time decisions). |
 | `respond_conversation_permission` | `sessionId`, `promptId`, `requestId`, `decision` (`allow` or `reject`) | Resolves the exact still-pending, granted tool permission with an ACP one-time option. |
 | `ask_user` | `question`, `choices?` (2–6 distinct strings) | Opens a form in the source chat, returning the selected choice or entered text; decline/cancel does not produce an answer. |
@@ -1768,7 +1790,7 @@ releases use Bun's built-in PTY support.
 
 | direction | method | params |
 |---|---|---|
-| bridge → client | `_codeaw/activity` | `{sessionId, agentId, state, pending, queued, title?, updatedAt?, turnPromptId?, turnStartedAt?, completedTurn?, work?, silent?, stopReason?}` — `silent:true` suppresses completion notifications, not state tracking. Sent to **all** connections, attached or not |
+| bridge → client | `_codeaw/activity` | `{sessionId, agentId, state, pending, queued, title?, updatedAt?, turnPromptId?, turnStartedAt?, completedTurn?, work?, silent?, stopReason?}` — `silent:true` suppresses completion notifications, not state tracking. In a chat that has worked on a Codex goal, `idle` after `end_turn` is sent 3 s later and only if no other turn began, so the pause between two turns is not announced as the end. Sent to **all** connections, attached or not |
 | bridge → client | `_codeaw/replay` | see `session/load` |
 | bridge → client | `_codeaw/history/page` | see paged history; only to the requesting connection |
 | bridge → client | `_codeaw/event` | see event log |

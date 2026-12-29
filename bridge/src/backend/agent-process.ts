@@ -42,15 +42,19 @@ const FORK_POINT_ADAPTERS: Record<string, number[]> = {
   "@agentclientprotocol/codex-acp": [1, 8, 0],
 };
 
-export function supportsForkPoint(init: acp.InitializeResponse | undefined): boolean {
-  if (!init?.agentCapabilities?.sessionCapabilities?.fork) return false;
-  const info = init.agentInfo as { name?: unknown; version?: unknown } | undefined | null;
-  const minimum = typeof info?.name === "string" ? FORK_POINT_ADAPTERS[info.name] : undefined;
+/** Whether an adapter is one of `releases`, in that version or a later one. */
+export function adapterSince(agentInfo: unknown, releases: Record<string, number[]>): boolean {
+  const info = agentInfo as { name?: unknown; version?: unknown } | undefined | null;
+  const minimum = typeof info?.name === "string" ? releases[info.name] : undefined;
   if (!minimum || typeof info?.version !== "string") return false;
   const version = info.version.split(/[-+]/)[0].split(".").map(Number);
   if (version.length !== 3 || version.some((n) => !Number.isInteger(n))) return false;
   for (let i = 0; i < 3; i++) if (version[i] !== minimum[i]) return version[i] > minimum[i];
   return true;
+}
+
+export function supportsForkPoint(init: acp.InitializeResponse | undefined): boolean {
+  return !!init?.agentCapabilities?.sessionCapabilities?.fork && adapterSince(init.agentInfo, FORK_POINT_ADAPTERS);
 }
 
 /** Callbacks from the agent into the session layer. `agentId` identifies the sender. */
@@ -59,6 +63,8 @@ export interface AgentHandlers {
   onPermission(agentId: string, params: acp.RequestPermissionRequest, signal: AbortSignal): Promise<acp.RequestPermissionResponse>;
   onElicitation(agentId: string, params: acp.CreateElicitationRequest, signal: AbortSignal): Promise<acp.CreateElicitationResponse>;
   onExit(agentId: string, generation: number, detail: string): void;
+  /** The process this adapter runs its turns in died, while the adapter itself goes on. */
+  onBackendLost?(agentId: string): void;
   onHistoryReset?(agentId: string, sessionId: string, updates: acp.SessionUpdate[]): void;
   onSessionState?(agentId: string, sessionId: string, state: DesktopState): void;
   onSessionError?(agentId: string, sessionId: string, message: string): void;
@@ -67,6 +73,8 @@ export interface AgentHandlers {
 }
 
 const LOG_ROTATE_BYTES = 5 * 1024 * 1024;
+/** codex-acp says so only here, unless a prompt is running. An intended stop is worded differently. */
+const APP_SERVER_LOST = "[APP-SERVER EXIT] The Codex app-server";
 /** Requests that hand the agent its MCP servers. */
 const SESSION_SETUP = new Set(["session/new", "session/load", "session/resume", "session/fork"]);
 
@@ -307,6 +315,8 @@ export class AgentProcess implements AgentBackend {
     // Login output may contain authorization URLs or codes. Keep it out of persistent logs.
     if (this.authenticating) return;
     const text = chunk.toString("utf8");
+    // The line may arrive in two chunks; each occurrence counts once.
+    if ((this.stderrTail.slice(1 - APP_SERVER_LOST.length) + text).includes(APP_SERVER_LOST)) this.handlers.onBackendLost?.(this.id);
     this.stderrTail = (this.stderrTail + text).slice(-4000);
     try {
       fs.mkdirSync(path.dirname(this.logFile), { recursive: true });

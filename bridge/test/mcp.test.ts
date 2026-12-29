@@ -682,6 +682,29 @@ it("steers an interactive turn but never queues a rejected or uncertain MCP inse
   expect(tb.bridge.manager.listRuns({ sessionId }).runs).toHaveLength(1);
 });
 
+it("changes a Codex goal for another chat but does not insert its other commands as text", async () => {
+  // With `fork` the fake agent calls itself codex-acp.
+  tb = await startTestBridge({ mcpHttp: true, mcp: { conversations: true }, steering: true, fork: true });
+  const c = await connect();
+  const source = (await newFakeSession(c, tb.home)).sessionId;
+  const sessionId = (await newFakeSession(c, tb.home)).sessionId;
+  await c.waitFor(() => c.updates(sessionId).some((u) => u.update.sessionUpdate === "available_commands_update"));
+  tb.bridge.manager.onUpdate("fake", { sessionId: sessionId.slice(sessionId.indexOf(":") + 1), update: { sessionUpdate: "available_commands_update", availableCommands: [{ name: "goal", description: "" }, { name: "compact", description: "" }] } });
+  const first = ask(c, sessionId, "slow 25");
+  await c.waitFor(() => c.text(sessionId).length > 0);
+  const steer = async (message: string) => (await callTool(source, "steer_conversation", { sessionId, message })).result;
+  const spy = vi.spyOn(tb.bridge.registry.get("fake"), "request");
+  expect(await steer("/compact")).toMatchObject({ isError: true, content: [{ text: expect.stringContaining("only between turns") }] });
+  expect(spy).not.toHaveBeenCalled();
+  spy.mockResolvedValueOnce({});
+  expect((await steer("/goal pause")).isError).toBeUndefined();
+  spy.mockRejectedValueOnce(new Error("no goal exists"));
+  expect(await steer("/goal clear")).toMatchObject({ isError: true, content: [{ text: expect.stringContaining("no goal exists") }] });
+  expect(spy.mock.calls.map(([method, params]: any) => [method, params.action])).toEqual([["_session/goal", "pause"], ["_session/goal", "clear"]]);
+  await first;
+  expect(c.text(sessionId)).not.toContain("steer");
+});
+
 it("does not send a prompt to an agent without steering support", async () => {
   tb = await startTestBridge({ mcpHttp: true, mcp: { conversations: true } });
   const c = await connect();

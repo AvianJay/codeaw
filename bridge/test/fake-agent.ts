@@ -9,6 +9,7 @@
  *   slow <n>      n chunks, 40 ms apart; honours cancel and steering
  *   title <text>  session_info_update
  *   crash         exit the process mid-turn
+ *   stderr <text> write a line to stderr
  *   image         report the image block it received
  *   history       list the user messages the agent remembers (to check forks)
  *   mcp <tool> <json>       call a tool of the MCP server named "codeaw" it was given, then say the result
@@ -387,6 +388,10 @@ const app = acp
           await say("about to crash");
           setTimeout(() => process.exit(3), 20);
           await sleep(1000);
+          break;
+        }
+        case "stderr": {
+          process.stderr.write(arg + "\n");
           break;
         }
         case "image": {
