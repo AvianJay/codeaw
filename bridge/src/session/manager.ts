@@ -38,6 +38,7 @@ import { transcriptPage } from "../mcp/conversations.js";
 import { terminalConfirmation, terminalEnvelope, terminalResult, type AgentTerminalCommand } from "../mcp/terminal.js";
 import type { AgentTerminals } from "../terminal/agent.js";
 import { termux } from "../util/termux.js";
+import { termuxPty } from "../terminal/termux.js";
 import { parsePeerRequest, peerAdmission, peerLookup, PeerRejected, type ConversationPeers, type PeerActor, type PeerCommand } from "../mcp/peers.js";
 import { ToolError, isOwnToolCall, type DelegatedPermissions, type McpHost, type NotifyDelivery } from "../mcp/tools.js";
 import { isInside, normalizeSessionCwd, normalizeWindowsDrivePath, pathKey, realPath, samePath } from "../util/paths.js";
@@ -694,7 +695,7 @@ export class SessionManager implements AgentHandlers, McpHost {
       agentInfo: { name: "codeaw-bridge", title: "codeaw", version: VERSION },
       authMethods: [],
       _meta: { codeaw: { version: 1, host: this.opts.hostName, agents: this.registry.describe(), projectless: true, editPrompts: true, fileArchives: true,
-        ...(termux ? { terminal: false, remoteDesktop: false } : {}),
+        ...(termux ? { terminal: !!termuxPty(), remoteDesktop: false } : {}),
         runActivity: this.runs.available, runEvents: this.runs.available ? 1 : false, inbox: this.runs.available, managedQuota: true,
         autoAccept: this.autoAcceptState(), bridgeId: this.peers?.bridgeId,
         ...(this.mcp ? { agentTools: this.mcp.toolNames } : {}) } },

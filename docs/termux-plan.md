@@ -1,8 +1,55 @@
 # Native Termux Bridge
 
-**Experimental, phases 0–1.** The phone hosts the project and Bridge; a model
+**Experimental, phases 0–2 and local interactive terminals.** The phone hosts the project and Bridge; a model
 provider is still required. No root, PRoot, VPN or laptop is needed at runtime.
-This is not a Linux ARM64 build. There is no release installer yet.
+This is not a Linux ARM64 build. Use the Termux installer, not `install.sh`.
+
+## Install on an ARM64 phone
+
+In native Termux install the prerequisites: `pkg install nodejs-lts git tar coreutils curl`.
+Use a consistent set of Termux libraries; the installer checks Node's built-in
+SQLite and never runs a package upgrade. No npm, compiler or Bun is needed on
+the phone. Check the source of the installer before running it.
+
+**Offline:** extract the `nightly-bridge-termux-arm64` CI artifact or put the
+three files from a trusted build in the same directory. Keep the `.tar.gz`
+intact. From that directory:
+
+```sh
+sha256sum -c SHA256SUMS --ignore-missing
+sh install-termux.sh --from-dir .
+```
+
+**Online:** only for releases that already include `install-termux.sh`,
+`codeaw-bridge-termux-arm64.tar.gz` and `SHA256SUMS`. The installer defaults
+to nightly. Use `latest` for stable or specify the same `vX.Y.Z` tag in the
+installer URL and `--version`. A checksum mismatch during a nightly upload
+leaves the current command unchanged; wait for the upload to finish and retry.
+
+```sh
+curl -fsSL https://github.com/AvianJay/codeaw/releases/download/nightly/install-termux.sh | sh
+curl -fsSL https://github.com/AvianJay/codeaw/releases/latest/download/install-termux.sh | sh -s -- --version latest
+```
+
+**Existing manual MVP:** the installer refuses to overwrite an unmanaged
+`$PREFIX/bin/codeaw-bridge`. Install alongside it using a separate launcher:
+
+```sh
+sh install-termux.sh --from-dir . --bin-dir "$HOME/.local/bin"
+~/.local/bin/codeaw-bridge start
+```
+
+Use that same `--bin-dir` for updates and rollback, and the full command path
+for start, status, pair and stop. Both launchers default to the same state;
+do not start both. Use a separate `CODEAW_HOME` for isolated testing.
+
+**Upgrade or roll back:** rerun the installer for an update. To switch back,
+run `sh install-termux.sh --rollback` without `--version` or `--from-dir`.
+Stop the running Bridge and start it again to pick up the selected version.
+Installation and rollback do not restart a process, migrate data or revert
+changes to `~/.codeaw`. Back up state before a version with schema changes.
+Only the previous distinct version is selected by rollback. Older directories
+are retained so running processes do not lose their files.
 
 ## Start and pair
 
@@ -24,21 +71,45 @@ This is not a Linux ARM64 build. There is no release installer yet.
 
 Only foreground use and loopback are supported. The CLI rejects network binds,
 shared storage for configuration and workspaces, and desktop-only commands.
-Interactive terminals, managed tmux, desktop capture and agent auto-install
+Managed tmux, peer agent terminals, desktop capture and agent auto-install
 are unavailable. Older Android clients may still show unavailable buttons.
+
+## Interactive terminal
+
+Open **終端機** from the home screen, a chat or a project folder. Each tab
+starts a separate interactive Bash in an allowed directory. These are **your
+own direct commands**, not Companion tool calls: they run without an approval
+dialog and have the full permissions of the Termux account. Only pair devices
+you trust. You do not need a model provider to use the terminal.
+
+Ctrl-C interrupts the foreground job. Leaving the page or reconnecting the
+app restores the tab and recent output while the Bridge is running. Closing
+the tab, revoking the pairing or stopping the Bridge ends the session. Save
+your work first. This mode does not promise persistence after an Android
+process kill. An older JS-only installation has no helper: install the new
+package and fully stop/start the Bridge, not just `restart`.
 
 ## Developer build and verification
 
-Use a **clean** checkout on the build machine. In `bridge/` run `npm ci` and
-`npm run build`. Stage `dist/`, `package.json`, `package-lock.json`,
-`scripts/termux-smoke.mjs` and `test/fixtures/acp-lifecycle.mjs` preserving
-their relative paths in a new directory. In that directory run
-`npm ci --omit=dev --omit=optional --ignore-scripts`. Do not copy an existing
-desktop `node_modules` tree. Transfer this directory, including its production
-dependencies, to a private folder under Termux `$HOME`.
+Use a **clean** checkout with Node 24 and Android NDK 28.2.13676358. Point
+`ANDROID_NDK_HOME` at that NDK or install it under `$ANDROID_HOME/ndk/`.
+The build host cross-compiles the helper; the phone needs no compiler. In `bridge/`:
 
-Use native Termux `nodejs-lts` and `git` with matching runtime libraries. Test
-with `node scripts/termux-smoke.mjs` from the staged directory. It uses a
+```sh
+npm ci --ignore-scripts
+npm run build:termux
+npm test -- test/termux.test.ts test/termux-pty.test.ts  # Linux relay tests need cc and libutil
+node --test ../scripts/install-termux.test.mjs  # Linux, GNU tar and coreutils
+```
+
+`bridge/dist/termux/` contains the installer, archive and checksums. The
+builder embeds `scripts/install-termux.mjs` in the shell script; do not run
+that source module directly. CI stamps the target and version before building.
+Local development builds normally have build number zero.
+
+On the phone, the launcher prints a short version ID during installation.
+From the matching directory under `~/.local/share/codeaw-bridge-termux/versions/`
+run `node scripts/termux-smoke.mjs`. It uses a
 disposable home, a local model fixture and an ACP test executable. It deliberately
 terminates **its own** test Bridge during an in-flight request, then verifies
 recovery. No real provider credentials or app pairing are needed.
@@ -63,10 +134,9 @@ and links SQLite. Verify the actual installed runtime, not just its version.
 
 Build JavaScript off-device. The current `bridge/package-lock.json` has no
 Android ARM64 binary for the TypeScript compiler or `@lydell/node-pty`.
-The compiler is only needed at build time. `terminal/pty.ts` loads the PTY
-adapter when opening a terminal, whereas `companion/tools.ts` runs individual
-shell commands through child processes. **Chat and approved commands can be
-tested before interactive terminal support.**
+The compiler is only needed at build time. `terminal/pty.ts` selects the
+packaged Android helper rather than loading a desktop Node addon. Companion
+commands in `companion/tools.ts` still run as separate child processes.
 
 ## 0. Runtime acceptance criteria
 
@@ -122,28 +192,55 @@ revocation, a blocked workspace escape, an interrupted turn without duplicate
 execution, and a screen-off/resume cycle. Report fixture and live results
 separately. Host tests do not replace these phone checks.
 
-## 2. Package the verified MVP (future)
+## 2. Packaging and recovery
 
-- Stage `dist/`, package metadata, licenses and locked production dependencies
-  in a clean CI directory. Omit optional platform binaries and install scripts;
-  verify imports, required assets and the `ssh2` JavaScript fallback from the
-  unpacked archive, outside the checkout. Reject native build-host artifacts.
-- Publish a separate `codeaw-bridge-termux-arm64.tar.gz` with `SHA256SUMS`
-  only after release approval. A dedicated installer should check prerequisites,
-  verify the archive, stage a versioned install under private `$HOME` and switch
-  the launcher only after checks pass. Keep state outside the install tree.
-  Start in a foreground session. Upgrade by reinstalling and restarting the
-  process, not by requesting a config reload.
-- Test clean install, repeat install, failed checksum, interrupted upgrade and
-  rollback with retained data. Keep the Termux asset outside the desktop update
-  manifest: existing `updater.ts` rejects unknown target keys. Run existing
-  installer, network, device TLS, Companion and Flutter host/transport tests.
+- The builder copies current JavaScript outputs and the license, installs
+  locked production dependencies in a fresh folder without optional binaries,
+  lifecycle scripts or bin links, and rejects native build-host artifacts.
+  It unpacks outside the checkout and checks SQLite, CLI initialization, the
+  embedded SSH provisioning script and the `ssh2` JavaScript fallback.
+- The installer verifies the archive against the exact `SHA256SUMS` entry
+  before extracting regular files. This detects corruption, not a compromise
+  of the release source. Both version IDs live in one atomically replaced
+  launcher. Reinstalling identical content keeps the rollback target. Cached
+  versions are rehashed before reuse. A hard kill can leave an inert staging
+  directory or temporary launcher; retry the installer, not a partial file.
+- The release workflow verifies the artifact's checksums, then generates the
+  full release `SHA256SUMS`. The desktop `bridge-update.json` must not include
+  Termux: existing desktop updaters reject unknown target keys.
+- **Phone verification, 2026-12-29:** staged two different locally numbered
+  Linux builds under an isolated Termux home. Fresh install, repeat install,
+  checksum rejection, killing the installer immediately before the command
+  switch, retry, offline rollback and reactivation all passed. The test project
+  and Bridge state remained in place. The packaged smoke also passed. This
+  does not establish that any GitHub release has been published.
 
-## 3. Independently gated extensions (future)
+## 3. Local interactive PTY
+
+`native/termux/pty.c` is the only native executable allowed in the package.
+The builder checks for a 64-bit ARM Android PIE and sets its execute bit even
+when cross-compiling on Windows. The Android installer verifies the controlling
+TTY probe before switching versions. The Bridge checks the adjacent helper
+and Bash before enabling the terminal UI. It never searches a project or
+`PATH` for this helper. Missing support disables PTYs, not Companion.
+
+`forkpty` creates a new session per tab. Input and output remain separate
+from a private resize/control pipe; closing the pipe also handles unexpected
+Bridge death. Cleanup targets the tab's own terminal session, not other tabs
+or processes that deliberately started a different session. Workspace checks
+and replay use the existing terminal manager. No tmux or peer grants are enabled.
+
+**Android 13 ARM64 verification:** tested the packaged helper with real
+pairing and TLS, UTF-8, resize, Ctrl-C, detach/reconnect, cross-device denial,
+revocation, final output and exit status, foreground/background job cleanup
+and abrupt Bridge death. An isolated Android test APK using Codeaw's Flutter
+`BridgeClient` and `ShellController` also exercised the interactive path.
+
+### Separately gated extensions
 
 | Extension | Required evidence before enabling |
 | --- | --- |
-| Interactive terminal | Prototype a Bionic PTY helper behind `ShellProcess`. Verify UTF-8, resize, Ctrl-C, detach/replay, exit, child cleanup and device ownership. Pipes are not a PTY. Test managed tmux and peer agent terminals separately. |
+| Persistent or delegated terminals | Verify managed tmux persistence and peer grant isolation separately before enabling either. |
 | External agents | Test each actual adapter on Android: install, authenticate, prompt, approve a tool, cancel and resume. List results per adapter; never substitute a Linux binary. |
 | Remote access | Explicit opt-in only. Verify routing from another device, authenticated TLS, revocation and VPN loss/recovery without widening the listener. |
 | Background operation | Measure screen-off survival and recovery after Android terminates the process. Document manual recovery before considering opt-in startup. Do not promise always-on service or require disabling device protections. |

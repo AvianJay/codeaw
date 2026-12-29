@@ -32,14 +32,17 @@ test('published manifest matches the actual APK and IPA for both channels', () =
   }
 });
 
-test('bridge manifests include both installers and all portable platform archives', () => {
+test('desktop Bridge manifests include all desktop archives but exclude the separate Termux release', () => {
   const directory = mkdtempSync(join(tmpdir(), 'codeaw-manifest-test-'));
   try {
     for (const [, name] of BRIDGE_UPDATE_FILES) writeFileSync(join(directory, name), name);
+    writeFileSync(join(directory, 'codeaw-bridge-termux-arm64.tar.gz'), 'Termux archive');
+    writeFileSync(join(directory, 'install-termux.sh'), 'Termux installer');
     for (const channel of ['release', 'nightly']) {
       const tag = channel === 'nightly' ? 'nightly' : 'v0.2.0';
       const manifest = createBridgeUpdateManifest({ directory, repository: 'AvianJay/codeaw', channel, version: '0.2.0', buildNumber: 42, tag, commit: 'abcdef' });
       assert.equal(Object.keys(manifest.assets).length, 10);
+      assert.doesNotMatch(JSON.stringify(manifest.assets), /termux/);
       for (const [target, name] of BRIDGE_UPDATE_FILES) {
         assert.equal(manifest.assets[target].url, `https://github.com/AvianJay/codeaw/releases/download/${tag}/${name}`);
         assert.equal(manifest.assets[target].size, Buffer.byteLength(name));

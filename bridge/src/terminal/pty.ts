@@ -1,5 +1,7 @@
 import { createRequire } from "node:module";
 import { StringDecoder } from "node:string_decoder";
+import { termux } from "../util/termux.js";
+import { spawnTermuxPty, termuxPty } from "./termux.js";
 
 export interface ShellProcess {
   write(data: string): void;
@@ -28,9 +30,14 @@ export interface AttachCommand {
   env: NodeJS.ProcessEnv;
 }
 
-/** Bun releases use its built-in PTY; Node uses the prebuilt node-pty adapter. */
+/** Native Termux, standalone Bun, and desktop Node have separate PTY backends. */
 export function spawnShell(cwd: string, cols: number, rows: number, onData: (data: string) => void,
   onExit: (code: number) => void, attach?: AttachCommand) {
+  if (termux) {
+    const helper = termuxPty();
+    if (!helper || attach) throw new Error("Unsupported Termux PTY");
+    return spawnTermuxPty(helper, cwd, cols, rows, onData, onExit);
+  }
   const shell = attach?.executable ?? (process.platform === "win32" ? "powershell.exe" : process.env.SHELL || "/bin/sh");
   const args = attach?.args ?? (process.platform === "win32" ? ["-NoLogo", "-NoProfile"] : ["-i"]);
   const env = { ...(attach?.env ?? process.env), TERM: "xterm-256color", COLORTERM: "truecolor" };

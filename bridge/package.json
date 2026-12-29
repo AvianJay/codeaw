@@ -21,6 +21,7 @@
     "build:macos-installer": "node scripts/build-macos-installer.mjs",
     "build:desktop": "node scripts/build-desktop.mjs",
     "build:bin": "npm run build && node scripts/build-binaries.mjs",
+    "build:termux": "npm run build && node scripts/build-termux.mjs",
     "build:installer": "node scripts/build-installer.mjs",
     "dev": "tsx src/index.ts",
     "start": "node dist/index.js",

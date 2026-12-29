@@ -478,6 +478,48 @@ jobs:
           compression-level: 0
           retention-days: 7
 
+  bridge-termux:
+    name: Bridge (Termux ARM64)
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: bridge
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: bridge/package-lock.json
+      - run: npm ci --ignore-scripts
+      - name: Embed Termux build metadata
+        env:
+          APP_VERSION: ${{ needs.prepare.outputs.version }}
+          APP_BUILD_NUMBER: ${{ needs.prepare.outputs.build_number }}
+          UPDATE_CHANNEL: ${{ needs.prepare.outputs.channel }}
+        run: node scripts/set-build-metadata.mjs "$APP_VERSION" "$APP_BUILD_NUMBER" "$UPDATE_CHANNEL" "$GITHUB_REPOSITORY" termux-arm64
+      - name: Build Termux Bridge and native Android PTY
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
+          if [ ! -x "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" ]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;28.2.13676358"
+          fi
+          npm run build:termux
+      - name: Test Termux policy, unpacked package and installer
+        run: |
+          npm test -- test/termux.test.ts test/termux-pty.test.ts
+          node --test ../scripts/install-termux.test.mjs
+          (cd dist/termux && sha256sum -c SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nightly-bridge-termux-arm64
+          path: bridge/dist/termux/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
   bridge-installer-test:
     name: Windows installer smoke
     needs: bridge
@@ -512,7 +554,7 @@ jobs:
 
   release:
     name: Publish app and bridge release
-    needs: [prepare, android, ios, web, bridge, bridge-installer-test]
+    needs: [prepare, android, ios, web, bridge, bridge-termux, bridge-installer-test]
     if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch) || startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -544,6 +586,12 @@ jobs:
         run: |
           set -euo pipefail
           cp install.sh dist/install.sh
+          # The standalone Termux CI artifact carries its own offline checksums.
+          # Verify it, then replace that file with the full release checksums.
+          test -s dist/install-termux.sh
+          test -s dist/codeaw-bridge-termux-arm64.tar.gz
+          (cd dist && sha256sum -c SHA256SUMS)
+          mv dist/SHA256SUMS "$RUNNER_TEMP/termux-SHA256SUMS"
           (cd dist && sha256sum * > SHA256SUMS)
           cat > "$RUNNER_TEMP/nightly-notes.md" <<EOF
           $UPDATE_CHANNEL build $APP_VERSION+$APP_BUILD_NUMBER from commit [$GITHUB_SHA](https://github.com/$GITHUB_REPOSITORY/commit/$GITHUB_SHA).
@@ -552,15 +600,16 @@ jobs:
 
           - Android: signed universal APK, per-ABI APKs, and AAB.
           - App updater: app-update.json contains the channel, version, download URLs, sizes, and SHA-256 checksums.
-          - Bridge updater: bridge-update.json contains verified installer and portable downloads for every platform.
+          - Desktop Bridge updater: bridge-update.json contains verified installer and portable downloads for Windows, Linux and macOS.
           - iOS: unsigned IPA (sign before installing on an iPhone or iPad).
-          - Web: mobile and desktop browser app, included with every bridge release and also available as codeaw-web.tar.gz.
+          - Web: mobile and desktop browser app, included with desktop bridge releases and also available as codeaw-web.tar.gz.
           - Bridge: standalone Windows, Linux (glibc/musl), and macOS executables for x64 and ARM64.
           - Windows: per-user NSIS installers and portable ZIPs for x64 and ARM64.
           - Native Flutter clients are bundled with Windows, macOS and glibc Linux. The musl builds retain the browser client.
           - macOS: drag-to-Applications DMG installers and portable archives, with native menu bar, ACP installer and login startup.
           - Linux: run \`curl -fsSL https://raw.githubusercontent.com/$GITHUB_REPOSITORY/master/install.sh | sh\` for a per-user installation with checksum verification (nightly by default; add \`-s -- --version latest\` after \`sh\` for stable).
-          - Bridge still requires Tailscale and the chosen ACP agents to be installed separately.
+          - Desktop Bridge still requires Tailscale and the chosen ACP agents to be installed separately.
+          - Termux ARM64 (experimental, same phone only): install Termux Node.js LTS and Git, then run \`curl -fsSL https://github.com/$GITHUB_REPOSITORY/releases/download/$RELEASE_TAG/install-termux.sh | sh -s -- --version $RELEASE_TAG\`. Run \`codeaw-bridge start\` in the foreground. No Tailscale or desktop updater required.
           - Open the bridge's HTTPS URL from Tailscale Serve to use the browser app.
           - Verify downloads with SHA256SUMS.
 

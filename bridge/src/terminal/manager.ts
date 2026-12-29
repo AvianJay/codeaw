@@ -6,6 +6,7 @@ import type { ClientHandle } from "../session/manager.js";
 import { spawnShell, type AttachCommand, type ShellProcess } from "./pty.js";
 import { Tmux, type ManagedTab, type TmuxOptions } from "./tmux.js";
 import { termux } from "../util/termux.js";
+import { termuxPty } from "./termux.js";
 
 const MAX_HISTORY = 512 * 1024;
 const MAX_TERMINALS = 8;
@@ -50,13 +51,15 @@ export class TerminalManager {
   private readonly active = new Map<string, string>();
   private readonly discovered = new Set<string>();
   private readonly tmux?: Tmux;
+  private readonly available: boolean;
 
   constructor(private readonly guard: PathGuard, options?: TmuxOptions,
     private readonly agent?: { maxEventChars: number; launch: AttachCommand }) {
     if (agent && (!Number.isSafeInteger(agent.maxEventChars) || agent.maxEventChars < 2)) {
       throw new RangeError("Invalid terminal event size");
     }
-    if (!agent) this.tmux = Tmux.available(options);
+    this.available = !termux || (!agent && !!termuxPty());
+    if (!agent && !termux) this.tmux = Tmux.available(options);
   }
 
   private discover(owner: string) {
@@ -120,13 +123,13 @@ export class TerminalManager {
         backend: s.managed ? "tmux" : "pty",
       })),
       activeTerminalId: this.active.get(owner),
-      maxTerminals: termux ? 0 : MAX_TERMINALS,
+      maxTerminals: this.available ? MAX_TERMINALS : 0,
       tmuxAvailable: !!this.tmux,
     };
   }
 
   open(owner: string, client: ClientHandle, params: Record<string, unknown>) {
-    if (termux) throw acp.RequestError.invalidParams(undefined, "Interactive terminals are not available on Termux");
+    if (!this.available) throw acp.RequestError.invalidParams(undefined, "Termux PTY helper is unavailable");
     this.discover(owner);
     const cols = dimension(params.cols, 80);
     const rows = dimension(params.rows, 24);
@@ -229,6 +232,16 @@ export class TerminalManager {
   removeClient(client: ClientHandle) {
     for (const s of this.sessions.values()) {
       s.clients.delete(client.id);
+    }
+  }
+
+  // A disconnected device can resume a tab; a revoked one must not keep a
+  // shell running in the Termux account, even if its last socket has gone.
+  get hasTermuxTabs() { return !!termux && this.sessions.size > 0; }
+
+  closeRevoked(allowed: ReadonlySet<string>) {
+    for (const s of this.sessions.values()) {
+      if (!allowed.has(s.owner)) void this.destroy(s);
     }
   }
 

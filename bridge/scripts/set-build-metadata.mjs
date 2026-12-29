@@ -3,7 +3,7 @@ import { writeFileSync } from 'node:fs';
 const [version, build, channel, repository, target] = process.argv.slice(2);
 if (!/^\d+\.\d+\.\d+$/.test(version ?? '') || !Number.isSafeInteger(Number(build)) || Number(build) <= 0 ||
     !['release', 'nightly'].includes(channel) || !/^[\w.-]+\/[\w.-]+$/.test(repository ?? '') ||
-    !/^(windows|linux|macos)-(x64|arm64)(-musl)?$/.test(target ?? '')) {
+    !/^(?:(windows|linux|macos)-(x64|arm64)(-musl)?|termux-arm64)$/.test(target ?? '')) {
   throw new Error('Invalid bridge build metadata');
 }
 writeFileSync(new URL('../src/version.ts', import.meta.url), [

@@ -1717,7 +1717,12 @@ bridge-scoped route. Storage errors remove partial files and return HTTP 500.
 ### Interactive terminals
 
 Terminals are separate from ACP agent sessions. `open` starts an interactive
-PowerShell on Windows or the host's `$SHELL` (falling back to `/bin/sh`) on POSIX.
+PowerShell on Windows, `$PREFIX/bin/bash -i` on native Termux, or the host's
+`$SHELL` (falling back to `/bin/sh`) on other POSIX hosts.
+`initialize._meta.codeaw.terminal: false` disables PTYs; absence retains legacy
+behavior. Termux advertises `true` only after a local PTY probe. It uses the
+same `backend: "pty"` and device-scoped RPCs; there is no Termux-specific
+network transport, peer terminal grant, or managed tmux backend.
 On Windows, writes normalize LF/CRLF to CR so newline means Enter in PSReadLine;
 POSIX bytes are unchanged.
 The starting `cwd` must be an allowed workspace directory. The shell itself has

@@ -104,9 +104,10 @@ export function createHttpHandlers(deps: HttpDeps): HttpHandlers {
   // Revocation may arrive from the CLI, a local device or a peer heartbeat.
   // Drop existing authenticated connections too, including active PTY streams.
   const checkDevices = setInterval(() => {
-    if (!sockets.size) return;
+    if (!sockets.size && !deps.terminals.hasTermuxTabs) return;
     const allowed = new Set(deps.devices.list().map(d => d.id));
     for (const [ws, id] of sockets) if (!allowed.has(id)) ws.terminate();
+    if (deps.terminals.hasTermuxTabs) deps.terminals.closeRevoked(allowed);
   }, 2000);
   checkDevices.unref();
 

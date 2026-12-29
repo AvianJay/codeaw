@@ -85,26 +85,27 @@ function pair(code) {
 
 // Match the native client's authenticated route discovery. Check the certificate
 // before handing the socket to ws, so no bearer is sent to an unverified peer.
-async function connect() {
+async function connect(auth = device) {
   const nonce = crypto.randomBytes(32).toString("hex");
-  const key = crypto.createHash("sha256").update(device.token).digest();
+  const key = crypto.createHash("sha256").update(auth.token).digest();
   const mac = data => crypto.createHmac("sha256", key).update(`codeaw.tls.v1:${data}`).digest("hex");
   const response = await fetch(origin + "/api/device/tls", { method: "POST", redirect: "error", headers: {
-    "X-Codeaw-Id": device.deviceId, "X-Codeaw-Nonce": nonce, "X-Codeaw-Proof": mac(`client:${device.deviceId}:${nonce}`),
+    "X-Codeaw-Id": auth.deviceId, "X-Codeaw-Nonce": nonce, "X-Codeaw-Proof": mac(`client:${auth.deviceId}:${nonce}`),
   } });
   if (response.status !== 200) throw new Error(`Discovery status ${response.status}`);
   const route = await response.json();
-  assert.equal(route.bridgeId, device.bridge.bridgeId);
-  assert.ok(route.mac === mac(`server:${device.deviceId}:${nonce}:${route.bridgeId}:${route.port}:${route.pin}`));
+  assert.equal(route.bridgeId, auth.bridge.bridgeId);
+  assert.ok(route.mac === mac(`server:${auth.deviceId}:${nonce}:${route.bridgeId}:${route.port}:${route.pin}`));
   const socket = tls.connect({ host, port: route.port, rejectUnauthorized: false });
   await once(socket, "secureConnect");
   if (crypto.createHash("sha256").update(socket.getPeerCertificate().raw).digest("hex") !== route.pin) {
     socket.destroy();
     throw new Error("Certificate mismatch");
   }
-  const client = ws = new WebSocket(`wss://${host}:${route.port}/acp`, {
-    createConnection: () => socket, headers: { Authorization: `Bearer ${device.token}` },
+  const client = new WebSocket(`wss://${host}:${route.port}/acp`, {
+    createConnection: () => socket, headers: { Authorization: `Bearer ${auth.token}` },
   });
+  if (auth === device) ws = client;
   await once(client, "open");
   const pending = new Map();
   let next = 0;
@@ -136,10 +137,84 @@ async function connect() {
   const meta = (await request("initialize", { protocolVersion: 1, clientCapabilities: {} }))._meta.codeaw;
   assert.equal(meta.bridgeId, route.bridgeId);
   assert.equal(meta.runActivity, true);
-  assert.equal(meta.terminal, false);
+  assert.equal(meta.terminal, true);
   assert.equal(meta.remoteDesktop, false);
   assert.equal(meta.bridgeUpdate, undefined);
-  return { request, messages, approvals, send };
+  return { request, messages, approvals, send, disconnect: () => client.terminate() };
+}
+
+const terminal = (client, method, params = {}) => client.request(`_codeaw/terminal/${method}`, params);
+const write = (client, terminalId, data) => terminal(client, "write", { terminalId, data });
+const events = (client, id) => client.messages.filter(m => m.method === "_codeaw/terminal/event" &&
+  m.params.terminalId === id).map(m => m.params);
+const text = items => items.map(e => e.data ?? "").join("");
+const output = (client, id) => text(events(client, id));
+async function pidFile(name) {
+  const file = path.join(cwd, name);
+  return waitFor(() => {
+    if (!fs.existsSync(file)) return;
+    const pid = Number(fs.readFileSync(file, "utf8"));
+    if (Number.isSafeInteger(pid) && pid > 1) return pid;
+  }, name);
+}
+async function gone(pid, label) {
+  await waitFor(() => {
+    try { process.kill(pid, 0); return false; } catch (error) { return error.code === "ESRCH"; }
+  }, label);
+}
+
+async function checkTerminal() {
+  const a = await connect();
+  await assert.rejects(terminal(a, "open", { cwd: root }), /RPC failed/);
+  const open = { cwd, cols: 87, rows: 31, createNew: true, creationId: "same-tab" };
+  const { terminalId: id, backend } = await terminal(a, "open", open);
+  assert.equal(backend, "pty");
+  assert.equal((await terminal(a, "open", open)).terminalId, id);
+  await write(a, id, 'stty -echo; test -t 0 && test -t 1 && printf "pty:%s\\n" "$(stty size)"\r');
+  await waitFor(() => output(a, id).includes("pty:31 87"), "initial tty and dimensions");
+  await terminal(a, "resize", { terminalId: id, cols: 119, rows: 44 });
+  await write(a, id, 'tab=臺灣; printf "%s:%s\\n" "$tab" "$(stty size)"\r');
+  await waitFor(() => output(a, id).includes("臺灣:44 119"), "UTF-8 and window resize");
+  await write(a, id, 'bash -c \'echo $$ > interrupt.pid; exec sleep 60\'\r');
+  const fg = await pidFile("interrupt.pid");
+  await write(a, id, "\x03");
+  await gone(fg, "Ctrl-C foreground cleanup");
+  await write(a, id, 'printf "survived:%s\\n" "$tab"\r');
+  await waitFor(() => output(a, id).includes("survived:臺灣"), "shell after Ctrl-C");
+  const cursor = events(a, id).at(-1).seq;
+  await terminal(a, "detach", { terminalId: id });
+  await write(a, id, 'printf "detached:%s\\n" "$tab"; touch replay-ready\r');
+  await waitFor(() => fs.existsSync(path.join(cwd, "replay-ready")), "detached job");
+  a.disconnect();
+  const otherCode = await requestControl(file, { command: "pair" });
+  const otherDevice = await (await pair(otherCode.code)).json();
+  const other = await connect(otherDevice);
+  assert.deepEqual((await terminal(other, "list")).terminals, []);
+  await assert.rejects(terminal(other, "open", { terminalId: id }), /RPC failed/);
+  await assert.rejects(write(other, id, "exit\r"), /RPC failed/);
+  const revoked = await terminal(other, "open", { cwd });
+  await write(other, revoked.terminalId, "echo $$ > revoked.pid\r");
+  const revokedPid = await pidFile("revoked.pid");
+  other.disconnect();
+  await requestControl(file, { command: "revoke", id: otherDevice.deviceId });
+  await gone(revokedPid, "revoked terminal cleanup");
+  const c = await connect();
+  const replay = await terminal(c, "open", { terminalId: id, afterSeq: cursor });
+  assert.ok(!replay.full && replay.events.every(e => e.seq > cursor));
+  assert.ok(text(replay.events).includes("detached:臺灣"));
+  await write(c, id, 'sleep 60 & echo $! > background.pid; printf "last:%s\\n" "$tab"; exit 17\r');
+  await waitFor(() => events(c, id).some(e => e.type === "exit"), "shell exit");
+  assert.equal(events(c, id).at(-1).exitCode, 17);
+  assert.ok(output(c, id).includes("last:臺灣"));
+  await gone(await pidFile("background.pid"), "background job after normal shell exit");
+  await terminal(c, "close", { terminalId: id });
+  const second = await terminal(c, "open", { cwd });
+  await write(c, second.terminalId, "echo $$ > shell.pid; bash -c 'echo $$ > job.pid; exec sleep 60'\r");
+  const pids = await Promise.all([pidFile("shell.pid"), pidFile("job.pid")]);
+  await terminal(c, "close", { terminalId: second.terminalId });
+  for (const pid of pids) await gone(pid, "closed terminal cleanup");
+  console.log("PASS PTY, UTF-8, resize, Ctrl-C, reconnect, ownership, revocation, exit and close");
+  return c;
 }
 
 try {
@@ -183,11 +258,10 @@ try {
   assert.equal(accepted.status, 200);
   device = await accepted.json();
   assert.equal((await pair(pairing.code)).status, 403);
-  const c = await connect();
-  await assert.rejects(c.request("_codeaw/terminal/open", { cwd }), /RPC failed/);
+  const c = await checkTerminal();
   await assert.rejects(c.request("_codeaw/fs/list", { path: root }), /RPC failed/);
   await c.request("_codeaw/agents/restart", { agentId: "fixture" });
-  console.log("PASS loopback, one-time pairing, TLS + ACP, workspace and PTY restrictions");
+  console.log("PASS loopback, one-time pairing, TLS + ACP and workspace restrictions");
 
   await c.request("_codeaw/companion/configure", { settings: { provider: "custom", enabled: true, model: "fixture",
     baseUrl: `http://${host}:${provider.address().port}/v1`, apiKey: crypto.randomUUID(), mode: "ask" } });
@@ -220,6 +294,9 @@ try {
     try { process.kill(pid, 0); return false; } catch (error) { return error.code === "ESRCH"; }
   }, "shell cancellation");
   console.log("PASS shell cancellation");
+  const orphan = await terminal(c, "open", { cwd });
+  await write(c, orphan.terminalId, "echo $$ > orphan.pid\r");
+  const shellPid = await pidFile("orphan.pid");
   // Simulate Android reclaiming the process while a model call is in flight.
   // The next start must not send a duplicate turn or need a new pairing.
   steps.push({ hold: true });
@@ -232,6 +309,8 @@ try {
   const exited = once(child, "exit");
   child.kill("SIGKILL");
   await exited;
+  await gone(shellPid, "PTY cleanup after Bridge death");
+  console.log("PASS PTY cleanup after Bridge death");
   assert.match(await interrupted, /closed/);
   await start();
   const reopened = await connect();
