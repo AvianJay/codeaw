@@ -13,8 +13,8 @@ export interface Database {
   close(): void;
 }
 
-export function openDatabase(dataDir: string): Database {
-  const file = path.join(dataDir, "runtime.sqlite");
+export function openDatabase(dataDir: string, name = "runtime.sqlite"): Database {
+  const file = path.join(dataDir, name);
   if (process.versions.bun) {
     const { Database } = createRequire(import.meta.url)("bun:sqlite");
     const db = new Database(file, { create: true });

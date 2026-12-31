@@ -40,6 +40,9 @@ export interface McpHost {
   showPlan(sessionId: string, entries: acp.PlanEntry[]): void;
   /** The task list the chat shows now, if any. */
   plan(sessionId: string): acp.PlanEntry[] | undefined;
+  /** Runs a memory tool as this chat; the chat's own record decides what it may see. */
+  readonly memoryEnabled?: boolean;
+  mcpMemory?(source: string, name: string, args: Record<string, unknown>): Promise<string>;
   /** The CPA connection the app configured on this bridge; queries use its saved settings. */
   readonly cpa?: Pick<CpaUsageService, "status" | "accounts" | "quota">;
 }
@@ -287,8 +290,9 @@ export const MCP_TOOLS: McpTool[] = [
   },
 ];
 
-// Only the presentation tools and the read-only CPA quota may bypass ACP permission prompts, never cross-chat tools.
-const TOOL_NAMES = new Set(MCP_TOOLS.map((tool) => tool.name));
+// Only the presentation tools, the read-only CPA quota and the memory tools may bypass ACP permission prompts.
+// The user's memory policy decides about those on every call; asking again for each search would only train people to tap "allow".
+const TOOL_NAMES = new Set([...MCP_TOOLS.map((tool) => tool.name), "memory_search", "memory_read", "memory_write", "memory_handoff", "memory_sources"]);
 /**
  * Every MCP server the bridge answers, with its tools. `ccd_turn` stands in for the Claude
  * desktop app's server of that name (see desktop-compat.ts, whose tool list a test compares).
@@ -304,7 +308,7 @@ const ownTool = (server: unknown, tool: unknown) =>
 
 /**
  * True when a tool call reported by an agent is one of this server's tools. They only
- * present something to the user or read CPA quota, so the bridge answers their permission requests itself.
+ * present something to the user, read CPA quota or use memory within the user's policy, so the bridge answers their permission requests itself.
  * Several reports of the same call may be given (the request and the logged call).
  */
 export function isOwnToolCall(...toolCalls: unknown[]): boolean {

@@ -10,6 +10,7 @@ import { MCP_STDIO_COMMAND, MCP_TOKEN_ENV, MCP_URL_ENV } from "./stdio.js";
 import { CONVERSATION_TOOLS, PEER_CONVERSATION_TOOLS } from "./conversations.js";
 import { AGENT_TERMINAL_TOOLS } from "./terminal.js";
 import { DESKTOP_TURN_SERVER, DESKTOP_TURN_TOOLS, desktopTurnInstructions } from "./desktop-compat.js";
+import { MEMORY_TOOLS } from "../memory/tools.js";
 import { MCP_SERVER_NAME, MCP_TOOLS, ToolError, type McpHost, type McpTool } from "./tools.js";
 
 const log = logger("mcp");
@@ -88,13 +89,16 @@ export class McpServer {
 
   private get activeTools(): McpTool[] {
     const features = this.remoteFeatures;
-    if (!features.conversations) return this.tools;
-    return [...MCP_TOOLS, ...PEER_CONVERSATION_TOOLS, ...(features.terminals ? AGENT_TERMINAL_TOOLS : [])];
+    if (!features.conversations) return [...this.tools, ...this.memoryTools];
+    return [...MCP_TOOLS, ...this.memoryTools, ...PEER_CONVERSATION_TOOLS, ...(features.terminals ? AGENT_TERMINAL_TOOLS : [])];
   }
+
+  /** The user can turn memory off while chats are open. */
+  private get memoryTools(): McpTool[] { return this.host.memoryEnabled ? MEMORY_TOOLS : []; }
 
   get instructions(): string {
     const features = this.remoteFeatures;
-    return mcpInstructions(this.opts.hostName, this.opts.instructions, this.opts.conversations, features.conversations, features.terminals);
+    return mcpInstructions(this.opts.hostName, this.opts.instructions, this.opts.conversations, features.conversations, features.terminals, this.host.memoryEnabled);
   }
   private server?: http.Server;
   private port = 0;
@@ -177,9 +181,9 @@ export class McpServer {
   /** The tools a token sees on a profile: the companion's chats also get the conversation tools. */
   private toolsFor(entry: TokenEntry, profile: Profile): McpTool[] {
     if (profile.name !== MCP_SERVER_NAME) return profile.tools;
-    if (this.opts.conversations) return this.activeTools;
-    if (!entry.conversations) return profile.tools;
-    return [...profile.tools, ...CONVERSATION_TOOLS];
+    // The Companion has its own memory tools, which reach the same data (see companion/tools.ts).
+    if (entry.conversations) return this.opts.conversations ? this.activeTools.filter(tool => !MEMORY_TOOLS.includes(tool)) : [...profile.tools, ...CONVERSATION_TOOLS];
+    return this.activeTools;
   }
 
   /** The MCP client that connected for a chat, e.g. `claude-code`; undefined while none has. */

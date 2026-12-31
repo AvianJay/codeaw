@@ -15,7 +15,8 @@ import { LlmError, type InputContent, type InputItem, type Tool, type Usage } fr
 import { claudeMcpServers, fromAcpServers, fromConfigServers, type McpServerDef } from "./mcp-client.js";
 import { compactionInput, fitContext, estimateTokens, tryFitContext } from "./context.js";
 import { compactionPrompt, memoryExtractionPrompt, SILENT, systemPrompt } from "./prompt.js";
-import { builtinTools, clip, type BuiltinTool, type ToolContext, type ToolOutput } from "./tools.js";
+import { ToolError } from "../mcp/tools.js";
+import { builtinTools, clip, ToolFailure, type BuiltinTool, type ToolContext, type ToolOutput } from "./tools.js";
 import { descriptorForAction, supportsWebSearch, toolRegistry, unavailableScripts, type ToolDescriptor, type ToolEntry } from "./registry.js";
 import { handleImageSourcesCommand } from "./image-sources.js";
 import { ImageTurn, type PreparedImage } from "./image-tool.js";
@@ -490,6 +491,7 @@ export class CompanionBackend implements AgentBackend {
       ? builtinTools(this.service.fetchImpl, allowOrch, !!this.service.channels.statuses().length, cfg.toolGroups)
       : builtinTools(this.service.fetchImpl, allowOrch, false, cfg.toolGroups);
     const native = baseNative.filter(tool =>
+      ((tool.name !== "memory_share" && tool.name !== "memory_handoff") || (!chat.transient && this.service.manager?.memoryEnabled)) &&
       (tool.name !== "image_create" || (chat.turn?.images && imageEndpoint(cfg))) &&
       (tool.name !== "persona_update" || chat.turn?.persona));
     const { entries, list, collisions } = toolRegistry(native, connections, chat.model, wakeup, cfg.protocol === "responses", safeWakeup);
@@ -640,6 +642,10 @@ export class CompanionBackend implements AgentBackend {
         const ctx: ToolContext = {
           cwd: chat.cwd, filePath: this.service.filePaths(chat.cwd), runId: runtime.runId, sessionId: extId(this.id, chat.id), signal, scheduled: chat.transient, memory: this.service.memory, scheduler: this.service.scheduler,
           skillsRoot: this.service.root,
+          ...(!chat.transient && this.service.manager?.memoryEnabled && { everyone: async (tool: string, args: Record<string, unknown>) => {
+            try { return await this.service.manager!.mcpMemory(extId(this.id, chat.id), tool, args); }
+            catch (error) { throw error instanceof ToolError ? new ToolFailure(error.message) : error; }
+          } }),
           autoApproveMemory: !chat.turn?.readWeb && liveConfig.autoApproveMemory && this.service.manager?.isPairedCompanionTurn(extId(this.id, chat.id), runtime.runId),
           ...(workflow && { orchestrator: this.service.orchestrator, orchestratorHost: this.service.orchestratorHost, modelMeter: runtime }),
           ...(descriptor.id === "native:channel_send" && { channels: this.service.channels }),

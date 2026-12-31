@@ -42,6 +42,8 @@ export interface ToolContext {
   signal: AbortSignal;
   memory: MemoryStore;
   autoApproveMemory?: boolean;
+  /** Memories and conversations of all agents, under the user's memory policy. Absent in scheduled turns. */
+  everyone?(tool: string, args: Record<string, unknown>): Promise<string>;
   orchestrator?: OrchestratorStore;
   orchestratorHost?: OrchestratorHost;
   channels?: ChannelManager;
@@ -619,11 +621,14 @@ export function fetchUrlTool(fetchImpl: typeof fetch = fetch): BuiltinTool {
 
 const memorySearch: BuiltinTool = {
   name: "memory_search",
-  description: "Search long-term memory and any existing journal entries by keywords.",
-  parameters: { type: "object", properties: { query: { type: "string" }, limit: { type: "number" } }, required: ["query"] },
+  description: "Search your long-term memory and journal by keywords. With everyone: true, search what all agents (Claude Code, Codex, Hermes…) remember and their past conversations instead; agent narrows it to one.",
+  parameters: { type: "object", properties: { query: { type: "string" }, limit: { type: "number" }, everyone: { type: "boolean" }, agent: { type: "string" } }, required: ["query"] },
   kind: "search",
   title: (a) => `Recall "${a?.query ?? ""}"`,
   async run(args, ctx) {
+    if ((args.everyone === true || args.agent) && ctx.everyone) {
+      return { text: await ctx.everyone("memory_search", { query: str(args, "query")!, limit: Math.min(30, Math.max(1, Math.floor(Number(args.limit)) || 8)), ...(str(args, "agent", false) ? { agent: str(args, "agent", false) } : {}) }) };
+    }
     const hits = ctx.memory.search(str(args, "query")!, Math.min(30, Math.max(1, Number(args.limit) || 10)), ctx.scheduled ? "" : ctx.sessionId);
     if (!hits.length) return { text: "Nothing found." };
     return { text: hits.map((h) => `[${h.kind}] ${h.name} — ${h.description}\n  ${h.excerpt}`).join("\n") };
@@ -632,12 +637,13 @@ const memorySearch: BuiltinTool = {
 
 const memoryRead: BuiltinTool = {
   name: "memory_read",
-  description: "Read one memory in full by name, or a day's journal with name journal/YYYY-MM-DD.",
+  description: "Read one memory in full by name, a day's journal with name journal/YYYY-MM-DD, or an id found with everyone: true (mem_…, nat:…, conv:…).",
   parameters: { type: "object", properties: { name: { type: "string" } }, required: ["name"] },
   kind: "read",
   title: (a) => `Recall ${a?.name ?? ""}`,
   async run(args, ctx) {
     const name = str(args, "name")!;
+    if (/^(?:b_[0-9a-f]{32}\/)?(?:mem_|nat:|conv:|hand_)/.test(name) && ctx.everyone) return { text: await ctx.everyone("memory_read", { id: name }) };
     if (name.startsWith("journal/")) return { text: ctx.memory.journal(name.slice(8)) || "No journal for that day." };
     const m = ctx.memory.read(name, ctx.scheduled ? "" : ctx.sessionId, true);
     if (!m) return { text: `No memory named ${name}`, isError: true };
@@ -701,6 +707,31 @@ const memoryDelete: BuiltinTool = {
     const proposal = ctx.memory.propose({ op: "delete", name }, ctx.sessionId, "tool", ctx.runId);
     ctx.onMemoryProposal?.({ id: proposal.id, op: "delete", name });
     return { text: "Deletion suggestion shown in chat for review (also in the Memory tab)." };
+  },
+};
+
+const memoryShare: BuiltinTool = {
+  name: "memory_share",
+  description: "Save a fact for all agents, not only yourself: a decision, solution, failed approach or preference. scope project needs a chat with a project folder; personal is about the user.",
+  parameters: { type: "object", properties: { title: { type: "string" }, content: { type: "string" }, scope: { type: "string", enum: ["project", "personal", "shared"] },
+    type: { type: "string", enum: ["preference", "decision", "solution", "failure", "environment", "progress", "howto", "fact", "event"] } }, required: ["title", "content", "scope"] },
+  kind: "edit",
+  title: (a) => `Share ${a?.title ?? ""}`,
+  async run(args, ctx) {
+    if (!ctx.everyone) throw new ToolFailure("Shared memory is not available here");
+    return { text: await ctx.everyone("memory_write", { title: str(args, "title")!, content: str(args, "content")!, scope: str(args, "scope")!, ...(str(args, "type", false) ? { type: str(args, "type", false) } : {}) }) };
+  },
+};
+
+const memoryHandoff: BuiltinTool = {
+  name: "memory_handoff",
+  description: "Get the state of another agent's work (goal, status, decisions, failed attempts, files, branch, next steps) by description or conversation id, e.g. to brief or continue it.",
+  parameters: { type: "object", properties: { query: { type: "string" }, agent: { type: "string" }, id: { type: "string" } } },
+  kind: "read",
+  title: (a) => `Handoff ${a?.query ?? a?.id ?? ""}`,
+  async run(args, ctx) {
+    if (!ctx.everyone) throw new ToolFailure("Shared memory is not available here");
+    return { text: await ctx.everyone("memory_handoff", Object.fromEntries(["query", "agent", "id"].map(k => [k, str(args, k, false)]).filter(([, v]) => v))) };
   },
 };
 
@@ -837,7 +868,7 @@ export function builtinTools(
     ...(scriptsOn ? nativeFiles : nativeFiles.filter(t => t.name !== "data_script")),
     listDir, searchFiles, imageTool,
     ...(webOn ? [searchWebTool(fetchImpl), fetchUrlTool(fetchImpl)] : []),
-    memorySearch, memoryRead, memoryWrite, memoryDelete, profileUpdate, personaTool,
+    memorySearch, memoryRead, memoryWrite, memoryDelete, memoryShare, memoryHandoff, profileUpdate, personaTool,
     scheduleCreate, scheduleList, scheduleCancel, now,
     ...skillTools,
     ...(creativeOn ? artTools : []),
