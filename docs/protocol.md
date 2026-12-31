@@ -1560,7 +1560,7 @@ that has them sets `initialize._meta.codeaw.memory: true`. Every method is a req
 |---|---|---|
 | `status` | | `{enabled, canManage, counts, index, sources, bridges, projects, agents, policy, settings, backups}` |
 | `search` | `query`, `kind?`, `agent?`, `project?`, `session?`, `bridge?`, `source?`, `since?`, `until?`, `limit?`, `cursor?` | `{results: Hit[], nextCursor?, bridges?: [{bridgeId, bridge, status}]}`; a `status` other than `ok` says why a bridge is missing |
-| `read` | `id`, `view?: "content" \| "history"`, `before?`, `after?`, `maxTokens?` | one memory, or a page of a conversation |
+| `read` | `id`, `view?: "content" \| "history"`, `before?`, `after?`, `maxTokens?` | one memory, or a page of a conversation. Agents get the earlier versions they could have read, other bridges none |
 | `list` | `view: "shared" \| "native" \| "archived" \| "deleted" \| "conversations"`, filters, `offset?`, `limit?` | `{items, total, next?}` |
 | `write` | `id?` with `expectedRevision`, `title`, `body`, `scope`, `type`, `tags`, … | `{memory}` |
 | `status_change`, `revert`, `merge` | `{id, status}`, `{id, revision}`, `{keep, drop}` | `{memory}` |

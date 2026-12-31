@@ -5,7 +5,8 @@ import { afterEach, describe, expect, it } from "vitest";
 import { PolicyEngine, PolicySchema, type Actor, type Policy, type Resource } from "../src/memory/policy.js";
 import { normalizeRemote, Projects } from "../src/memory/project.js";
 import { DuplicateMemory, MemoryError, RevisionConflict, SharedStore } from "../src/memory/store.js";
-import { clip, queryTerms, quoteUntrusted, redact, similarity, snippet, tokens, visibleText } from "../src/memory/text.js";
+import { referencesIn } from "../src/memory/indexer.js";
+import { clip, queryTerms, quoteUntrusted, redact, redactDeep, similarity, snippet, tokens, visibleText } from "../src/memory/text.js";
 import { repository } from "./memory-fixtures.js";
 
 const dirs: string[] = [];
@@ -35,6 +36,23 @@ describe("text", () => {
     expect(redact("-----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----")).toBe("[redacted private key]");
     const plain = "The token limit is 4000 and commit 3f9ac21d fixed password handling in auth.ts";
     expect(redact(plain)).toBe(plain);
+  });
+
+  it("stays quick on long unbroken text, whoever wrote it", () => {
+    const n = 200_000, fill = (s: string) => s.repeat(Math.ceil(n / s.length));
+    for (const s of ["a", "a.", "a/", "a中", "eyJ-", "eyJa.", "a://", "a+", "sk-", "token ", "password\"", "Bearer ", "<system-reminder>", "<codeaw-memory>", "git worktree add ", "commit ", "-----BEGIN PRIVATE KEY-----", "https://a/b/c/"]) {
+      const text = fill(s), started = performance.now();
+      visibleText(text); tokens(text); referencesIn({ role: "assistant", text, seq: 1, t: 0 }); snippet(text, ["zz"]);
+      expect(performance.now() - started, s).toBeLessThan(1500);
+    }
+    expect(redact("see postgres://app:hunter22@db/x")).toBe("see postgres://app:[redacted]@db/x");
+    expect(referencesIn({ role: "assistant", text: "changed `src/memory/text.ts` and lib/a.dart.", seq: 1, t: 0 }).map(r => r.value)).toEqual(["src/memory/text.ts", "lib/a.dart"]);
+    expect(tokens("iOS推播 a中b")).toEqual(["ios", "os", "推播", "a", "中", "b"]);
+  });
+
+  it("removes credentials inside a structure without breaking it", () => {
+    const body = { status: 'set password=hunter2hunter2" and "x"', next: ["-----BEGIN PRIVATE KEY-----\nabc"], n: 3 };
+    expect(redactDeep(body)).toEqual({ status: 'set password=[redacted]" and "x"', next: ["[redacted private key]"], n: 3 });
   });
 
   it("drops injected context and disarms markup in quoted memories", () => {
@@ -97,6 +115,19 @@ describe("policy", () => {
     expect(engine({ preset: "isolated", rules: [allow] }, 2000).read(codex, conv(Q.key))).toBe(false);
     expect(engine({ preset: "isolated", rules: [{ ...allow, uses: 1 }] }).ruleFor(codex, conv(Q.key))?.id).toBe("r");
     expect(engine({ preset: "full", rules: [{ ...allow, effect: "deny" }] }).read(codex, conv(P.key))).toBe(false);
+  });
+
+  it("lets no rule open what is private or belongs to one chat", () => {
+    const all = (reader: string) => ({ id: "r", effect: "allow", reader, source: "*", project: "*", access: "all" }) as const;
+    const grant = { generation: "g1", memory: true, conversations: "full", projects: "*", incoming: "review", sync: true } as const;
+    const base: Partial<Policy> = { preset: "trusted", bridges: { [bridge]: grant }, rules: [all("*"), all(`bridge:${bridge}`)] };
+    for (const actor of [codex, peer]) {
+      expect(engine(base).read(actor, conv(Q.key))).toBe("full");
+      expect(engine({ ...base, privateProjects: [Q.key] }).read(actor, conv(Q.key))).toBe(false);
+      expect(engine({ ...base, privateSessions: ["claude:9"] }).read(actor, conv(Q.key))).toBe(false);
+      expect(engine(base).read(actor, { ...note(P.key), scope: "session", session: "claude:9", shared: true })).toBe(false);
+    }
+    expect(engine({ ...base, privateProjects: [P.key] }).read(codex, conv(P.key, "codex"))).toBe("full");
   });
 
   it("answers another bridge only under a live grant for this enrollment", () => {

@@ -59,9 +59,10 @@ it("searches, reads and takes over work on another computer, but only once it is
 });
 
 it("lets the user of one bridge search the other, and stops at the expiry", async () => {
-  grant(b, a, { projects: "*", expires: Date.now() + 700 }); await exchange();
+  grant(b, a, { projects: "*", expires: Date.now() + 60_000 }); await exchange();
   expect((await mem(a).search(user, { query: "flamingo" })).results).toHaveLength(1);
-  await new Promise(r => setTimeout(r, 750));
+  // The asking side has not heard of it yet; the answering side decides.
+  grant(b, a, { projects: "*", expires: Date.now() - 1 });
   const { results, bridges } = await mem(a).search(user, { query: "flamingo" });
   expect(results).toEqual([]);
   expect(bridges?.[0]?.status ?? "").toMatch(/not shared|^$/);
@@ -106,6 +107,24 @@ it("keeps copies only while they are offered, and they work offline", async () =
   a.bridge.subbridges.unlink(id(b));
   expect(mem(a).store.list()).toEqual([]);
   expect(mem(a).settings.sync.from).toEqual([]);
+});
+
+it("does not pass on what a third bridge shared", async () => {
+  const third = "b_" + "c".repeat(32);
+  grant(b, a, { projects: "*", sync: true }); await exchange();
+  mem(b).store.syncCopies(third, [{ id: "mem_1", scope: "shared", owner: "claude", project: "", projectName: "", type: "fact", title: "Axolotl", body: "axolotl tank code", tags: [], audience: ["*"], status: "active", revision: 1, created: 1, updated: Date.now(), author: { agent: "claude" }, sources: [], pinned: false, uses: 0 }]);
+  const copy = mem(b).store.list().find(m => m.origin)!;
+  const taken = await mem(b).write(user, { scope: "shared", title: "Accepted", body: "axolotl feeding times", sources: [`${third}/mem_2`] });
+  await mem(b).write(user, { scope: "shared", title: "Own", body: "axolotl of this computer" });
+  expect((await mem(b).search(user, { query: "axolotl" })).results).toHaveLength(3);
+  expect((await mem(a).search(user, { query: "axolotl" })).results.map(r => r.title)).toEqual(["Own"]);
+  for (const m of [copy.id, taken.saved!.id]) await expect(mem(a).read(user, { id: `${id(b)}/${m}` })).rejects.toThrow(/not shared/);
+  mem(a).store.setSettings({ ...mem(a).settings, sync: { ...mem(a).settings.sync, from: [id(b)] } });
+  await mem(a).syncAll();
+  expect(mem(a).store.list().map(m => m.title)).toEqual(["Own"]);
+  // Addressing it there is the user's own decision.
+  await mem(b).write(user, { id: taken.saved!.id, audience: ["*", `bridge:${id(a)}`] });
+  expect(await mem(a).read(user, { id: `${id(b)}/${taken.saved!.id}` })).toMatchObject({ title: "Accepted" });
 });
 
 it("does not wait for a bridge that hangs, and never passes a request on", async () => {

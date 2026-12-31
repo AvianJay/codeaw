@@ -122,6 +122,16 @@ export class PolicyEngine {
     return rule?.effect === "allow" && this.readWithout(actor, r) === false ? rule : undefined;
   }
 
+  /** The same policy without counted grants, for whatever happens without anyone asking: only a request may spend one. */
+  unmetered(): PolicyEngine {
+    const rules = this.policy.rules.filter(r => r.effect === "deny" || r.uses === undefined);
+    return rules.length === this.policy.rules.length ? this : new PolicyEngine({ ...this.policy, rules }, this.now, this.generationOf);
+  }
+
+  private isPrivate(r: Resource): boolean {
+    return this.policy.privateProjects.includes(r.project) || (!!r.session && this.policy.privateSessions.includes(r.session));
+  }
+
   read(actor: Actor, r: Resource): Access {
     if (actor.kind === "user") return "full";
     const own = actor.kind === "agent" && actor.agentId === r.agent;
@@ -130,6 +140,8 @@ export class PolicyEngine {
     if (rule?.effect === "deny" && !own) return false;
     const base = this.readWithout(actor, r);
     if (base || rule?.effect !== "allow") return base;
+    // Private stays private, and a chat's own notes stay in it, whatever a rule allows.
+    if (this.isPrivate(r) || r.scope === "session") return false;
     // A bridge needs a live grant before a rule can widen it.
     if (actor.kind === "peer" && !this.bridge(actor.bridgeId)) return false;
     return "full";
@@ -140,8 +152,7 @@ export class PolicyEngine {
     const conversation = r.kind === "conversation";
     if (actor.kind === "peer") {
       const grant = this.bridge(actor.bridgeId);
-      if (!grant || r.scope === "session" || policy.privateProjects.includes(r.project) ||
-          (r.session && policy.privateSessions.includes(r.session))) return false;
+      if (!grant || r.scope === "session" || this.isPrivate(r)) return false;
       const addressed = r.shared && r.audience?.includes(`bridge:${actor.bridgeId}`);
       if (addressed) return "full";
       if (conversation ? grant.conversations === "off" : !grant.memory) return false;
@@ -159,7 +170,7 @@ export class PolicyEngine {
     const grade = (allowed: boolean): Access => !allowed || mode === "off" ? false : mode;
     // An agent keeps what is its own, but another project's work stays out of sight unless sharing spans projects.
     if (own && (r.scope === "agent" || !r.project || this.sameProject(actor.project.key, r.project) || r.session === actor.sessionId)) return "full";
-    if (policy.privateProjects.includes(r.project) || (r.session && policy.privateSessions.includes(r.session))) return false;
+    if (this.isPrivate(r)) return false;
     if (r.shared) {
       if (r.audience?.includes(`agent:${actor.agentId}`)) return "full";
       if (r.scope === "personal") return "full"; // About the user, kept for every agent on this bridge.

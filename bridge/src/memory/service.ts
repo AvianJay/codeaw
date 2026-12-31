@@ -14,7 +14,7 @@ import { currentBranch, NO_PROJECT, Projects, type Project } from "./project.js"
 import { createProviders } from "./providers/adapters.js";
 import { Semantic } from "./semantic.js";
 import { DuplicateMemory, MemoryError, RevisionConflict, SettingsSchema, SharedStore, type Author, type Handoff, type HandoffBody, type Memory, type MemoryInput, type Settings } from "./store.js";
-import { clip, estimateTokens, quoteUntrusted, queryTerms, redact, similarity, snippet, tokens } from "./text.js";
+import { clip, estimateTokens, quoteUntrusted, queryTerms, redact, redactDeep, similarity, snippet, tokens } from "./text.js";
 import type { Hit, Scope } from "./types.js";
 
 const log = logger("memory");
@@ -243,20 +243,40 @@ export class MemoryService {
     return { kind: "conversation", agent: c.agent, project: c.project, scope: c.project ? "project" : "agent", session: c.key };
   }
 
+  private readShared(engine: PolicyEngine, actor: Actor, m: Memory): boolean {
+    if (m.status === "deleted" || (actor.kind !== "user" && m.expires && m.expires < this.now())) return false;
+    // What one computer shared with this one is not passed on to a third, unless the user addresses it there.
+    if (actor.kind === "peer") {
+      const foreign = m.sources.some(s => bridgeRef.test(s) && !s.startsWith(`${actor.bridgeId}/`));
+      if (m.origin || (foreign && !m.audience.includes(`bridge:${actor.bridgeId}`))) return false;
+    }
+    return engine.read(actor, this.sharedResource(m)) === "full";
+  }
+
+  /** Whether the user hid this source from other agents. One source can have several agent ids. */
+  private hidden(actor: Actor, agent: string, provider: string): boolean {
+    if (actor.kind === "user" || (actor.kind === "agent" && actor.agentId === agent)) return false;
+    const { hiddenSources } = this.store.policy;
+    return hiddenSources.includes(provider) || hiddenSources.includes(this.indexer.providerOf(agent));
+  }
+
+  /** What a reader of summaries gets: an agent's own notes, but no words taken from the conversation's requests. */
+  private brief(h: Handoff, access: Access): HandoffBody {
+    return access === "full" || h.body.by === "agent" ? h.body : { ...h.body, goal: undefined, summary: undefined };
+  }
+
   private readMemory(engine: PolicyEngine, actor: Actor, m: IndexedMemory): boolean {
     if (m.provider === "codeaw") {
       const shared = this.store.get(m.ref);
-      return !!shared && shared.status !== "deleted" && !(shared.expires && shared.expires < this.now()) && engine.read(actor, this.sharedResource(shared)) === "full";
+      return !!shared && this.readShared(engine, actor, shared);
     }
-    const own = actor.kind === "agent" && actor.agentId === m.agent;
-    if (actor.kind !== "user" && !own && this.store.policy.hiddenSources.includes(m.provider)) return false;
+    if (this.hidden(actor, m.agent, m.provider)) return false;
     return engine.read(actor, this.nativeResource(m)) === "full";
   }
 
   private readConversation(engine: PolicyEngine, actor: Actor, c: Conversation): Access {
     if (this.opts.sessions.isDeleted(c.key)) return false;
-    const own = actor.kind === "agent" && actor.agentId === c.agent;
-    if (actor.kind !== "user" && !own && this.store.policy.hiddenSources.includes(c.provider)) return false;
+    if (this.hidden(actor, c.agent, c.provider)) return false;
     return engine.read(actor, this.conversationResource(c));
   }
 
@@ -304,10 +324,10 @@ export class MemoryService {
 
   /** Memories every new chat of this project should know, most important first. */
   standing(actor: Extract<Actor, { kind: "agent" }>): Memory[] {
-    const engine = this.engine(), now = this.now();
+    const engine = this.engine().unmetered(), now = this.now();
     const rank = (m: Memory) => (m.pinned ? 4 : 0) + (m.project ? 2 : 0) + (m.type === "decision" || m.type === "preference" || m.type === "failure" ? 1 : 0) + Math.min(1, m.uses / 10) + Math.exp(-(now - m.updated) / (30 * DAY));
     return [...actor.project.key ? this.store.list({ project: actor.project.key, limit: 200 }) : [], ...this.store.list({ project: "", limit: 200 })]
-      .filter(m => (m.scope === "project" || m.scope === "personal" || m.pinned || m.scope === "agent") && !(m.expires && m.expires < now) && engine.read(actor, this.sharedResource(m)) === "full")
+      .filter(m => (m.scope === "project" || m.scope === "personal" || m.pinned || m.scope === "agent") && this.readShared(engine, actor, m))
       .sort((a, b) => rank(b) - rank(a)).slice(0, 12);
   }
 
@@ -400,7 +420,7 @@ export class MemoryService {
       }
       for (const c of [...full.filter(c => !groups.has(c.key) && nearest.has(`conv:${c.key}`)), ...brief]) {
         const summary = this.store.handoffs({ session: c.key, limit: 1 })[0];
-        const score = titled(`${c.title} ${summary ? `${summary.title} ${summary.body.summary ?? ""}` : ""}`) * 0.7 + near(`conv:${c.key}`);
+        const score = titled(`${c.title} ${summary ? `${summary.title} ${this.brief(summary, brief.includes(c) ? "summary" : "full").summary ?? ""}` : ""}`) * 0.7 + near(`conv:${c.key}`);
         if (score < 0.2) continue;
         resources.set(c.key, this.conversationResource(c));
         hits.push({ ref: `conv:${c.key}`, kind: "conversation", title: c.title || "(untitled)", excerpt: summary?.body.status?.slice(0, 240) ?? "", agent: c.agent, provider: c.provider,
@@ -450,7 +470,7 @@ export class MemoryService {
       const reply = z.record(z.string(), z.unknown()).parse(await this.ask(actor, peer.bridgeId, { op: "read", args: { ...args, id: remote[2] } }));
       this.log(actor, "read", args.id.replace(/#\d+$/, ""), String(reply.title ?? ""));
       this.use(actor, { ref: args.id.replace(/#\d+$/, ""), title: String(reply.title ?? ""), agent: String(reply.agentName ?? reply.agent ?? ""), kind: String(reply.kind ?? ""), how: "read", bridge: peer.name });
-      return { ...(JSON.parse(redact(JSON.stringify(reply))) as object), id: args.id, bridgeId: peer.bridgeId, bridge: peer.name };
+      return { ...redactDeep(reply), id: args.id, bridgeId: peer.bridgeId, bridge: peer.name };
     }
     const id = remote ? remote[2] : args.id;
     const engine = this.engine(), budget = this.budget(args.maxTokens);
@@ -458,13 +478,16 @@ export class MemoryService {
 
     if (id.startsWith("mem_")) {
       const m = this.store.get(id);
-      if (!m || (actor.kind !== "user" && m.status !== "active") || engine.read(actor, this.sharedResource(m)) !== "full") throw missing();
+      if (!m || (actor.kind !== "user" && (m.status !== "active" || !this.readShared(engine, actor, m)))) throw missing();
       this.charge(engine, actor, [this.sharedResource(m)]);
       if (actor.kind !== "user") this.store.used([id]);
       this.log(actor, "read", id, m.title);
       this.use(actor, { ref: id, title: m.title, agent: this.name(m.owner), kind: "memory", how: "read" });
-      const history = args.view === "history" ? this.store.history(id).map(h => ({ revision: h.revision, at: h.at, op: h.op, by: this.name(h.author.agent), bridge: h.author.bridge, session: actor.kind === "user" ? h.author.session : undefined,
-        title: h.memory.title, content: clip(h.memory.body, Math.floor(budget / 4)).text })) : undefined;
+      // An earlier version may have been private, or say what was removed before sharing: each one is judged by itself, and none leaves this computer.
+      const versions = args.view !== "history" || actor.kind === "peer" ? undefined : this.store.history(id)
+        .filter(h => actor.kind === "user" || engine.read(actor, this.sharedResource(h.memory)) === "full");
+      const history = versions?.map(h => ({ revision: h.revision, at: h.at, op: h.op, by: this.name(h.author.agent), bridge: h.author.bridge, session: actor.kind === "user" ? h.author.session : undefined,
+        title: h.memory.title, content: clip(h.memory.body, Math.floor(budget / 4)).text }));
       const body = clip(m.body, budget);
       return { id, kind: "memory", title: m.title, content: body.text, truncated: body.truncated || undefined, type: m.type, scope: m.scope, agent: m.owner, agentName: this.name(m.owner), project: m.projectName || undefined,
         revision: m.revision, created: m.created, updated: m.updated, expires: m.expires, confidence: m.confidence, tags: m.tags, sources: m.sources, status: m.status, history,
@@ -484,16 +507,18 @@ export class MemoryService {
       return { id, kind: "native_memory", title: m.title, content: body.text, truncated: body.truncated || undefined, form: m.form, type: m.type, scope: m.scope, agent: m.agent, agentName: this.name(m.agent), provider: m.provider,
         project: m.projectName || undefined, revision: m.revision, created: m.created || undefined, updated: m.updated, readOnly: true,
         ...(conversation && this.readConversation(engine, actor, conversation) ? { conversation: `conv:${m.session}` } : {}), ...(actor.kind === "user" ? { file: m.file, projectKey: m.project || undefined } : {}),
-        history: args.view === "history" ? this.index.nativeHistory(id).map(h => ({ revision: h.revision, at: h.at, title: h.title, content: clip(h.body, Math.floor(budget / 4)).text })) : undefined };
+        history: args.view === "history" && (actor.kind === "user" || (actor.kind === "agent" && actor.agentId === m.agent)) ? this.index.nativeHistory(id).map(h => ({ revision: h.revision, at: h.at, title: h.title, content: clip(h.body, Math.floor(budget / 4)).text })) : undefined };
     }
 
     if (id.startsWith("hand_")) {
       const h = this.store.handoff(id);
       const c = h && this.index.conversation(h.session);
       const resource: Resource | undefined = h && (c ? this.conversationResource(c) : { kind: "conversation", agent: h.agent, project: h.project, scope: "project", session: h.session });
-      if (!h || !engine.read(actor, resource!)) throw missing();
+      const access = !h || this.opts.sessions.isDeleted(h.session) || this.hidden(actor, h.agent, "") ? false : c ? this.readConversation(engine, actor, c) : engine.read(actor, resource!);
+      if (!h || !access) throw missing();
+      this.charge(engine, actor, [resource!]);
       this.log(actor, "handoff", id, h.title);
-      return { id, kind: h.kind, title: h.title, agent: h.agent, agentName: this.name(h.agent), created: h.created, conversation: `conv:${h.session}`, ...h.body };
+      return { id, kind: h.kind, title: h.title, agent: h.agent, agentName: this.name(h.agent), created: h.created, conversation: `conv:${h.session}`, ...this.brief(h, access) };
     }
 
     if (id.startsWith("conv:")) {
@@ -508,7 +533,7 @@ export class MemoryService {
       const summary = this.store.handoffs({ session: c.key, limit: 2 })[0];
       const head = { id: `conv:${c.key}`, kind: "conversation", title: c.title, agent: c.agent, agentName: this.name(c.agent), project: c.projectName || undefined, branch: c.branch || undefined, created: c.created || undefined, updated: c.updated,
         archived: c.archived || undefined, ...(c.parent ? { parent: `conv:${c.parent}` } : {}), ...(actor.kind === "user" ? { sessionId: c.key, cwd: c.cwd, source: c.source, projectKey: c.project || undefined } : {}) };
-      const brief = summary?.body;
+      const brief = summary && this.brief(summary, access);
       if (access === "summary") return { ...head, summaryOnly: true, summary: brief ?? "Only summaries are shared, and this conversation has none yet." };
       const at = match[2] !== undefined ? Number(match[2]) : undefined;
       return { ...head, ...(at === undefined && args.after === undefined && args.before === undefined && brief ? { summary: brief } : {}), ...this.page(c, budget, { at, before: args.before, after: args.after }) };
@@ -562,8 +587,9 @@ export class MemoryService {
       if (!current || current.status !== "active" || engine.read(actor, this.sharedResource(current)) !== "full") {
         throw new MemoryError(id.startsWith("nat:") ? "Native memories are read-only here; save your own version instead" : "No such memory");
       }
+      const opens = this.opens(actor, current.audience, current);
       const wider = (fields.scope !== undefined && fields.scope !== current.scope) || (fields.audience ?? []).some(a => !current.audience.includes(a));
-      const verdict = engine.write(actor, fields.scope && wider ? fields.scope : current.scope, wider ? "share" : "update");
+      const verdict = engine.write(actor, fields.scope && wider ? fields.scope : current.scope, wider || opens ? "share" : "update");
       if (verdict === "deny") throw new MemoryError("The user has turned off memory changes by agents");
       const patch = { ...fields, ...(fields.scope && fields.scope !== current.scope ? place : {}) };
       if (expectedRevision === undefined && actor.kind === "agent") throw new MemoryError(`Pass expectedRevision (now ${current.revision}) from memory_read, so that nobody's change is lost`);
@@ -582,17 +608,24 @@ export class MemoryService {
 
     const scope: Scope = fields.scope ?? (place.project ? "project" : "agent");
     if (!fields.body) throw new MemoryError("content is required");
-    const verdict = engine.write(actor, scope, bridges.length || scope === "shared" ? "share" : "create");
+    const verdict = engine.write(actor, scope, scope === "shared" || this.opens(actor, fields.audience ?? [], { scope, project: place.project ?? "" }) ? "share" : "create");
     if (verdict === "deny") throw new MemoryError("The user has turned off memory changes by agents");
     const memory = { ...place, ...fields, scope, body: fields.body } as MemoryInput;
+    // Naming a duplicate this chat may not read would tell it that the memory exists.
+    const visible = (m: Memory) => this.readShared(engine, actor, m);
     if (verdict === "review") {
-      const similar = this.store.similar({ ...memory, project: scope === "personal" ? "" : memory.project });
+      const similar = this.store.similar({ ...memory, project: scope === "personal" ? "" : memory.project }, visible);
       if (similar && !allowSimilar) throw new DuplicateMemory(similar.memory);
       return this.suggest({ kind: "create", input: memory, reason, author });
     }
-    const saved = this.store.create(memory, author, { allowSimilar });
+    const saved = this.store.create(memory, author, { allowSimilar, visible });
     this.log(actor, "write", saved.id, saved.title);
     return { saved, shared: await this.offerTo(bridges, saved) };
+  }
+
+  /** Whether an audience reaches readers the memory's own scope does not. */
+  private opens(actor: Actor, audience: string[], m: { scope: Scope; project: string }): boolean {
+    return audience.some(a => !(actor.kind === "agent" && a === `agent:${actor.agentId}`) && !(m.scope === "project" && a === `project:${m.project}`));
   }
 
   private suggest(p: Parameters<SharedStore["propose"]>[0]): { pending: string } {
@@ -671,7 +704,7 @@ export class MemoryService {
     const budget = this.budget(args.maxTokens ?? Math.max(3500, this.settings.queryTokens));
     const notes = this.store.handoffs({ session: key }).filter(h => h.kind === "handoff").slice(0, 2);
     const current = this.outline(c);
-    const related = this.index.searchMemories(`${c.title} ${current.goal ?? ""}`, m => (m.session === key || !!m.project && m.project === c.project) && this.readMemory(engine, actor, m), 4);
+    const related = this.index.searchMemories(`${c.title} ${current.goal ?? ""}`, m => (m.session === key || !!m.project && m.project === c.project) && this.readMemory(engine.unmetered(), actor, m), 4);
     const place = c.project && this.projects.of(c.cwd);
     return {
       id: `conv:${key}`, title: c.title, agent: c.agent, agentName: this.name(c.agent), project: c.projectName || undefined, cwd: actor.kind === "peer" ? undefined : c.cwd || undefined, updated: c.updated,
@@ -691,12 +724,12 @@ export class MemoryService {
     const id = `${bridgeId}/${String(reply.id ?? "")}`;
     this.log(actor, "handoff", id, String(reply.title ?? ""));
     this.use(actor, { ref: id, title: String(reply.title ?? ""), agent: String(reply.agentName ?? ""), kind: "conversation", how: "handoff", bridge: peer.name });
-    return { ...(JSON.parse(redact(JSON.stringify(reply))) as object), id, bridgeId, bridge: peer.name };
+    return { ...redactDeep(reply), id, bridgeId, bridge: peer.name };
   }
 
   /** Recent work of others in the same project, newest first. */
   recent(actor: Actor, agent: string | undefined, limit: number, maxAge = 30 * DAY): Hit[] {
-    const engine = this.engine(), self = actor.kind === "agent" ? actor.sessionId : undefined;
+    const engine = this.engine().unmetered(), self = actor.kind === "agent" ? actor.sessionId : undefined;
     return [...this.index.all().values()].filter(c => c.docs > 1 && c.key !== self && c.updated > this.now() - maxAge && this.matchesAgent(agent, c.agent, c.provider) &&
       (actor.kind === "user" || !!agent || (!!c.project && c.project === actor.project.key)))
       .sort((a, b) => b.updated - a.updated).filter(c => this.readConversation(engine, actor, c)).slice(0, limit)
@@ -706,7 +739,7 @@ export class MemoryService {
   // ───────────────────────────── sources ─────────────────────────────
 
   sources(actor: Actor): Record<string, unknown> {
-    const engine = this.engine(), { policy } = this.store;
+    const engine = this.engine().unmetered(), { policy } = this.store;
     const agents = new Map<string, { memories: number; conversations: number }>();
     const of = (agent: string) => { let a = agents.get(agent); if (!a) agents.set(agent, a = { memories: 0, conversations: 0 }); return a; };
     for (const m of this.index.memories()) if (this.readMemory(engine, actor, m)) of(m.agent).memories++;
@@ -788,8 +821,8 @@ export class MemoryService {
         const engine = this.engine();
         if (!engine.bridge(bridgeId)?.sync) throw new MemoryError("copies are not allowed for this bridge");
         const keys = ["", ...call.projects.filter(k => k.startsWith("git:"))];
-        const items = this.store.list({ limit: 20_000 }).filter(m => !m.origin && m.scope !== "session" &&
-          keys.some(key => engine.read({ ...actor, project: { key, name: "" } }, this.sharedResource(m)) === "full"));
+        const items = this.store.list({ limit: 20_000 }).filter(m => m.scope !== "session" &&
+          keys.some(key => this.readShared(engine, { ...actor, project: { key, name: "" } }, m)));
         const page: Memory[] = [];
         let size = 0, next = call.offset;
         for (const m of items.slice(call.offset)) { size += m.body.length + 800; if (size > 900_000) break; page.push(m); next++; }
@@ -938,7 +971,8 @@ export class MemoryService {
     if (!this.enabled) return;
     await this.checkpoint(meta);
     const { learn } = this.settings;
-    if (learn === "off" || !this.opts.distill || this.store.policy.write === "off") return;
+    // What another computer steered a chat into saying is no lesson of this one.
+    if (learn === "off" || meta.peerOwner || !this.opts.distill || this.store.policy.write === "off") return;
     const c = this.index.conversation(meta.id);
     if (!c) return;
     const docs = this.index.docs(c, { before: Number.MAX_SAFE_INTEGER, limit: 80 }).filter(d => d.t >= turn.startedAt - 1000);

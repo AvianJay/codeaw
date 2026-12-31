@@ -4,8 +4,7 @@ import crypto from "node:crypto";
 export const TOKENIZER_VERSION = 1;
 
 const CJK = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff]/;
-const RUNS = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff]+|[\p{L}\p{N}\p{M}]+/gu;
-const LATIN = /^[^\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff]+/u;
+const RUNS = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff]+|(?:(?![\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff])[\p{L}\p{N}\p{M}])+/gu;
 
 /**
  * Splits text for FTS5. Chinese, Japanese and Korean have no spaces, so a run becomes its
@@ -22,14 +21,10 @@ export function tokens(text: string, limit = 20_000): string[] {
       else for (let i = 0; i < chars.length - 1; i++) out.push(chars[i] + chars[i + 1]);
       continue;
     }
-    // A mixed run such as "iOS推播" arrives as one match of the second alternative.
-    const latin = LATIN.exec(run)?.[0] ?? run;
-    if (latin.length <= 64) {
-      out.push(latin.toLowerCase());
-      const parts = latin.match(/\p{Lu}+(?!\p{Ll})|\p{Lu}?\p{Ll}+|\p{N}+/gu);
-      if (parts && parts.length > 1 && parts.length <= 8) for (const part of parts) if (part.length > 1) out.push(part.toLowerCase());
-    }
-    if (latin.length < run.length) out.push(...tokens(run.slice(latin.length), limit - out.length));
+    if (run.length > 64) continue;
+    out.push(run.toLowerCase());
+    const parts = run.match(/\p{Lu}+(?!\p{Ll})|\p{Lu}?\p{Ll}+|\p{N}+/gu);
+    if (parts && parts.length > 1 && parts.length <= 8) for (const part of parts) if (part.length > 1) out.push(part.toLowerCase());
   }
   return out;
 }
@@ -115,6 +110,7 @@ export function similarity(a: string, b: string): number {
   return shared / (left.size + right.size - shared);
 }
 
+// These run over whole messages of any length and origin, so every repetition that can fail has a bound.
 const SECRETS: [RegExp, string][] = [
   [/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g, "[redacted private key]"],
   [/\b(?:sk|pk|rk)-(?:[A-Za-z]+-)*[A-Za-z0-9_-]{20,}/g, "[redacted key]"],
@@ -126,9 +122,9 @@ const SECRETS: [RegExp, string][] = [
   [/\bnpm_[A-Za-z0-9]{36}\b/g, "[redacted token]"],
   [/\bhf_[A-Za-z0-9]{30,}\b/g, "[redacted token]"],
   [/\b[MNO][A-Za-z0-9_-]{23,27}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,}/g, "[redacted token]"],
-  [/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g, "[redacted token]"],
+  [/(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g, "[redacted token]"],
   [/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{20,}/gi, "$1 [redacted]"],
-  [/([a-z][a-z0-9+.-]*:\/\/[^\s:/@]+:)[^\s@/]{3,}@/gi, "$1[redacted]@"],
+  [/(?<![a-z0-9+.-])([a-z][a-z0-9+.-]{0,31}:\/\/[^\s:/@]{0,256}:)[^\s@/]{3,512}@/gi, "$1[redacted]@"],
   // name = value, where the name says it is a secret and the value looks like one
   [/((?:api[_-]?key|secret|token|passw(?:or)?d|passwd|pwd|credential|private[_-]?key|密碼|密码)["']?\s*(?:[:=：]|=>)\s*["']?)(?!\[redacted|\$|<|\{|process\.|os\.|env\.|null|undefined|true|false|string)([^\s"',;`)}\]]{8,})/gi, "$1[redacted]"],
 ];
@@ -140,16 +136,37 @@ export function redact(text: string): string {
   return out;
 }
 
-export const RECALL_TAG = "codeaw-memory";
-const INJECTED = new RegExp(`<${RECALL_TAG}\\b[\\s\\S]*?</${RECALL_TAG}>`, "g");
-/** Harness text that agents store inside user messages: system reminders, environment notes, hook output. */
-const HARNESS = /<(system-reminder|environment_context|user_instructions|permissions instructions|collaboration_mode|skills_instructions|apps_instructions|plugins_instructions|recommended_plugins|INSTRUCTIONS|local-command-caveat|local-command-stdout|command-message|command-name|command-args|ide_opened_file|ide_selection|turn_aborted|ADDITIONAL_METADATA|EPHEMERAL_MESSAGE|user_information|codeaw-subagents)\b[^>]*>[\s\S]*?<\/\1>/g;
+/** Redacts every string inside a value. Text that is already JSON would lose quotes or backslashes and stop being JSON. */
+export function redactDeep<T>(value: T): T {
+  if (typeof value === "string") return redact(value) as T;
+  if (Array.isArray(value)) return value.map(redactDeep) as T;
+  if (!value || typeof value !== "object") return value;
+  return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, redactDeep(v)])) as T;
+}
 
-export function stripInjected(text: string): string { return text.replace(INJECTED, ""); }
+export const RECALL_TAG = "codeaw-memory";
+/** Harness text that agents store inside user messages: system reminders, environment notes, hook output. */
+const HARNESS = "system-reminder|environment_context|user_instructions|permissions instructions|collaboration_mode|skills_instructions|apps_instructions|plugins_instructions|recommended_plugins|INSTRUCTIONS|local-command-caveat|local-command-stdout|command-message|command-name|command-args|ide_opened_file|ide_selection|turn_aborted|ADDITIONAL_METADATA|EPHEMERAL_MESSAGE|user_information|codeaw-subagents".split("|");
+
+/** Removes `<tag …>…</tag>` in one walk through the text; an unclosed tag stays, and is not searched for again. */
+function without(text: string, tags: string[]): string {
+  const open = new RegExp(`<(${tags.join("|")})(?![\\w-])[^<>]{0,2000}>`, "g"), unclosed = new Set<string>();
+  let out = "", from = 0;
+  for (let m = open.exec(text); m; m = open.exec(text)) {
+    if (unclosed.has(m[1])) continue;
+    const close = `</${m[1]}>`, end = text.indexOf(close, open.lastIndex);
+    if (end < 0) { unclosed.add(m[1]); continue; }
+    out += text.slice(from, m.index);
+    from = open.lastIndex = end + close.length;
+  }
+  return from ? out + text.slice(from) : text;
+}
+
+export function stripInjected(text: string): string { return without(text, [RECALL_TAG]); }
 
 /** What a person or an agent said, without injected context and credentials. */
 export function visibleText(text: string): string {
-  return redact(stripInjected(text).replace(HARNESS, "").replace(/<\/?USER_REQUEST>/g, "")).trim();
+  return redact(without(stripInjected(text), HARNESS).replace(/<\/?USER_REQUEST>/g, "")).trim();
 }
 
 /** Quoted memory must not be able to close its container or pose as harness markup. */

@@ -5,7 +5,7 @@ import { readJson, writeFileAtomic } from "../util/paths.js";
 import { logger } from "../util/log.js";
 import { isCorrupt, quarantine, Sqlite } from "./db.js";
 import { defaultPolicy, PolicySchema, type Policy } from "./policy.js";
-import { contentHash, redact, similarity } from "./text.js";
+import { contentHash, redact, redactDeep, similarity } from "./text.js";
 import { SCOPES, TYPES, type MemoryKind, type Scope } from "./types.js";
 import { z } from "zod";
 
@@ -375,27 +375,27 @@ export class SharedStore {
     return memory;
   }
 
-  /** An active memory the same readers would see that already says this. */
-  similar(input: { scope: Scope; project?: string; session?: string; title?: string; body: string }, except?: string): { memory: Memory; exact: boolean } | undefined {
+  /** An active memory of the same scope that already says this, among those the caller may know about. */
+  similar(input: { scope: Scope; project?: string; session?: string; title?: string; body: string }, visible: (memory: Memory) => boolean = () => true): { memory: Memory; exact: boolean } | undefined {
     const body = redact(input.body).trim();
     const same = this.db.all("SELECT * FROM memories WHERE hash=? AND status='active' AND origin=''", contentHash(body)).map(r => this.row(r)!)
-      .find(m => m.id !== except && m.scope === input.scope && m.project === (input.project ?? "") && (m.scope !== "session" || m.session === input.session));
+      .find(m => m.scope === input.scope && m.project === (input.project ?? "") && (m.scope !== "session" || m.session === input.session) && visible(m));
     if (same) return { memory: same, exact: true };
     const text = `${input.title ?? ""} ${body}`;
     let best: { memory: Memory; score: number } | undefined;
     for (const row of this.db.all("SELECT * FROM memories WHERE status='active' AND origin='' AND scope=? AND project=? ORDER BY updated DESC LIMIT 400", input.scope, input.project ?? "")) {
       const memory = this.row(row)!;
-      if (memory.id === except || (memory.scope === "session" && memory.session !== input.session)) continue;
+      if ((memory.scope === "session" && memory.session !== input.session) || !visible(memory)) continue;
       const score = Math.max(similarity(text, `${memory.title} ${memory.body}`), similarity(body, memory.body));
       if (score >= 0.72 && score > (best?.score ?? 0)) best = { memory, score };
     }
     return best && { memory: best.memory, exact: false };
   }
 
-  create(input: MemoryInput, author: Author, opts: { allowSimilar?: boolean; op?: string } = {}): Memory {
+  create(input: MemoryInput, author: Author, opts: { allowSimilar?: boolean; op?: string; visible?: (memory: Memory) => boolean } = {}): Memory {
     const clean = this.clean(input);
     const memory = this.db.tx(() => {
-      const found = opts.allowSimilar ? undefined : this.similar(clean);
+      const found = opts.allowSimilar ? undefined : this.similar(clean, opts.visible);
       if (found) throw new DuplicateMemory(found.memory);
       const now = this.now();
       return this.save({
@@ -582,7 +582,7 @@ export class SharedStore {
   // ───────────────────────────── handoffs and what a chat was already given ─────────────────────────────
 
   saveHandoff(h: Omit<Handoff, "id" | "created">): Handoff {
-    const clean = JSON.parse(redact(JSON.stringify(h.body))) as HandoffBody;
+    const clean = redactDeep(h.body);
     return this.db.tx(() => {
       // An automatic checkpoint replaces the previous one of its chat; what an agent wrote is kept.
       if (h.kind === "checkpoint") this.db.run("DELETE FROM handoffs WHERE session=? AND kind='checkpoint'", h.session);

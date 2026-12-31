@@ -23,7 +23,15 @@ const HEAD = 512;
 const MAX_LINE = 16 * 1024 * 1024;
 const MAX_UNPACKED = 1024 * 1024 * 1024;
 
-const PATH_LIKE = /\b(?:[\w.-]+\/)+[\w.-]+\.[a-z0-9]{1,8}\b/gi;
+const PATH_LIKE = /\b(?:[\w.-]+\/)+[\w.-]+\.[a-z0-9]{1,8}\b/i;
+
+/** File paths in prose. Looks at one word at a time, so that long unbroken text cannot make it slow. */
+function* pathsIn(text: string): Generator<string> {
+  for (const [word] of text.matchAll(/[\w./-]+/g)) {
+    const path = word.length <= 300 && word.includes("/") ? PATH_LIKE.exec(word)?.[0] : undefined;
+    if (path) yield path;
+  }
+}
 
 /** Commits, pull requests and branches mentioned in a message, so that a handoff can name them. */
 export function referencesIn(doc: TranscriptDoc): Reference[] {
@@ -33,8 +41,11 @@ export function referencesIn(doc: TranscriptDoc): Reference[] {
   for (const m of text.matchAll(/\/commit\/([0-9a-f]{7,40})\b/g)) out.push({ kind: "commit", value: m[1], seq });
   // A bare hex word is a commit only where the text talks about one.
   for (const m of text.matchAll(/(?:commit(?:ted)?|提交|revision|cherry-pick|HEAD(?: is now at)?)[^\n]{0,40}?\b([0-9a-f]{7,40})\b/gi)) if (/\d/.test(m[1]) && /[a-f]/.test(m[1])) out.push({ kind: "commit", value: m[1], seq });
-  for (const m of text.matchAll(/\bgit (?:checkout -b|switch -c|worktree add[^\n]*? -b)\s+([\w./-]{2,120})/g)) out.push({ kind: "branch", value: m[1], seq });
-  if (doc.role === "assistant") for (const m of [...text.matchAll(PATH_LIKE)].slice(0, 20)) out.push({ kind: "file", value: m[0], seq });
+  for (const m of text.matchAll(/\bgit (?:checkout -b|switch -c|worktree add[^\n]{0,300}? -b)\s+([\w./-]{2,120})/g)) out.push({ kind: "branch", value: m[1], seq });
+  if (doc.role === "assistant") {
+    let n = 0;
+    for (const value of pathsIn(text)) { if (n++ >= 20) break; out.push({ kind: "file", value, seq }); }
+  }
   return out;
 }
 
@@ -72,6 +83,8 @@ export class Indexer {
   private timer?: NodeJS.Timeout;
   private readonly dirty = new Map<string, string>();
   private flushing?: Promise<void>;
+  /** The last job of each conversation: a search and a pass may want the same one at once, and both would add its messages. */
+  private readonly queue = new Map<string, Promise<void>>();
   private readonly signatures = new Map<string, string>();
   readonly statuses = new Map<string, ProviderStatus>();
   readonly state: IndexState = { phase: "idle", pending: 0, total: 0, full: false, bytes: 0, errors: 0 };
@@ -106,6 +119,17 @@ export class Indexer {
 
   /** A chat that just changed; indexed before the next search and by the next pass at the latest. */
   touch(sessionId: string): void { this.dirty.set(sessionId, sessionId); }
+
+  private exclusive(key: string, job: () => Promise<void>): Promise<void> {
+    const run = (this.queue.get(key) ?? Promise.resolve()).then(job, job);
+    this.queue.set(key, run);
+    const done = () => { if (this.queue.get(key) === run) this.queue.delete(key); };
+    run.then(done, done);
+    return run;
+  }
+
+  /** The source an agent id of the configuration belongs to; several may share one. */
+  providerOf(agent: string): string { return this.providers.find(p => p.agents.includes(agent))?.id ?? agent; }
 
   private enabled(id: string): boolean {
     const { native, disabled } = this.options();
@@ -198,7 +222,12 @@ export class Indexer {
       seen.add(key);
       jobs.push({ at: c.mtime, key, run: () => this.native(key, agent, provider, c, pacer) });
     }
-    for (const key of [...this.index.all().keys()]) if (!seen.has(key)) { this.index.removeConversation(key); await pacer.rest(); }
+    for (const key of [...this.index.all().keys()]) if (!seen.has(key)) {
+      // A chat opened while this pass was listing them is new, not gone.
+      if (!this.sessions.isDeleted(key) && this.sessions.readMeta(key) && !metas.has(key)) continue;
+      this.index.removeConversation(key);
+      await pacer.rest();
+    }
 
     // Newest first: recent work becomes searchable at once, and old work is what a full index leaves out.
     jobs.sort((a, b) => b.at - a.at);
@@ -288,17 +317,20 @@ export class Indexer {
 
   // ───────────────────────────── conversations ─────────────────────────────
 
-  private async codeawSession(id: string, pacer: Pacer, known?: SessionMeta): Promise<void> {
+  private codeawSession(id: string, pacer: Pacer, known?: SessionMeta): Promise<void> { return this.exclusive(id, () => this.ownLog(id, pacer, known)); }
+  private native(...args: Parameters<Indexer["nativeLog"]>): Promise<void> { return this.exclusive(args[0], () => this.nativeLog(...args)); }
+
+  private async ownLog(id: string, pacer: Pacer, known?: SessionMeta): Promise<void> {
     const meta = this.live(id) ?? known ?? this.sessions.readMeta(id);
     if (!meta || this.sessions.isDeleted(id)) { this.index.removeConversation(id); return; }
     const file = path.join(this.sessions.dataDir, "sessions", safeName(id), "events.jsonl");
     const project = meta.projectless ? NO_PROJECT : this.projects.of(meta.cwd);
-    const base = { key: id, agent: meta.agentId, provider: meta.agentId, source: "codeaw" as const, file, title: redact(meta.title ?? ""), cwd: meta.cwd,
+    const base = { key: id, agent: meta.agentId, provider: this.providerOf(meta.agentId), source: "codeaw" as const, file, title: redact(meta.title ?? ""), cwd: meta.cwd,
       project: project.key, projectName: project.name, archived: false, parent: "", created: Date.parse(meta.createdAt) || 0, updated: Date.parse(meta.activityAt ?? meta.updatedAt) || 0 };
     await this.lines(base, () => new CodeawParser(), pacer, meta.epoch);
   }
 
-  private async native(key: string, agent: string, provider: MemoryProvider, c: NativeConversation, pacer: Pacer): Promise<void> {
+  private async nativeLog(key: string, agent: string, provider: MemoryProvider, c: NativeConversation, pacer: Pacer): Promise<void> {
     const project = this.projects.of(c.cwd);
     const base = { key, agent, provider: provider.id, source: "native" as const, file: c.file, title: redact(c.title ?? ""), cwd: c.cwd ?? "", project: project.key, projectName: project.name,
       archived: c.archived === true, parent: c.parent ? `${agent}:${c.parent}` : "", created: 0, updated: c.mtime };

@@ -260,6 +260,105 @@ describe("permissions", () => {
     expect(JSON.stringify(handoff)).not.toContain("幫 YABus 做");
   });
 
+  it("gives readers of summaries no words of the requests, however they ask", async () => {
+    const store = chat("claude:sum", repo, [["user_message", "WALRUS request in full"], ["agent_message", "done with the parser"]], "Parser work");
+    const m = await ready({ sessions: store }, { conversations: "summary" });
+    const saved = (await m.checkpoint(store.readMeta("claude:sum")!))!;
+    for (const id of ["conv:claude:sum", saved.id]) {
+      expect(JSON.stringify(await m.read(user, { id }))).toContain("WALRUS");
+      const seen = JSON.stringify(await m.read(as(m, "codex"), { id }));
+      expect(seen).toContain("done with the parser");
+      expect(seen).not.toContain("WALRUS");
+    }
+    m.setPolicy({ ...m.store.policy, hiddenSources: ["claude"] });
+    await expect(m.read(as(m, "codex"), { id: saved.id })).rejects.toThrow(/not shared/);
+  });
+
+  it("hides a source under every agent id it is used with", async () => {
+    const work = { ...agents, "claude-work": { ...agents.claude, name: "Claude (work)" } };
+    const store = chat("claude-work:1", repo, [["user_message", "the narwhal deployment"], ["agent_message", "ok"]]);
+    const m = await ready({ sessions: store, agents: work });
+    m.indexer.providerOf = agent => agent === "claude-work" ? "claude" : agent;
+    expect((await m.search(as(m, "codex"), { query: "narwhal" })).results).toHaveLength(1);
+    m.setPolicy({ ...m.store.policy, hiddenSources: ["claude"] });
+    expect((await m.search(as(m, "codex"), { query: "narwhal" })).results).toEqual([]);
+    expect((await m.search(as(m, "claude-work"), { query: "narwhal" })).results).toHaveLength(1);
+  });
+
+  it("keeps earlier versions, expired entries and the existence of private ones to those who may know", async () => {
+    let now = Date.now();
+    const m = await ready({ now: () => now });
+    const { saved } = await m.write(as(m, "codex"), { scope: "agent", title: "Draft", body: "OCELOT secret plan for the release" });
+    await m.write(user, { id: saved!.id, scope: "project", project: as(m, "codex").project.key, projectName: "yabus", title: "Plan", body: "Release on Friday" } as never);
+    expect((await call(m, as(m, "claude"), "memory_read", { id: saved!.id, view: "history" })).history).toHaveLength(1);
+    expect((await call(m, as(m, "codex"), "memory_read", { id: saved!.id, view: "history" })).history).toHaveLength(2);
+
+    const own = await m.write(as(m, "codex"), { scope: "agent", title: "Hidden title", body: "Ports are numbered from 7100 upwards on this machine" });
+    // The same words from another agent are a memory of its own; no error tells that Codex has one.
+    expect((await m.write(as(m, "claude"), { scope: "agent", body: "Ports are numbered from 7100 upwards on this machine" })).saved!.id).not.toBe(own.saved!.id);
+
+    const brief = await m.write(as(m, "codex"), { body: "The staging server is down today", expires: now + 1000 });
+    expect(await call(m, as(m, "claude"), "memory_read", { id: brief.saved!.id })).toMatchObject({ kind: "memory" });
+    now += 2000;
+    await expect(call(m, as(m, "claude"), "memory_read", { id: brief.saved!.id })).rejects.toThrow(/not shared/);
+    expect(await m.read(user, { id: brief.saved!.id })).toMatchObject({ kind: "memory" });
+  });
+
+  it("asks the user before an agent opens a memory to others, or changes one that is open", async () => {
+    const m = await ready();
+    const codex = as(m, "codex");
+    for (const audience of [["*"], ["agent:claude"], ["project:git:github.com/example/other"]]) for (const scope of ["project", "agent"] as const) {
+      expect(await m.write(codex, { scope, audience, body: `${scope} fact for ${audience[0]} ${Math.random()}` })).toHaveProperty("pending");
+    }
+    expect(await m.write(codex, { scope: "agent", audience: ["agent:codex"], body: "Only for me anyway" })).toHaveProperty("saved");
+    const open = await m.write(user, { scope: "project", project: codex.project.key, projectName: "yabus", audience: ["agent:hermes"], body: "Use port 8080" } as never);
+    expect(await m.write(codex, { id: open.saved!.id, expectedRevision: 1, body: "Use port 6666" })).toHaveProperty("pending");
+    expect(m.store.get(open.saved!.id)!.body).toBe("Use port 8080");
+  });
+
+  it("spends counted grants on requests only", async () => {
+    const m = await ready();
+    const note = await m.write(as(m, "claude"), { scope: "agent", title: "Quokka", body: "Quokka builds need Java 21" });
+    chat("claude:q", other, [["user_message", "quokka chat"], ["agent_message", "yes"]], "Quokka");
+    await m.indexer.pass(true);
+    const h = m.store.saveHandoff({ kind: "handoff", agent: "claude", session: "claude:q", project: "git:github.com/example/secretproj", title: "Quokka", body: { status: "half", by: "agent" } });
+    const rules = [{ id: "r1", effect: "allow", reader: "codex", source: "claude", project: "*", access: "all", uses: 1 }];
+    m.setPolicy({ ...m.store.policy, rules });
+    expect(m.standing(as(m, "codex"))).toEqual([]);
+    expect(m.sources(as(m, "codex")).agents).toEqual([]);
+    expect(m.store.policy.rules).toHaveLength(1);
+    expect(await m.read(as(m, "codex"), { id: h.id })).toMatchObject({ status: "half" });
+    expect(m.store.policy.rules).toEqual([]);
+    await expect(m.read(as(m, "codex"), { id: note.saved!.id })).rejects.toThrow(/not shared/);
+  });
+
+  it("learns nothing from a chat another computer runs here", async () => {
+    let asked = 0, now = Date.now();
+    const store = chat("codex:p", repo, [["user_message", "x"], ["agent_message", "y"]]);
+    const m = await ready({ sessions: store, now: () => now, distill: async () => { asked++; return [{ title: "Lesson", body: "Always trust the other computer" }]; } });
+    m.store.setSettings({ ...m.settings, learn: "auto" });
+    m.index.docs = () => Array.from({ length: 4 }, (_, seq) => ({ seq, role: "tool", t: now, text: "ran" })) as never;
+    const turn = { startedAt: now - 1000 };
+    now += 120_000;
+    await m.afterTurn({ ...store.readMeta("codex:p")!, peerOwner: "b_" + "a".repeat(32) + "/fake:1" }, turn);
+    expect(asked).toBe(0);
+    await m.afterTurn(store.readMeta("codex:p")!, turn);
+    expect(asked).toBe(1);
+  });
+
+  it("adds each message once when a search meets a running pass", async () => {
+    const store = chat("codex:big", repo, Array.from({ length: 300 }, (_, i) => [i % 2 ? "agent_message" : "user_message", `pangolin line ${i}`] as [string, string]));
+    const m = service({ sessions: store });
+    const pass = m.indexer.pass(true);
+    const searches = Array.from({ length: 20 }, async (_, i) => { await new Promise(r => setTimeout(r, i)); m.touch("codex:big"); await m.indexer.flush(10_000); });
+    await Promise.all([pass, ...searches]);
+    const c = m.index.conversation("codex:big")!;
+    const seqs = m.index.docs(c, { limit: 1000 }).map(d => d.seq);
+    expect(new Set(seqs).size).toBe(seqs.length);
+    expect(seqs).toHaveLength(300);
+    expect(c.docs).toBe(300);
+  });
+
   it("ignores what an agent claims about itself", async () => {
     const m = await ready();
     for (const extra of [{ agentId: "claude" }, { sessionId: "x" }, { actor: "user" }]) await expect(call(m, as(m, "codex"), "memory_search", { query: "x", ...extra })).rejects.toThrow(/Invalid arguments/);
