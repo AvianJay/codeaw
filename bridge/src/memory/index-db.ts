@@ -384,10 +384,11 @@ export class SearchIndex {
     const body = new Set(tokens(text.slice(0, 8000))), head = new Set(tokens(title));
     const has = (set: Set<string>, term: string) => set.has(term) || (term.length > 4 && set.has(term.replace(/(?:ing|ed|es|s)$/, "")));
     let covered = 0, titled = 0;
-    for (const term of terms) { if (has(body, term)) covered++; if (has(head, term)) titled++; }
-    const coverage = Math.min(1, (covered + titled * 0.5) / terms.length);
+    for (const term of terms) { const inTitle = has(head, term); if (inTitle) titled++; if (inTitle || has(body, term)) covered++; }
+    const coverage = covered / terms.length;
     const exact = phrase.length > 3 && (text.toLowerCase().includes(phrase) || title.toLowerCase().includes(phrase)) ? 1.35 : 1;
-    return (0.15 + bm25 / (bm25 + 6)) * (0.25 + 0.75 * coverage) * (1 + 0.35 * (titled / terms.length)) * exact;
+    // In a small collection every word is common and BM25 says almost nothing, so covering the query has to count by itself.
+    return (0.35 + 0.8 * bm25 / (bm25 + 6)) * (0.25 + 0.75 * coverage) * (1 + 0.35 * (titled / terms.length)) * exact;
   }
 
   excerpt(text: string, query: string, width?: number): string { return snippet(text, queryTerms(query), width); }

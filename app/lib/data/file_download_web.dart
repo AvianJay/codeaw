@@ -138,3 +138,20 @@ Future<bool> shareDownload(DownloadedFile file, Rect origin) {
         },
       );
 }
+
+/// Text made in the app, ready for [saveDownload].
+Future<DownloadedFile> textDownload(String name, String text, String mimeType) async {
+  final blob = web.Blob([text.toJS].toJS, web.BlobPropertyBag(type: mimeType));
+  final url = web.URL.createObjectURL(blob);
+  _blobs[url] = blob;
+  return DownloadedFile(
+    path: url,
+    name: safeDownloadName(name),
+    size: blob.size,
+    mimeType: mimeType,
+    dispose: () async {
+      _blobs.remove(url);
+      web.URL.revokeObjectURL(url);
+    },
+  );
+}

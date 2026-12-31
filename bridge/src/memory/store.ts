@@ -727,6 +727,13 @@ export class SharedStore {
     catch { return []; }
   }
 
+  /** Brings back what a backup has and the store no longer does; nothing that exists is changed. */
+  restoreBackup(name: string, author: Author): { imported: number; skipped: number } {
+    const data = this.backups().includes(name) ? readJson<unknown>(path.join(this.backupDir, name), undefined) : undefined;
+    if (!data) throw new MemoryError("No such backup");
+    return this.import(data, author);
+  }
+
   private restoreNewestBackup(): number | undefined {
     for (const name of this.backups()) {
       const data = readJson<Record<string, unknown> | undefined>(path.join(this.backupDir, name), undefined);

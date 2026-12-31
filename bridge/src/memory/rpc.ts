@@ -96,6 +96,7 @@ const found = paged([...m.index.all().values()].filter(c => c.docs && (!p.agent 
     sync: owner(async m => ({ bridges: await m.syncAll() })),
     export: owner(m => m.store.export()),
     import: owner((m, p, user) => m.store.import(p.data, { agent: "user", name: user.name })),
+    restore: owner((m, p, user) => m.store.restoreBackup(id.parse(p.name), { agent: "user", name: user.name })),
     backup: owner(m => ({ file: m.store.backup(true) })),
   };
 

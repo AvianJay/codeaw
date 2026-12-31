@@ -1,0 +1,1103 @@
+{
+ "capturedAt": 1798740334901,
+ "ids": {
+  "memory": "mem_b2557dc50ac98ca1",
+  "native": "nat:claude:667f094180644b65",
+  "conversation": "conv:claude:11111111-1111-4111-8111-111111111111"
+ },
+ "replies": {
+  "status": {
+   "enabled": true,
+   "counts": {
+    "conversations": 4,
+    "messages": 16,
+    "memories": 12,
+    "active": 5,
+    "archived": 0,
+    "deleted": 0,
+    "proposals": 3
+   },
+   "index": {
+    "phase": "idle",
+    "pending": 0,
+    "total": 3,
+    "full": false,
+    "bytes": 506768,
+    "errors": 0,
+    "lastPass": 1798740333311,
+    "maxMb": 1024
+   },
+   "semantic": {
+    "enabled": false,
+    "vectors": 0
+   },
+   "sources": [
+    {
+     "id": "claude",
+     "name": "Claude Code",
+     "agents": [
+      "claude"
+     ],
+     "capabilities": {
+      "memory": true,
+      "conversations": true,
+      "summaries": true
+     },
+     "notes": "CLAUDE.md, rules and AGENTS.md are instructions you wrote, not memories; they are not shared.",
+     "installed": true,
+     "root": "C:/work\\.claude",
+     "checkedAt": 1798740333229,
+     "entries": 1,
+     "conversations": 1,
+     "enabled": true,
+     "hidden": false,
+     "agentNames": [
+      "Claude Code"
+     ]
+    },
+    {
+     "id": "codex",
+     "name": "Codex",
+     "agents": [
+      "codex"
+     ],
+     "capabilities": {
+      "memory": true,
+      "conversations": true,
+      "summaries": true
+     },
+     "notes": "AGENTS.md is an instruction file and raw_memories.md is Codex's own working draft; neither is shared.",
+     "installed": true,
+     "root": "C:/work\\.codex",
+     "checkedAt": 1798740333270,
+     "entries": 3,
+     "conversations": 1,
+     "enabled": true,
+     "hidden": false,
+     "agentNames": [
+      "Codex"
+     ]
+    },
+    {
+     "id": "hermes",
+     "name": "Hermes Agent",
+     "agents": [
+      "hermes"
+     ],
+     "capabilities": {
+      "memory": true,
+      "conversations": true,
+      "summaries": false
+     },
+     "notes": "SOUL.md, AGENTS.md and skills are identity and instructions, not memories. External memory plugins (mem0, Honcho, …) are not read.",
+     "installed": true,
+     "root": "C:/work\\AppData\\Local\\hermes",
+     "checkedAt": 1798740333277,
+     "entries": 3,
+     "conversations": 1,
+     "enabled": true,
+     "hidden": false,
+     "agentNames": [
+      "Hermes"
+     ]
+    },
+    {
+     "id": "companion",
+     "name": "Codeaw Companion",
+     "agents": [
+      "companion"
+     ],
+     "capabilities": {
+      "memory": true,
+      "conversations": true,
+      "summaries": false
+     },
+     "notes": "Suggestions waiting for review and chat-only memories are never shared.",
+     "installed": false,
+     "root": "C:/work\\data\\companion\\memory",
+     "checkedAt": 1798740333282,
+     "entries": 0,
+     "enabled": true,
+     "hidden": false,
+     "agentNames": [
+      "companion"
+     ]
+    },
+    {
+     "id": "omp",
+     "name": "Oh My Pi",
+     "agents": [
+      "omp"
+     ],
+     "capabilities": {
+      "memory": true,
+      "conversations": true,
+      "summaries": true
+     },
+     "notes": "Memory is read from its \"local\" backend only; the mnemopi and hosted backends are not read.",
+     "installed": false,
+     "root": "C:/work\\.omp\\agent",
+     "checkedAt": 1798740333282,
+     "entries": 0,
+     "enabled": true,
+     "hidden": false,
+     "agentNames": [
+      "omp"
+     ]
+    },
+    {
+     "id": "kimi",
+     "name": "Kimi Code",
+     "agents": [
+      "kimi"
+     ],
+     "capabilities": {
+      "memory": false,
+      "conversations": true,
+      "summaries": false
+     },
+     "notes": "Kimi Code keeps no memory of its own; only its conversations can be searched.",
+     "installed": false,
+     "root": "C:/work\\.kimi-code",
+     "enabled": true,
+     "hidden": false,
+     "agentNames": [
+      "kimi"
+     ]
+    },
+    {
+     "id": "deepseek",
+     "name": "DeepSeek Harness",
+     "agents": [
+      "deepseek"
+     ],
+     "capabilities": {
+      "memory": false,
+      "conversations": true,
+      "summaries": false
+     },
+     "notes": "DeepSeek Harness keeps no memory of its own; only its conversations can be searched.",
+     "installed": false,
+     "root": "C:/work\\.dsh",
+     "enabled": true,
+     "hidden": false,
+     "agentNames": [
+      "deepseek"
+     ]
+    },
+    {
+     "id": "antigravity",
+     "name": "Antigravity",
+     "agents": [
+      "antigravity"
+     ],
+     "capabilities": {
+      "memory": true,
+      "conversations": true,
+      "summaries": false
+     },
+     "notes": "Knowledge items come from the Antigravity app, if it made any. GEMINI.md is an instruction file and is not shared.",
+     "installed": false,
+     "root": "C:/work\\.gemini",
+     "checkedAt": 1798740333283,
+     "entries": 0,
+     "enabled": true,
+     "hidden": false,
+     "agentNames": [
+      "antigravity"
+     ]
+    },
+    {
+     "id": "gemini",
+     "name": "Gemini CLI",
+     "agents": [
+      "gemini"
+     ],
+     "capabilities": {
+      "memory": true,
+      "conversations": true,
+      "summaries": false
+     },
+     "notes": "Only private project memory is read. The global GEMINI.md mixes your instructions with saved facts and is not shared.",
+     "installed": false,
+     "root": "C:/work\\.gemini",
+     "checkedAt": 1798740333283,
+     "entries": 0,
+     "enabled": true,
+     "hidden": false,
+     "agentNames": [
+      "gemini"
+     ]
+    },
+    {
+     "id": "qwen",
+     "name": "Qwen Code",
+     "agents": [
+      "qwen"
+     ],
+     "capabilities": {
+      "memory": true,
+      "conversations": false,
+      "summaries": false
+     },
+     "notes": "Conversations made outside Codeaw are not read.",
+     "installed": false,
+     "root": "C:/work\\.qwen",
+     "checkedAt": 1798740333283,
+     "entries": 0,
+     "enabled": true,
+     "hidden": false,
+     "agentNames": [
+      "qwen"
+     ]
+    },
+    {
+     "id": "grok",
+     "name": "Grok Build",
+     "agents": [
+      "grok"
+     ],
+     "capabilities": {
+      "memory": true,
+      "conversations": false,
+      "summaries": false
+     },
+     "notes": "Conversations made outside Codeaw are not read.",
+     "installed": false,
+     "root": "C:/work\\.grok",
+     "checkedAt": 1798740333283,
+     "entries": 0,
+     "enabled": true,
+     "hidden": false,
+     "agentNames": [
+      "grok"
+     ]
+    }
+   ],
+   "bridges": [
+    {
+     "bridgeId": "b_d8816001bcafb12b2a7beb9b514c30f6",
+     "name": "office-pc",
+     "generation": "legacy",
+     "online": true,
+     "memory": true,
+     "grant": {
+      "generation": "legacy",
+      "memory": true,
+      "conversations": "summary",
+      "projects": "same",
+      "incoming": "review",
+      "sync": false
+     }
+    }
+   ],
+   "projects": [
+    {
+     "key": "git:github.com/example/shop-api",
+     "name": "shop-api",
+     "conversations": 1,
+     "memories": 0,
+     "updated": 1798740334827
+    },
+    {
+     "key": "git:github.com/example/yabus",
+     "name": "YABus",
+     "conversations": 3,
+     "memories": 6,
+     "updated": 1798740333225
+    }
+   ],
+   "backups": [],
+   "agents": [
+    {
+     "id": "claude",
+     "name": "Claude Code"
+    },
+    {
+     "id": "codex",
+     "name": "Codex"
+    },
+    {
+     "id": "hermes",
+     "name": "Hermes"
+    }
+   ],
+   "distill": true,
+   "policy": {
+    "preset": "trusted",
+    "agents": [],
+    "conversations": "full",
+    "write": "balanced",
+    "remote": true,
+    "hiddenSources": [],
+    "privateProjects": [],
+    "privateSessions": [],
+    "projectGroups": [],
+    "bridges": {
+     "b_d8816001bcafb12b2a7beb9b514c30f6": {
+      "generation": "legacy",
+      "memory": true,
+      "conversations": "summary",
+      "projects": "same",
+      "incoming": "review",
+      "sync": false
+     }
+    },
+    "rules": []
+   },
+   "settings": {
+    "enabled": true,
+    "recall": {
+     "mode": "smart",
+     "startTokens": 900,
+     "turnTokens": 500,
+     "afterCompaction": true,
+     "skipAgents": []
+    },
+    "queryTokens": 2500,
+    "checkpoints": true,
+    "learn": "off",
+    "index": {
+     "native": true,
+     "disabled": [],
+     "maxMb": 1024
+    },
+    "sync": {
+     "from": [],
+     "minutes": 30,
+     "keepDays": 7
+    },
+    "sources": [],
+    "semantic": {
+     "enabled": false,
+     "baseUrl": "http://127.0.0.1:11434/v1",
+     "model": "bge-m3",
+     "allowRemote": false
+    }
+   },
+   "hasSemanticKey": false,
+   "canManage": true
+  },
+  "proposals": {
+   "proposals": [
+    {
+     "baseRevision": 2,
+     "input": {
+      "body": "決定直接串 APNs。原因：App 只有 iOS 版，FCM 會多一個相依套件和一層延遲。\n\nTopic 要用 bundle id `tw.example.bus`，VoIP 另外加 `.voip`。\n\n憑證改用 .p8 token，不必每年更新。"
+     },
+     "author": {
+      "agent": "codex"
+     },
+     "id": "prop_930d812207c0096c",
+     "kind": "update",
+     "created": 1798740334854,
+     "memory": "mem_b2557dc50ac98ca1",
+     "authorName": "Codex",
+     "current": {
+      "id": "mem_b2557dc50ac98ca1",
+      "scope": "project",
+      "owner": "claude",
+      "project": "git:github.com/example/yabus",
+      "projectName": "YABus",
+      "type": "decision",
+      "title": "推播直接用 APNs，不經過 FCM",
+      "body": "決定直接串 APNs。原因：App 只有 iOS 版，FCM 會多一個相依套件和一層延遲。\n\nTopic 要用 bundle id `tw.example.bus`，VoIP 另外加 `.voip`。\n\nSandbox 的 token 不能用在 production，會回 BadDeviceToken。",
+      "tags": [
+       "ios",
+       "push"
+      ],
+      "audience": [],
+      "status": "active",
+      "revision": 2,
+      "created": 1798740333217,
+      "updated": 1798740333219,
+      "author": {
+       "agent": "codex"
+      },
+      "sources": [
+       "conv:claude:11111111-1111-4111-8111-111111111111"
+      ],
+      "pinned": true,
+      "uses": 1,
+      "lastUsed": 1798740334784
+     }
+    },
+    {
+     "baseRevision": 1,
+     "author": {
+      "agent": "claude"
+     },
+     "reason": "exit node 已經停用",
+     "id": "prop_5147f59722bc71be",
+     "kind": "delete",
+     "created": 1798740334853,
+     "memory": "mem_ecb038d7a2f5f859",
+     "authorName": "Claude Code",
+     "current": {
+      "id": "mem_ecb038d7a2f5f859",
+      "scope": "shared",
+      "owner": "hermes",
+      "project": "",
+      "projectName": "",
+      "type": "environment",
+      "title": "測試機的 DNS 設定",
+      "body": "開啟 Tailscale exit node 後要加 `--accept-dns=false`，否則內網名稱解析會失敗。",
+      "tags": [],
+      "audience": [
+       "*"
+      ],
+      "status": "active",
+      "revision": 1,
+      "created": 1798740333227,
+      "updated": 1798740333227,
+      "author": {
+       "agent": "hermes"
+      },
+      "sources": [],
+      "pinned": false,
+      "uses": 0
+     }
+    },
+    {
+     "input": {
+      "project": "git:github.com/example/shop-api",
+      "projectName": "shop-api",
+      "session": "hermes:s2de54a1d",
+      "title": "合併 PR 的時間",
+      "scope": "personal",
+      "body": "使用者習慣在晚上十點後合併 PR"
+     },
+     "reason": "連續三天都這樣要求",
+     "author": {
+      "agent": "hermes",
+      "session": "hermes:s2de54a1d",
+      "prompt": "25109a35-393b-4587-8d71-6dab2d7a74fc"
+     },
+     "id": "prop_e95cb45ac9bfa2ed",
+     "kind": "create",
+     "created": 1798740334824,
+     "authorName": "Hermes"
+    }
+   ]
+  },
+  "access": {
+   "records": [
+    {
+     "id": 2,
+     "at": 1798740334784,
+     "actor": "agent",
+     "agent": "hermes",
+     "action": "read",
+     "ref": "mem_b2557dc50ac98ca1",
+     "title": "推播直接用 APNs，不經過 FCM",
+     "session": "hermes:s2de54a1d",
+     "prompt": "6b1738c1-9ce1-469f-b03a-3fd1ead0a20c",
+     "agentName": "Hermes"
+    },
+    {
+     "id": 1,
+     "at": 1798740334737,
+     "actor": "agent",
+     "agent": "hermes",
+     "action": "recall",
+     "ref": "mem_66e8eefa2ebfb46e",
+     "title": "回覆使用繁體中文，先講結論",
+     "session": "hermes:s2de54a1d",
+     "prompt": "6b1738c1-9ce1-469f-b03a-3fd1ead0a20c",
+     "agentName": "Hermes"
+    }
+   ]
+  },
+  "duplicates": {
+   "pairs": []
+  },
+  "list:shared": {
+   "items": [
+    {
+     "id": "mem_b2557dc50ac98ca1",
+     "scope": "project",
+     "owner": "claude",
+     "project": "git:github.com/example/yabus",
+     "projectName": "YABus",
+     "type": "decision",
+     "title": "推播直接用 APNs，不經過 FCM",
+     "body": "決定直接串 APNs。原因：App 只有 iOS 版，FCM 會多一個相依套件和一層延遲。\n\nTopic 要用 bundle id `tw.example.bus`，VoIP 另外加 `.voip`。\n\nSandbox 的 token 不能用在 production，會回 BadDeviceToken。",
+     "tags": [
+      "ios",
+      "push"
+     ],
+     "audience": [],
+     "status": "active",
+     "revision": 2,
+     "created": 1798740333217,
+     "updated": 1798740333219,
+     "author": {
+      "agent": "codex"
+     },
+     "sources": [
+      "conv:claude:11111111-1111-4111-8111-111111111111"
+     ],
+     "pinned": true,
+     "uses": 1,
+     "lastUsed": 1798740334784,
+     "ref": "mem_b2557dc50ac98ca1",
+     "agentName": "Claude Code",
+     "authorName": "Codex"
+    },
+    {
+     "id": "mem_ecb038d7a2f5f859",
+     "scope": "shared",
+     "owner": "hermes",
+     "project": "",
+     "projectName": "",
+     "type": "environment",
+     "title": "測試機的 DNS 設定",
+     "body": "開啟 Tailscale exit node 後要加 `--accept-dns=false`，否則內網名稱解析會失敗。",
+     "tags": [],
+     "audience": [
+      "*"
+     ],
+     "status": "active",
+     "revision": 1,
+     "created": 1798740333227,
+     "updated": 1798740333227,
+     "author": {
+      "agent": "hermes"
+     },
+     "sources": [],
+     "pinned": false,
+     "uses": 0,
+     "ref": "mem_ecb038d7a2f5f859",
+     "agentName": "Hermes",
+     "authorName": "Hermes"
+    },
+    {
+     "id": "mem_66e8eefa2ebfb46e",
+     "scope": "personal",
+     "owner": "user",
+     "project": "",
+     "projectName": "",
+     "type": "preference",
+     "title": "回覆使用繁體中文，先講結論",
+     "body": "使用者希望用繁體中文，先給結論再補細節。",
+     "tags": [],
+     "audience": [],
+     "status": "active",
+     "revision": 1,
+     "created": 1798740333226,
+     "updated": 1798740333226,
+     "author": {
+      "agent": "user"
+     },
+     "sources": [],
+     "pinned": false,
+     "uses": 1,
+     "lastUsed": 1798740334737,
+     "ref": "mem_66e8eefa2ebfb46e",
+     "agentName": "User",
+     "authorName": "User"
+    },
+    {
+     "id": "mem_08f5fc027560b3c1",
+     "scope": "project",
+     "owner": "codex",
+     "project": "git:github.com/example/yabus",
+     "projectName": "YABus",
+     "type": "solution",
+     "title": "Android 要關掉 Kotlin 增量編譯",
+     "body": "pub cache 和專案在不同磁碟時，Gradle daemon 會編譯失敗。設定 `kotlin.incremental=false`。",
+     "tags": [],
+     "audience": [],
+     "status": "active",
+     "revision": 1,
+     "created": 1798740333225,
+     "updated": 1798740333225,
+     "author": {
+      "agent": "codex"
+     },
+     "sources": [],
+     "pinned": false,
+     "uses": 0,
+     "ref": "mem_08f5fc027560b3c1",
+     "agentName": "Codex",
+     "authorName": "Codex"
+    },
+    {
+     "id": "mem_dda57f13078c6fda",
+     "scope": "project",
+     "owner": "claude",
+     "project": "git:github.com/example/yabus",
+     "projectName": "YABus",
+     "type": "failure",
+     "title": "背景更新不要用 silent push",
+     "body": "試過 silent push，系統會節流，實測一小時只收到兩次。改用 BGTaskScheduler。",
+     "tags": [],
+     "audience": [],
+     "status": "active",
+     "revision": 1,
+     "created": 1798740333223,
+     "updated": 1798740333223,
+     "author": {
+      "agent": "claude"
+     },
+     "sources": [],
+     "pinned": false,
+     "uses": 0,
+     "ref": "mem_dda57f13078c6fda",
+     "agentName": "Claude Code",
+     "authorName": "Claude Code"
+    }
+   ],
+   "total": 5
+  },
+  "list:native": {
+   "items": [
+    {
+     "ref": "nat:hermes:5ef9a27b95edb4e2",
+     "provider": "hermes",
+     "agent": "hermes",
+     "title": "Prefers short answers in Traditional Chinese",
+     "form": "profile",
+     "scope": "global",
+     "type": "preference",
+     "project": "",
+     "projectName": "",
+     "file": "C:/work\\AppData\\Local\\hermes\\memories\\USER.md",
+     "session": "",
+     "created": 0,
+     "updated": 1798740330259,
+     "revision": 1,
+     "excerpt": "Prefers short answers in Traditional Chinese",
+     "agentName": "Hermes"
+    },
+    {
+     "ref": "nat:hermes:6159340840284ace",
+     "provider": "hermes",
+     "agent": "hermes",
+     "title": "Tailscale exit nodes break DNS on this host; set accept-dns=false.",
+     "form": "memory",
+     "scope": "global",
+     "type": "fact",
+     "project": "",
+     "projectName": "",
+     "file": "C:/work\\AppData\\Local\\hermes\\memories\\MEMORY.md",
+     "session": "",
+     "created": 0,
+     "updated": 1798740330258,
+     "revision": 1,
+     "excerpt": "Tailscale exit nodes break DNS on this host; set accept-dns=false.",
+     "agentName": "Hermes"
+    },
+    {
+     "ref": "nat:hermes:a977a3c7104e457a",
+     "provider": "hermes",
+     "agent": "hermes",
+     "title": "Project uses tabs, not spaces",
+     "form": "memory",
+     "scope": "global",
+     "type": "fact",
+     "project": "",
+     "projectName": "",
+     "file": "C:/work\\AppData\\Local\\hermes\\memories\\MEMORY.md",
+     "session": "",
+     "created": 0,
+     "updated": 1798740330258,
+     "revision": 1,
+     "excerpt": "Project uses tabs, not spaces",
+     "agentName": "Hermes"
+    },
+    {
+     "ref": "nat:codex:d2ebb3c2ffd1d2ae",
+     "provider": "codex",
+     "agent": "codex",
+     "title": "C:/work\\yabus gradle build repair",
+     "form": "memory",
+     "scope": "project",
+     "type": "howto",
+     "project": "git:github.com/example/yabus",
+     "projectName": "YABus",
+     "file": "C:/work\\.codex\\memories\\MEMORY.md",
+     "session": "",
+     "created": 0,
+     "updated": 1798740330247,
+     "revision": 1,
+     "excerpt": "# Task Group: C:/work\\yabus gradle build repair scope: Android build applies_to: cwd=C:/work\\yabus; reuse_rule=same checkout ## Reusable knowled",
+     "agentName": "Codex"
+    },
+    {
+     "ref": "nat:codex:facb783c2293442d",
+     "provider": "codex",
+     "agent": "codex",
+     "title": "general shell habits",
+     "form": "memory",
+     "scope": "global",
+     "type": "howto",
+     "project": "",
+     "projectName": "",
+     "file": "C:/work\\.codex\\memories\\MEMORY.md",
+     "session": "",
+     "created": 0,
+     "updated": 1798740330247,
+     "revision": 1,
+     "excerpt": "# Task Group: general shell habits scope: any - Prefer rg over grep.",
+     "agentName": "Codex"
+    },
+    {
+     "ref": "nat:codex:ec8038ed2cf0c915",
+     "provider": "codex",
+     "agent": "codex",
+     "title": "Repaired the Gradle build",
+     "form": "summary",
+     "scope": "project",
+     "type": "progress",
+     "project": "git:github.com/example/yabus",
+     "projectName": "YABus",
+     "file": "C:/work\\.codex\\memories\\rollout_summaries\\2026-12-21T01-02-03-abcd-gradle.md",
+     "session": "codex:22222222-2222-4222-8222-222222222222",
+     "created": 1797818400000,
+     "updated": 1797818400000,
+     "revision": 1,
+     "excerpt": "# Repaired the Gradle build Disabled incremental Kotlin.",
+     "agentName": "Codex"
+    },
+    {
+     "ref": "nat:claude:667f094180644b65",
+     "provider": "claude",
+     "agent": "claude",
+     "title": "Push needs the bundle id as APNs topic",
+     "form": "memory",
+     "scope": "project",
+     "type": "project",
+     "project": "git:github.com/example/yabus",
+     "projectName": "YABus",
+     "file": "C:/work\\.claude\\projects\\C--work-yabus\\memory\\apns-topic.md",
+     "session": "claude:11111111-1111-4111-8111-111111111111",
+     "created": 0,
+     "updated": 1797760800000,
+     "revision": 1,
+     "excerpt": "The APNs topic must equal the bundle id tw.example.bus. Sandbox tokens fail with BadDeviceToken in production.",
+     "agentName": "Claude Code"
+    }
+   ],
+   "total": 7
+  },
+  "list:conversations": {
+   "items": [
+    {
+     "ref": "conv:hermes:s2de54a1d",
+     "kind": "conversation",
+     "sessionId": "hermes:s2de54a1d",
+     "title": "訂單 API 的通知",
+     "agent": "hermes",
+     "agentName": "Hermes",
+     "project": "shop-api",
+     "projectKey": "git:github.com/example/shop-api",
+     "cwd": "C:/work\\shop-api",
+     "branch": "",
+     "updated": 1798740334845,
+     "archived": false,
+     "source": "codeaw",
+     "messages": 8
+    },
+    {
+     "ref": "conv:codex:22222222-2222-4222-8222-222222222222",
+     "kind": "conversation",
+     "sessionId": "codex:22222222-2222-4222-8222-222222222222",
+     "title": "Gradle build repair",
+     "agent": "codex",
+     "agentName": "Codex",
+     "project": "YABus",
+     "projectKey": "git:github.com/example/yabus",
+     "cwd": "C:/work\\yabus",
+     "branch": "fix/gradle",
+     "updated": 1798740330254.6787,
+     "archived": false,
+     "source": "native",
+     "messages": 4
+    },
+    {
+     "ref": "conv:claude:11111111-1111-4111-8111-111111111111",
+     "kind": "conversation",
+     "sessionId": "claude:11111111-1111-4111-8111-111111111111",
+     "title": "YABus iOS 推播",
+     "agent": "claude",
+     "agentName": "Claude Code",
+     "project": "YABus",
+     "projectKey": "git:github.com/example/yabus",
+     "cwd": "C:/work\\yabus",
+     "branch": "feature/ios-push",
+     "updated": 1798740330245.6816,
+     "archived": false,
+     "source": "native",
+     "messages": 4
+    },
+    {
+     "ref": "conv:hermes:herm-1",
+     "kind": "conversation",
+     "sessionId": "hermes:herm-1",
+     "title": "DNS outage after exit node",
+     "agent": "hermes",
+     "agentName": "Hermes",
+     "project": "YABus",
+     "projectKey": "git:github.com/example/yabus",
+     "cwd": "C:/work\\yabus",
+     "branch": "main",
+     "updated": 1797800040000,
+     "archived": false,
+     "source": "native",
+     "messages": 2
+    }
+   ],
+   "total": 4
+  },
+  "list:archived": {
+   "items": [],
+   "total": 0
+  },
+  "list:deleted": {
+   "items": [],
+   "total": 0
+  },
+  "search": {
+   "results": [
+    {
+     "ref": "b_d8816001bcafb12b2a7beb9b514c30f6/conv:fake:s5c3db302#4",
+     "kind": "conversation",
+     "title": "推播伺服器連線池",
+     "excerpt": "echo 推播伺服器改用 HTTP/2 連線池，憑證三月到期",
+     "score": 1.0120159290573743,
+     "agent": "fake",
+     "updated": 1798740333133,
+     "more": [
+      {
+       "ref": "b_d8816001bcafb12b2a7beb9b514c30f6/conv:fake:s5c3db302#12",
+       "role": "user",
+       "excerpt": "title 推播伺服器連線池",
+       "at": 1798740333121
+      },
+      {
+       "ref": "b_d8816001bcafb12b2a7beb9b514c30f6/conv:fake:s5c3db302#8",
+       "role": "assistant",
+       "excerpt": "推播伺服器改用 HTTP/2 連線池，憑證三月到期",
+       "at": 1798740333107
+      }
+     ],
+     "provider": "fake",
+     "project": "YABus",
+     "projectKey": "git:github.com/example/yabus",
+     "sessionId": "fake:s5c3db302",
+     "created": 1798740333031,
+     "bridgeId": "b_d8816001bcafb12b2a7beb9b514c30f6",
+     "bridge": "office-pc",
+     "agentName": "fake"
+    },
+    {
+     "ref": "conv:claude:11111111-1111-4111-8111-111111111111#1",
+     "kind": "conversation",
+     "title": "YABus iOS 推播",
+     "excerpt": "幫 YABus 做 iOS 推播通知",
+     "agent": "claude",
+     "provider": "claude",
+     "project": "YABus",
+     "projectKey": "git:github.com/example/yabus",
+     "sessionId": "claude:11111111-1111-4111-8111-111111111111",
+     "updated": 1798740330245.6816,
+     "created": 1797757200000,
+     "branch": "feature/ios-push",
+     "more": [
+      {
+       "ref": "conv:claude:11111111-1111-4111-8111-111111111111#7",
+       "role": "assistant",
+       "excerpt": "推播已可註冊 token，commit 3f9ac21d 已推到 https://github.com/example/yabus/pull/42 。背景更新用 silent push 試過失敗，下一步改用 BGTaskScheduler。api_key=[redacted ke…",
+       "at": 1797757560000
+      }
+     ],
+     "score": 0.9644425610937809,
+     "agentName": "Claude Code"
+    },
+    {
+     "ref": "mem_b2557dc50ac98ca1",
+     "kind": "memory",
+     "title": "推播直接用 APNs，不經過 FCM",
+     "excerpt": "決定直接串 APNs。原因：App 只有 iOS 版，FCM 會多一個相依套件和一層延遲。 Topic 要用 bundle id `tw.example.bus`，VoIP 另外加 `.voip`。 Sandbox 的 token 不能用在 production，會回 BadDeviceToken。",
+     "agent": "claude",
+     "provider": "codeaw",
+     "project": "YABus",
+     "projectKey": "git:github.com/example/yabus",
+     "scope": "project",
+     "type": "decision",
+     "form": "memory",
+     "updated": 1798740333219,
+     "created": 1798740333217,
+     "revision": 2,
+     "score": 0.6142499605903687,
+     "agentName": "Claude Code"
+    },
+    {
+     "ref": "conv:hermes:s2de54a1d#10",
+     "kind": "conversation",
+     "title": "訂單 API 的通知",
+     "excerpt": "…57dc50ac98ca1\",\"kind\":\"memory\",\"title\":\"推播直接用 APNs，不經過 FCM\",\"content\":\"決定直接串 APNs。原因：App 只有 iOS 版，FCM 會多一個相依套件和一層延遲。\\n\\nTopic 要用 bundle id `tw.example.bus`，VoIP 另外加 `.voip`。\\n\\nSandbox 的 token 不能用在 production，會回 BadDeviceToken。\",\"type\":\"dec…",
+     "agent": "hermes",
+     "provider": "hermes",
+     "project": "shop-api",
+     "projectKey": "git:github.com/example/shop-api",
+     "sessionId": "hermes:s2de54a1d",
+     "updated": 1798740334845,
+     "created": 1798740334707,
+     "more": [],
+     "score": 0.34999999881172833,
+     "agentName": "Hermes"
+    }
+   ],
+   "bridges": [
+    {
+     "bridgeId": "b_d8816001bcafb12b2a7beb9b514c30f6",
+     "bridge": "office-pc",
+     "status": "ok"
+    }
+   ]
+  },
+  "read:memory": {
+   "id": "mem_b2557dc50ac98ca1",
+   "kind": "memory",
+   "title": "推播直接用 APNs，不經過 FCM",
+   "content": "決定直接串 APNs。原因：App 只有 iOS 版，FCM 會多一個相依套件和一層延遲。\n\nTopic 要用 bundle id `tw.example.bus`，VoIP 另外加 `.voip`。\n\nSandbox 的 token 不能用在 production，會回 BadDeviceToken。",
+   "type": "decision",
+   "scope": "project",
+   "agent": "claude",
+   "agentName": "Claude Code",
+   "project": "YABus",
+   "revision": 2,
+   "created": 1798740333217,
+   "updated": 1798740333219,
+   "tags": [
+    "ios",
+    "push"
+   ],
+   "sources": [
+    "conv:claude:11111111-1111-4111-8111-111111111111"
+   ],
+   "status": "active",
+   "audience": [],
+   "pinned": true,
+   "projectKey": "git:github.com/example/yabus",
+   "author": {
+    "agent": "codex"
+   },
+   "authorName": "Codex",
+   "uses": 1,
+   "lastUsed": 1798740334784
+  },
+  "read:history": {
+   "id": "mem_b2557dc50ac98ca1",
+   "kind": "memory",
+   "title": "推播直接用 APNs，不經過 FCM",
+   "content": "決定直接串 APNs。原因：App 只有 iOS 版，FCM 會多一個相依套件和一層延遲。\n\nTopic 要用 bundle id `tw.example.bus`，VoIP 另外加 `.voip`。\n\nSandbox 的 token 不能用在 production，會回 BadDeviceToken。",
+   "type": "decision",
+   "scope": "project",
+   "agent": "claude",
+   "agentName": "Claude Code",
+   "project": "YABus",
+   "revision": 2,
+   "created": 1798740333217,
+   "updated": 1798740333219,
+   "tags": [
+    "ios",
+    "push"
+   ],
+   "sources": [
+    "conv:claude:11111111-1111-4111-8111-111111111111"
+   ],
+   "status": "active",
+   "history": [
+    {
+     "revision": 2,
+     "at": 1798740333219,
+     "op": "update",
+     "by": "Codex",
+     "title": "推播直接用 APNs，不經過 FCM",
+     "content": "決定直接串 APNs。原因：App 只有 iOS 版，FCM 會多一個相依套件和一層延遲。\n\nTopic 要用 bundle id `tw.example.bus`，VoIP 另外加 `.voip`。\n\nSandbox 的 token 不能用在 production，會回 BadDeviceToken。"
+    },
+    {
+     "revision": 1,
+     "at": 1798740333217,
+     "op": "create",
+     "by": "Claude Code",
+     "session": "claude:11111111-1111-4111-8111-111111111111",
+     "title": "推播直接用 APNs，不經過 FCM",
+     "content": "決定直接串 APNs。原因：App 只有 iOS 版，FCM 會多一個相依套件和一層延遲。\n\nTopic 要用 bundle id `tw.example.bus`，VoIP 另外加 `.voip`。"
+    }
+   ],
+   "audience": [],
+   "pinned": true,
+   "projectKey": "git:github.com/example/yabus",
+   "author": {
+    "agent": "codex"
+   },
+   "authorName": "Codex",
+   "uses": 1,
+   "lastUsed": 1798740334784
+  },
+  "read:native": {
+   "id": "nat:claude:667f094180644b65",
+   "kind": "native_memory",
+   "title": "Push needs the bundle id as APNs topic",
+   "content": "The APNs topic must equal the bundle id tw.example.bus. Sandbox tokens fail with BadDeviceToken in production.",
+   "form": "memory",
+   "type": "project",
+   "scope": "project",
+   "agent": "claude",
+   "agentName": "Claude Code",
+   "provider": "claude",
+   "project": "YABus",
+   "revision": 1,
+   "updated": 1797760800000,
+   "readOnly": true,
+   "conversation": "conv:claude:11111111-1111-4111-8111-111111111111",
+   "file": "C:/work\\.claude\\projects\\C--work-yabus\\memory\\apns-topic.md",
+   "projectKey": "git:github.com/example/yabus"
+  },
+  "read:conversation": {
+   "id": "conv:claude:11111111-1111-4111-8111-111111111111",
+   "kind": "conversation",
+   "title": "YABus iOS 推播",
+   "agent": "claude",
+   "agentName": "Claude Code",
+   "project": "YABus",
+   "branch": "feature/ios-push",
+   "created": 1797757200000,
+   "updated": 1798740330245.6816,
+   "sessionId": "claude:11111111-1111-4111-8111-111111111111",
+   "cwd": "C:/work\\yabus",
+   "source": "native",
+   "projectKey": "git:github.com/example/yabus",
+   "messages": [
+    {
+     "seq": 1,
+     "role": "user",
+     "at": 1797757200000,
+     "text": "幫 YABus 做 iOS 推播通知"
+    },
+    {
+     "seq": 3,
+     "role": "assistant",
+     "at": 1797757320000,
+     "text": "我選擇直接用 APNs，不用 FCM，因為不想多一個相依套件。"
+    },
+    {
+     "seq": 4,
+     "role": "tool",
+     "at": 1797757380000,
+     "text": "Edit: C:/work\\yabus\\ios\\PushService.swift"
+    },
+    {
+     "seq": 7,
+     "role": "assistant",
+     "at": 1797757560000,
+     "text": "推播已可註冊 token，commit 3f9ac21d 已推到 https://github.com/example/yabus/pull/42 。背景更新用 silent push 試過失敗，下一步改用 BGTaskScheduler。api_key=[redacted key]"
+    }
+   ]
+  }
+ }
+}

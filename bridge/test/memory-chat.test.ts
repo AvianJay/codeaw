@@ -152,7 +152,11 @@ it("gives the Memory Center everything it manages", async () => {
   const data = await c.request("_codeaw/memory/export", {});
   expect(JSON.stringify(data)).not.toContain("sk-private");
   expect(await c.request("_codeaw/memory/import", { data })).toMatchObject({ imported: 0 });
-  expect((await c.request("_codeaw/memory/backup", {})).file).toBeTruthy();
+  const { file } = await c.request("_codeaw/memory/backup", {});
+  await c.request("_codeaw/memory/status_change", { id: memory.id, status: "deleted" });
+  await c.request("_codeaw/memory/purge", { id: memory.id });
+  expect(await c.request("_codeaw/memory/restore", { name: path.basename(file) })).toMatchObject({ imported: 1 });
+  await expect(c.request("_codeaw/memory/restore", { name: "../../config.yaml" })).rejects.toThrow(/No such backup/);
   await expect(c.request("_codeaw/memory/nope", {})).rejects.toThrow();
   await expect(c.request("_codeaw/memory/search", { query: "" })).rejects.toThrow(/query/);
 });

@@ -432,7 +432,7 @@ class _SessionsPageState extends State<SessionsPage> {
                     ),
                     IconButton(
                       tooltip: '設定',
-                      icon: const Icon(Icons.settings_outlined),
+                      icon: const _SettingsIcon(),
                       onPressed: () => _navigate('/settings'),
                     ),
                   ],
@@ -502,7 +502,7 @@ class _SessionsPageState extends State<SessionsPage> {
                   onPressed: () => context.push('/terminal'),
                 ),
               IconButton(
-                icon: const Icon(Icons.settings_outlined),
+                icon: const _SettingsIcon(),
                 tooltip: '設定',
                 onPressed: () => context.push('/settings'),
               ),
@@ -840,6 +840,22 @@ class _SessionTileState extends State<_SessionTile> {
           ),
         ),
       ),
+    );
+  }
+}
+
+/// Settings hold the Memory Center, where suggestions wait for the user.
+class _SettingsIcon extends StatelessWidget {
+  const _SettingsIcon();
+
+  @override
+  Widget build(BuildContext context) {
+    final memory = AppScope.of(context).memory;
+    const icon = Icon(Icons.settings_outlined);
+    if (memory == null) return icon;
+    return ListenableBuilder(
+      listenable: memory,
+      builder: (context, _) => Badge(isLabelVisible: memory.supported && memory.pending > 0, child: icon),
     );
   }
 }

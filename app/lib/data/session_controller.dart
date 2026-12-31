@@ -9,6 +9,7 @@ import '../util/uuid.dart';
 import 'bridge_client.dart';
 import 'mentions.dart';
 import 'model_family.dart';
+import 'memory_api.dart';
 import 'models.dart';
 import 'history_cache.dart';
 import 'timeline.dart';
@@ -90,6 +91,9 @@ class SessionController extends ChangeNotifier {
 
   /// Unsent text survives navigating between recently opened conversations.
   String draft = '';
+
+  /// Memories and past chats that go to the agent with the next message.
+  final memories = <MemoryEntry>[];
   final _promptReceipts = <String, Completer<bool>>{};
   final _removingPrompts = <String>{};
   bool removingPrompt(String id) => _removingPrompts.contains(id);
@@ -751,6 +755,7 @@ class SessionController extends ChangeNotifier {
     List<Map<String, dynamic>> blocks, {
     bool queue = false,
     bool autoContinue = false,
+    List<String> memoryRefs = const [],
   }) async {
     if (waitingForDesktop) {
       _toast('等待 Codex 桌面恢復連線；草稿已保留');
@@ -773,6 +778,7 @@ class SessionController extends ChangeNotifier {
             'codeaw': {
               'clientPromptId': promptId,
               if (queue) 'delivery': 'queue',
+              if (memoryRefs.isNotEmpty) 'memoryRefs': memoryRefs,
             },
           },
         });

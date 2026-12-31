@@ -507,7 +507,7 @@ export class MemoryService {
       this.use(actor, { ref: `conv:${c.key}`, title: c.title, agent: this.name(c.agent), kind: "conversation", how: "read", sessionId: c.key });
       const summary = this.store.handoffs({ session: c.key, limit: 2 })[0];
       const head = { id: `conv:${c.key}`, kind: "conversation", title: c.title, agent: c.agent, agentName: this.name(c.agent), project: c.projectName || undefined, branch: c.branch || undefined, created: c.created || undefined, updated: c.updated,
-        archived: c.archived || undefined, ...(c.parent ? { parent: `conv:${c.parent}` } : {}), ...(actor.kind === "user" ? { sessionId: c.key, cwd: c.cwd, source: c.source } : {}) };
+        archived: c.archived || undefined, ...(c.parent ? { parent: `conv:${c.parent}` } : {}), ...(actor.kind === "user" ? { sessionId: c.key, cwd: c.cwd, source: c.source, projectKey: c.project || undefined } : {}) };
       const brief = summary?.body;
       if (access === "summary") return { ...head, summaryOnly: true, summary: brief ?? "Only summaries are shared, and this conversation has none yet." };
       const at = match[2] !== undefined ? Number(match[2]) : undefined;

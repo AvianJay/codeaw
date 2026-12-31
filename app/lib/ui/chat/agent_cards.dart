@@ -15,6 +15,10 @@ import '../common/app_theme.dart';
 import '../common/image_preview.dart';
 import '../common/markdown_image.dart';
 import '../common/widgets.dart';
+import '../../data/memory_api.dart';
+import '../../util/i18n.dart';
+import '../memory/memory_sheets.dart';
+import '../memory/memory_widgets.dart';
 
 /// Something an agent put into the chat with one of the bridge's own tools.
 class AgentCardView extends StatelessWidget {
@@ -40,6 +44,7 @@ class AgentCardView extends StatelessWidget {
         ),
         'notice' => _NoticeCard(item),
         'memory' => _MemoryCard(item),
+        'memory_use' => _MemoryUseCard(item),
         // Quick replies sit above the composer; other kinds come from a newer bridge.
         _ => const SizedBox.shrink(),
       };
@@ -336,6 +341,9 @@ class _MemoryCard extends StatelessWidget {
     final scheme = Theme.of(context).colorScheme;
     final saved = ((item.card['saved'] as List?) ?? const []).whereType<Map>().map((m) => '${m['description'] ?? m['name']}').where((t) => t.isNotEmpty).toList();
     final removed = ((item.card['removed'] as List?) ?? const []).length;
+    // Shared memories have ids; the Companion's own ones have names and live in its settings.
+    final ref = ((item.card['saved'] as List?) ?? const []).whereType<Map>().map((m) => '${m['name']}').where((n) => RegExp(r'^mem_[0-9a-f]{16}$').hasMatch(n)).firstOrNull;
+    final shared = '${item.card}'.contains(RegExp(r'\b(mem|hand)_[0-9a-f]{16}\b'));
     if (saved.isEmpty && removed == 0) return const SizedBox.shrink();
     final text = [
       if (saved.isNotEmpty) '已記住：${saved.join('、')}',
@@ -345,11 +353,41 @@ class _MemoryCard extends StatelessWidget {
       padding: const EdgeInsets.fromLTRB(16, 2, 16, 6),
       child: InkWell(
         borderRadius: BorderRadius.circular(CodeawRadii.sm),
-        onTap: () => context.push('/companion/manage?tab=memory'),
+        onTap: () => context.push(ref != null ? memoryItemRoute(ref) : shared ? '/memory' : '/companion/manage?tab=memory'),
         child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
           Icon(Icons.psychology_alt_outlined, size: 16, color: scheme.outline),
           const SizedBox(width: 6),
           Expanded(child: Text(text, maxLines: 3, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 12.5, color: scheme.outline))),
+        ]),
+      ),
+    );
+  }
+}
+
+/// Which memories and past chats an answer drew on.
+class _MemoryUseCard extends StatelessWidget {
+  const _MemoryUseCard(this.item);
+  final CardItem item;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final items = jsonList(item.card['items']);
+    if (items.isEmpty) return const SizedBox.shrink();
+    // Results that were only listed in a search say little about the answer.
+    final used = [for (final i in items) if (i['how'] != 'search') i];
+    final names = [for (final i in used.isEmpty ? items : used) '${i['title'] ?? ''}'].where((t) => t.isNotEmpty).toList();
+    final text = used.isEmpty ? tr('搜尋過 ${items.length} 項記憶', 'Searched ${items.length} memories') : tr('參考了 ${used.length} 項記憶：${names.join('、')}', 'Used ${used.length} ${used.length == 1 ? 'memory' : 'memories'}: ${names.join(', ')}');
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 2, 16, 6),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(CodeawRadii.sm),
+        onTap: () => showUsedMemories(context, items),
+        child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Icon(Icons.manage_search_rounded, size: 16, color: scheme.outline),
+          const SizedBox(width: 6),
+          Expanded(child: Text(text, maxLines: 2, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 12.5, color: scheme.outline))),
+          Icon(Icons.chevron_right_rounded, size: 16, color: scheme.outline),
         ]),
       ),
     );
