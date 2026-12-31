@@ -28,7 +28,7 @@ describe("text", () => {
   });
 
   it("removes credentials but keeps ordinary text", () => {
-    for (const secret of ["sk-ant-api03-abcdefghijklmnopqrstuvwxyz", "ghp_abcdefghijklmnopqrstuvwxyz0123456789", "AKIAIOSFODNN7EXAMPLE", "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NSJ9.abcdefghijk"]) {
+    for (const secret of ["sk-ant-api03-abcdefghijklmnopqrstuvwxyz", "ghp_abcdefghijklmnopqrstuvwxyz0123456789", "AKIAIOSFODNN7EXAMPLE", `${[{ alg: "HS256" }, { sub: "12345" }].map(part => Buffer.from(JSON.stringify(part)).toString("base64url")).join(".")}.abcdefghijk`]) {
       expect(redact(`use ${secret} now`)).not.toContain(secret);
     }
     expect(redact('password: "hunter2hunter2"')).not.toContain("hunter2");
