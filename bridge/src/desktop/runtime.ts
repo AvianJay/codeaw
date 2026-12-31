@@ -34,14 +34,17 @@ export class BridgeRuntime {
   readonly agentUpdater: AgentAutoUpdater;
 
   constructor(public loaded: LoadedConfig, private options: BridgeOptions = {}, private onQuit: () => void = () => undefined) {
-    this.installer = new AgentInstaller(loaded.file, (agent) => this.serialize(async () => registerInstalledAgent(loaded.file, agent)));
+    this.installer = new AgentInstaller(loaded.file, (agent) => this.serialize(async () => {
+      registerInstalledAgent(loaded.file, agent);
+      await this.bridge?.agentAdmin.syncAllLiveAgents();
+    }));
     this.updater = new BridgeUpdater(loaded.file);
     this.autoUpdate = !termux && (options.autoUpdate ?? true);
     this.agentUpdater = new AgentAutoUpdater(loaded.file, {
       live: () => this.state === "running" ? this.bridge : undefined,
       commit: (agent) => this.serialize(async () => registerInstalledAgent(loaded.file, agent)),
     });
-    this.options = { ...options, updater: this.updater };
+    this.options = { ...options, updater: this.updater, installer: this.installer, agentUpdater: this.agentUpdater };
   }
 
   async start(): Promise<void> {
@@ -124,7 +127,9 @@ export class BridgeRuntime {
 
   private async handle(request: ControlRequest): Promise<unknown> {
     if (termux && !["status", "pair", "pairingStatus", "stop", "restart", "devices", "revoke",
-      "denStatus", "denRefresh", "denRuns"].includes(request.command)) {
+      "denStatus", "denRefresh", "denRuns",
+      "agentCatalog", "detectAgents", "installAgent", "installerStatus", "agentUpdateStatus", "checkAgentUpdates",
+      "autostart", "setAutostart"].includes(request.command)) {
       throw new Error("This control is unavailable on Termux");
     }
     switch (request.command) {

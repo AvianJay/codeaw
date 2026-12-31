@@ -713,6 +713,128 @@ export class SessionManager implements AgentHandlers, McpHost {
     this.clients.setClientState(c, params);
   }
 
+  broadcastAgentsChanged(): void {
+    const agents = this.registry.describe();
+    for (const client of this.clients) {
+      void client.notify("_codeaw/agents/changed", { agents });
+    }
+  }
+
+  /** Create a dedicated or child Orchestrator session backed by the built-in companion backend. */
+  async createOrchestratorSession(opts: {
+    sourceSessionId?: string;
+    cwd?: string;
+    projectless?: boolean;
+    ticketId?: string;
+    title?: string;
+    depth?: number;
+    model?: string;
+    effort?: string;
+  }): Promise<{ sessionId: string; cwd: string }> {
+    const agent = this.requireAgent("companion");
+    await agent.ensureStarted();
+    const projectless = opts.projectless === true || !opts.cwd;
+    const cwd = projectless ? "" : (this.pathGuard ? this.pathGuard.directory(opts.cwd!) : opts.cwd!);
+    const initialConfig: Record<string, unknown> = {};
+    if (opts.model) initialConfig.model = opts.model;
+    if (opts.effort) initialConfig.effort = opts.effort;
+    const created = await this.newSession(undefined, {
+      cwd,
+      mcpServers: [],
+      _meta: {
+        codeaw: {
+          agentId: "companion",
+          ...(projectless ? { projectless: true } : {}),
+          ...(Object.keys(initialConfig).length ? { initialConfig } : {}),
+          orchestratorSession: {
+            ...(opts.ticketId ? { ticketId: opts.ticketId } : {}),
+            ...(opts.title ? { title: opts.title } : {}),
+            ...(opts.sourceSessionId ? { parentSessionId: opts.sourceSessionId } : {}),
+            ...(opts.depth ? { depth: opts.depth } : {}),
+          },
+        },
+      },
+    } as acp.NewSessionRequest);
+    const session = this.requireLoaded(created.sessionId);
+    if (opts.sourceSessionId) {
+      this.showCard(opts.sourceSessionId, {
+        kind: "conversation",
+        sessionId: created.sessionId,
+        title: session.meta.title ?? opts.title ?? "Orchestrator Session",
+      });
+    }
+    return { sessionId: created.sessionId, cwd: session.meta.cwd };
+  }
+
+  /** Start a delegated turn on a child Orchestrator (companion) session, never targeting the user's home chat. */
+  async startOrchestratorChildTurn(
+    source: string,
+    target: string,
+    message: string,
+    homeSessionId?: string,
+  ): Promise<{ sessionId: string; runId: string; promptId: string; done: Promise<{ status: "completed" | "failed" | "cancelled"; summary?: string }> }> {
+    if (this.shuttingDown) throw new ToolError("The bridge is stopping");
+    if (!target.startsWith("companion:")) throw new ToolError("Target is not an orchestrator session");
+    if (target === source) throw new ToolError("Cannot delegate to the same chat");
+    if (homeSessionId && target === homeSessionId) throw new ToolError("Cannot target the main companion home chat as a child worker");
+    const parent = this.conversationSource(source, true);
+    const chat = this.requireLoaded(target);
+    if (chat.state !== "idle" || chat.queue.length || chat.mcpSettingInProgress) {
+      throw new ToolError("Orchestrator worker is busy; use status to wait or steer to send a mid-turn update");
+    }
+    await this.ensureActive(chat);
+    const blocks: acp.ContentBlock[] = [{ type: "text", text: message }];
+    const promptId = crypto.randomUUID();
+    const runId = this.recorded(this.runs.create(chat.meta, promptId, "delegated", { parentRunId: parent.turn?.runId }, highEffort(chat.meta), source));
+    this.logUserMessage(chat, blocks, promptId, { sourceSessionId: source, delegatedPermissions: "user" });
+    this.receipt(chat, promptId, "received");
+    const done = this.runTurn(chat, runId, promptId, blocks, { source, permissions: "user" }).then(result => {
+      let summary = "";
+      for (const entry of this.ensureEntries(chat)) {
+        if (entry.kind !== "update") continue;
+        const u = entry.update;
+        if (u.sessionUpdate === "agent_message_chunk" && u.content.type === "text" &&
+            codeawMeta(u).turnPromptId === promptId && !parentToolCallId(u)) {
+          summary = (summary + u.content.text).slice(-12_000);
+        }
+      }
+      return {
+        status: result.stopReason === "cancelled" ? "cancelled" as const
+          : result.stopReason === "end_turn" && !codeawMeta(result).blocked ? "completed" as const : "failed" as const,
+        summary: summary.trim() || undefined,
+      };
+    });
+    void done.catch(() => undefined);
+    this.showCard(source, { kind: "conversation", sessionId: chat.id, title: chat.meta.title ?? "Orchestrator Session" });
+    return { sessionId: chat.id, runId, promptId, done };
+  }
+
+  /** Steer a running child Orchestrator (companion) session mid-turn. */
+  async steerOrchestratorChild(source: string, target: string, message: string) {
+    if (!target.startsWith("companion:")) throw new ToolError("Target is not an orchestrator session");
+    const parent = this.conversationSource(source, true);
+    const chat = this.requireLoaded(target);
+    const live = this.conversationSteering(parent, chat);
+    if (typeof live === "string") throw new ToolError(live);
+    const { agent, turn, runId } = live;
+    const blocks: acp.ContentBlock[] = [{ type: "text", text: message }];
+    const promptId = crypto.randomUUID();
+    this.logUserMessage(chat, blocks, promptId, { sourceSessionId: source, queued: true, steered: false });
+    this.receipt(chat, promptId, "received");
+    const outcome = await this.steerPrompt(chat, agent, runId, promptId, blocks).catch(() => {
+      this.logUserMessage(chat, [{ type: "text", text: "" }], promptId, { queued: false });
+      throw new ToolError("Delivery was not confirmed; nothing was queued.");
+    });
+    if (outcome !== "injected") {
+      if (outcome === "promptRequired") {
+        this.appendEvent(chat, { type: "dequeued", promptId, cancelled: true });
+        this.receipt(chat, promptId, "failed");
+      }
+      throw new ToolError("The orchestrator worker did not accept the steering message.");
+    }
+    return { sessionId: chat.id, runId, turnPromptId: turn.promptId, promptId, steered: true, state: chat.state };
+  }
+
   initializeResponse(): acp.InitializeResponse {
     return {
       protocolVersion: acp.PROTOCOL_VERSION,
@@ -3070,6 +3192,9 @@ export class SessionManager implements AgentHandlers, McpHost {
     const cwd = allocateDirectory ? this.store.createChatDirectory() : params.cwd;
     const token = this.mcpToken(agent);
     const req: Record<string, unknown> = { cwd, mcpServers: this.mcpServers(token) };
+    if (agent.config.transport === "companion" && m.orchestratorSession !== undefined) {
+      req._meta = { codeaw: { orchestratorSession: m.orchestratorSession } };
+    }
     let defaults: Record<string, string>;
     if (!projectless && params.additionalDirectories?.length && agent.capabilities?.sessionCapabilities?.additionalDirectories) {
       req.additionalDirectories = params.additionalDirectories;

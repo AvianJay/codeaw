@@ -6,6 +6,7 @@ import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import * as tar from "tar";
 import { desktopEnvironment, resolveCommand } from "../util/environment.js";
+import { termux } from "../util/termux.js";
 
 export function nodeArchive(checksums: string, arch = process.arch): { name: string; sha256: string } {
   if (!["x64", "arm64"].includes(arch)) throw new Error("Unsupported macOS Node.js architecture");
@@ -19,10 +20,16 @@ export async function npmEnvironment(home: string, signal: AbortSignal, progress
   signal.throwIfAborted();
   const directory = path.join(home, "runtime", "node");
   const env = desktopEnvironment();
+  if (termux) {
+    const termuxBin = path.join(termux, "bin");
+    env.PATH = env.PATH ? `${termuxBin}${path.delimiter}${env.PATH}` : termuxBin;
+    env.npm_config_cache = path.join(home, ".npm-cache");
+  }
   const runtimeBin = path.join(directory, "bin");
   if (fs.existsSync(path.join(runtimeBin, "node"))) env.PATH = runtimeBin + path.delimiter + env.PATH;
   const npm = resolveCommand("npm", env);
   if (npm && spawnSync(npm, ["--version"], { env, timeout: 15_000, stdio: "ignore", windowsHide: true }).status === 0) return env;
+  if (termux) throw new Error("npm was not found in Termux. Run `pkg install nodejs-lts` and try again.");
   if (process.platform !== "darwin") throw new Error("Install Node.js with npm and reopen codeaw before installing this agent.");
   progress("Preparing a private Node.js runtime for ACP (your system Node.js is not changed)…");
   fs.mkdirSync(path.dirname(directory), { recursive: true });

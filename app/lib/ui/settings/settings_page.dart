@@ -268,10 +268,28 @@ class _SettingsPageState extends State<SettingsPage> {
                           trailing: const Icon(Icons.chevron_right_rounded),
                           onTap: () => context.push('/subbridges'),
                         ),
+                      if (client.supportsTermux)
+                        ListTile(
+                          key: const ValueKey('settings-termux'),
+                          leading: const Icon(Icons.android_rounded),
+                          title: const Text('Termux 環境與服務'),
+                          subtitle: const Text('runit 背景服務、開機啟動、Wake Lock、擴充套件與 Agent 安裝'),
+                          trailing: const Icon(Icons.chevron_right_rounded),
+                          onTap: () => context.push('/termux'),
+                        ),
                     ]),
-                    if (client.agents.isNotEmpty) ...[
+                    if (client.agents.isNotEmpty || client.supportsAgentManagement) ...[
                       const _Section('Agents'),
                       _Group([
+                        if (client.supportsAgentManagement)
+                          ListTile(
+                            key: const ValueKey('settings-agents-manage'),
+                            leading: const Icon(Icons.extension_outlined),
+                            title: const Text('Agent 安裝與設定工具'),
+                            subtitle: const Text('一鍵安裝 ACP Agent、偵測本機 CLI、直接編輯 config.toml / settings.json'),
+                            trailing: const Icon(Icons.chevron_right_rounded),
+                            onTap: () => context.push('/agents'),
+                          ),
                         for (final a in client.agents)
                           ListTile(
                             // The avatar is wider than an icon; the names still
@@ -296,6 +314,11 @@ class _SettingsPageState extends State<SettingsPage> {
                                     : null,
                               ),
                             ),
+                            onTap: client.supportsAgentManagement && a.id != 'companion'
+                                ? () => context.push(
+                                    '/agents/config?id=${Uri.encodeQueryComponent(a.id)}',
+                                  )
+                                : null,
                             trailing: IconButton(
                               tooltip: '重新啟動',
                               icon: const Icon(Icons.restart_alt_rounded),

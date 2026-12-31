@@ -28,6 +28,7 @@ class _NewSessionSheetState extends State<_NewSessionSheet> {
   String? _agentId;
   String? _cwd;
   bool _projectless = false;
+  bool _orchestratorSession = false;
   List<({String path, String source})> _roots = [];
   bool _busy = false;
   String? _error;
@@ -152,6 +153,8 @@ class _NewSessionSheetState extends State<_NewSessionSheet> {
                   'codeaw': {
                     'agentId': agentId,
                     if (projectless) 'projectless': true,
+                    if (agentId == 'companion' && _orchestratorSession)
+                      'orchestratorSession': true,
                   },
                 },
               })
@@ -259,6 +262,21 @@ class _NewSessionSheetState extends State<_NewSessionSheet> {
                   '上次啟動失敗：${agents.firstWhere((a) => a.id == _agentId).error ?? ''}',
                   maxLines: 3,
                   style: TextStyle(color: scheme.error, fontSize: 12),
+                ),
+              ),
+            if (_agentId == 'companion' &&
+                state.client?.companion?.supportsOrchestratorSession == true)
+              Padding(
+                padding: const EdgeInsets.only(top: 10),
+                child: SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  dense: true,
+                  title: const Text('以獨立 Orchestrator 工作階段開啟'),
+                  subtitle: const Text('專注於工單、派工與跨 Agent 協作（獨立於日常主聊天）'),
+                  value: _orchestratorSession,
+                  onChanged: _busy
+                      ? null
+                      : (v) => setState(() => _orchestratorSession = v),
                 ),
               ),
             const SizedBox(height: 22),

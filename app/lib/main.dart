@@ -18,8 +18,11 @@ import 'ui/files/files_page.dart';
 import 'ui/files/git_page.dart';
 import 'ui/pair/pair_page.dart';
 import 'ui/sessions/all_bridges.dart';
+import 'ui/settings/agent_config_page.dart';
+import 'ui/settings/agents_page.dart';
 import 'ui/settings/settings_page.dart';
 import 'ui/settings/subbridges_page.dart';
+import 'ui/settings/termux_page.dart';
 import 'ui/settings/update_page.dart';
 import 'ui/settings/update_prompt.dart';
 import 'ui/terminal/terminal_page.dart';
@@ -116,6 +119,22 @@ GoRouter createAppRouter(
           builder: (_, s) => CompanionManagePage(key: ValueKey(s.uri.toString()), tab: s.uri.queryParameters['tab'], schedule: s.uri.queryParameters['schedule'], task: s.uri.queryParameters['task']),
         ),
         GoRoute(path: '/settings', builder: (_, _) => const SettingsPage()),
+        GoRoute(
+          path: '/agents',
+          builder: (_, s) => AgentsPage(
+            key: ValueKey(s.uri.toString()),
+            initialTab: s.uri.queryParameters['tab'],
+          ),
+        ),
+        GoRoute(
+          path: '/agents/config',
+          builder: (_, s) => AgentConfigPage(
+            key: ValueKey(s.uri.toString()),
+            agentId: s.uri.queryParameters['id'] ?? '',
+            initialFileId: s.uri.queryParameters['file'],
+          ),
+        ),
+        GoRoute(path: '/termux', builder: (_, _) => const TermuxPage()),
         GoRoute(path: '/subbridges', builder: (_, _) => const SubbridgesPage()),
         GoRoute(path: '/runs', builder: (_, s) => RunActivityPage(key: ValueKey(s.uri.toString()),
           session: s.uri.queryParameters['session'], runId: s.uri.queryParameters['run'], promptId: s.uri.queryParameters['prompt'])),

@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import '../../app_state.dart';
 import '../../data/companion.dart';
 import '../../main.dart' show sessionRoute;
 import '../common/error_text.dart';
@@ -240,6 +241,36 @@ class _OrchestratorBoardTabState extends State<OrchestratorBoardTab> {
         widget.api.resolveOrchestratorInbox(item['id'] as String, resolution!));
   }
 
+  Future<void> _openOrchestratorSession({String? ticketId, String? cwd, String? title}) async {
+    if (_busy) return;
+    setState(() => _busy = true);
+    try {
+      final created = await widget.api.createOrchestratorSession(
+        ticketId: ticketId,
+        cwd: cwd,
+        projectless: cwd == null || cwd.isEmpty,
+        title: title,
+      );
+      if (!mounted) return;
+      final state = AppScope.read(context);
+      unawaited(state.sessions?.refresh());
+      final route = created.cwd.isNotEmpty
+          ? '${sessionRoute(created.sessionId)}&cwd=${Uri.encodeQueryComponent(created.cwd)}'
+          : sessionRoute(created.sessionId);
+      context.push(route);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text(errorText('$e'))));
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _busy = false);
+        _refresh();
+      }
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
@@ -302,6 +333,20 @@ class _OrchestratorBoardTabState extends State<OrchestratorBoardTab> {
                       leading: const Icon(Icons.info_outline_rounded),
                       title: const Text('Orchestrator 模式目前關閉'),
                       subtitle: const Text('到「設定」開啟後，夥伴會自動維護這裡的工單、收件匣與協作者執行紀錄。'),
+                    ),
+                  )
+                else
+                  Card.outlined(
+                    margin: const EdgeInsets.only(bottom: 8),
+                    child: ListTile(
+                      leading: Icon(Icons.hub_rounded, color: scheme.primary),
+                      title: const Text('獨立 Orchestrator 工作階段'),
+                      subtitle: const Text('開啟獨立於日常聊天的 Orchestrator 對話，可專注控管工單與派工（也能自我派出子 Orchestrator）'),
+                      trailing: FilledButton.tonalIcon(
+                        onPressed: _busy ? null : () => _openOrchestratorSession(),
+                        icon: const Icon(Icons.add_comment_outlined, size: 17),
+                        label: const Text('新對話'),
+                      ),
                     ),
                   ),
                 if (openInbox.isNotEmpty) ...[
@@ -433,7 +478,7 @@ class _OrchestratorBoardTabState extends State<OrchestratorBoardTab> {
               '${_ticketStatuses[status] ?? status}${update != null && update.isNotEmpty ? ' · $update' : ''}',
               style: TextStyle(color: scheme.onSurfaceVariant),
             ),
-            if (prUrl != null || sessionId != null)
+            if (prUrl != null || sessionId != null || status != 'complete')
               Padding(
                 padding: const EdgeInsets.only(top: 6),
                 child: Wrap(
@@ -445,6 +490,18 @@ class _OrchestratorBoardTabState extends State<OrchestratorBoardTab> {
                         avatar: const Icon(Icons.forum_outlined, size: 15),
                         label: const Text('開啟對話', style: TextStyle(fontSize: 12)),
                         onPressed: () => context.push(sessionRoute(sessionId)),
+                      )
+                    else if (status != 'complete' && status != 'canceled')
+                      ActionChip(
+                        visualDensity: VisualDensity.compact,
+                        avatar: const Icon(Icons.hub_outlined, size: 15),
+                        label: const Text('開 Orchestrator 處理', style: TextStyle(fontSize: 12)),
+                        onPressed: _busy
+                            ? null
+                            : () => _openOrchestratorSession(
+                                  ticketId: t['id'] as String?,
+                                  cwd: t['folder'] as String?,
+                                ),
                       ),
                     if (prUrl != null)
                       ActionChip(

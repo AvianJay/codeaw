@@ -21,6 +21,7 @@ const inbox = z.discriminatedUnion("action", [
 const subAgent = z.discriminatedUnion("action", [
   z.object({ action: z.literal("spawn"), agentId: id.max(100), model: id.max(200).optional(),
     effort: z.enum(["default", "none", "minimal", "low", "medium", "high", "xhigh", "max"]).optional(),
+    mode: z.enum(["analysis", "session"]).optional(),
     cwd: z.string().max(4096).optional(), ticketId: id.max(40).optional(), prompt: message }).strict(),
   listStatus(z.enum(["running", "completed", "failed", "cancelled"])),
   byId("status").extend({ waitMs: z.number().int().min(0).max(25_000).optional() }),
@@ -136,7 +137,7 @@ export const orchestratorTools: BuiltinTool[] = [
         case "resolve": return s.resolveInboxItem(args.id, args.resolution);
       }
     }),
-  workflowTool("subagent_orchestrate", "Spawn an ACP agent for authorized project work or agentId companion for tool-free analysis. Use status with waitMs for completion. Steer sends a mid-turn correction to a running ACP worker; message starts a follow-up turn after completion; cancel stops your own active run.", subAgent,
+  workflowTool("subagent_orchestrate", "Spawn an ACP agent for authorized project work, agentId 'orchestrator' (or mode 'session') for a real tool-capable child Orchestrator session visible in the app, or agentId 'companion' for fast tool-free analysis. Use status with waitMs for completion. Steer sends a mid-turn correction to a running ACP or Orchestrator session worker; message starts a follow-up turn after completion; cancel stops your own active run.", subAgent,
     async (args, ctx) => {
       const s = store(ctx);
       if (args.action === "list") return s.listSubAgents(args.status);

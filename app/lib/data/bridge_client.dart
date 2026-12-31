@@ -179,6 +179,8 @@ class BridgeClient extends ChangeNotifier {
   bool supportsTerminal = true;
   bool supportsRemoteDesktop = true;
   bool supportsAutoAccept = false;
+  bool supportsAgentManagement = false;
+  bool supportsTermux = false;
   AutoAcceptConfig autoAccept = const AutoAcceptConfig();
   BridgeUpdateInfo? bridgeUpdate;
 
@@ -351,6 +353,8 @@ class BridgeClient extends ChangeNotifier {
         supportsFileArchives = meta?['fileArchives'] == true;
         supportsTerminal = meta?['terminal'] != false;
         supportsRemoteDesktop = meta?['remoteDesktop'] != false;
+        supportsAgentManagement = meta?['agentManagement'] == true;
+        supportsTermux = meta?['termux'] == true;
         final autoAcceptConfig = AutoAcceptConfig.fromJson(meta?['autoAccept']);
         supportsAutoAccept = autoAcceptConfig != null;
         autoAccept = autoAcceptConfig ?? const AutoAcceptConfig();
@@ -431,6 +435,15 @@ class BridgeClient extends ChangeNotifier {
       case '_codeaw/bridge/update':
         final update = BridgeUpdateInfo.fromJson(params);
         if (update != null) _setBridgeUpdate(update);
+      case '_codeaw/agents/changed':
+        final list = params['agents'];
+        if (list is List) {
+          agents = list
+              .whereType<Map<String, dynamic>>()
+              .map(AgentInfo.fromJson)
+              .toList();
+          notifyListeners();
+        }
     }
   }
 

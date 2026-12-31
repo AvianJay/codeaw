@@ -12,6 +12,8 @@ import { agentAuthRequired } from "../backend/authentication.js";
 import { bridgeUpdateClientStatus, type BridgeUpdater } from "../updater.js";
 import type { CompanionService } from "../companion/service.js";
 import { PortraitJobs } from "../companion/portraits.js";
+import type { AgentAdmin } from "../agents/manage.js";
+import type { TermuxCapabilities } from "../termux/capabilities.js";
 
 const log = logger("client");
 
@@ -24,6 +26,8 @@ export interface FrontendDeps {
   cpa?: CpaUsageService;
   bridgeUpdater?: BridgeUpdater;
   companion?: CompanionService;
+  agentAdmin?: AgentAdmin;
+  termuxCapabilities?: TermuxCapabilities;
 }
 
 const passthrough = (params: unknown) => (params ?? {}) as Record<string, any>;
@@ -48,6 +52,7 @@ export class FrontendConnection implements ClientHandle {
     readonly deviceName: string,
     private readonly deps: FrontendDeps,
     private readonly deviceId: string,
+    private readonly isLocalDevice = true,
   ) {
     const { manager } = deps;
     const cpa = deps.cpa ?? new CpaUsageService();
@@ -59,6 +64,18 @@ export class FrontendConnection implements ClientHandle {
       if (!deps.companion) throw acp.RequestError.methodNotFound("_codeaw/companion");
       try { return await run(deps.companion); }
       catch (error) { throw acp.RequestError.invalidParams(undefined, error instanceof Error ? error.message : "Companion request failed"); }
+    };
+    const agentAdminCall = async <T>(run: (admin: AgentAdmin) => T | Promise<T>): Promise<T> => {
+      if (!deps.agentAdmin) throw acp.RequestError.methodNotFound("_codeaw/agents/manage");
+      if (!this.isLocalDevice) throw acp.RequestError.invalidRequest(undefined, "Agent management requires a locally paired device");
+      try { return await run(deps.agentAdmin); }
+      catch (error) { throw acp.RequestError.invalidParams(undefined, error instanceof Error ? error.message : "Agent management request failed"); }
+    };
+    const termuxCall = async <T>(run: (t: TermuxCapabilities) => T | Promise<T>): Promise<T> => {
+      if (!deps.termuxCapabilities) throw acp.RequestError.methodNotFound("_codeaw/termux");
+      if (!this.isLocalDevice) throw acp.RequestError.invalidRequest(undefined, "Termux controls require a locally paired device");
+      try { return await run(deps.termuxCapabilities); }
+      catch (error) { throw acp.RequestError.invalidParams(undefined, error instanceof Error ? error.message : "Termux request failed"); }
     };
     const bind = <T extends { client: acp.AgentContext }>(ctx: T): T => {
       this.ctx ??= ctx.client;
@@ -95,9 +112,22 @@ export class FrontendConnection implements ClientHandle {
           const c = deps.companion;
           response._meta = { ...meta, codeaw: { ...codeaw, companion: {
             supported: true, enabled: c.enabled, configured: !!c.config.apiKey, agentId: "companion",
+            orchestratorSession: true,
             name: c.config.persona.name, ...(c.config.persona.petId ? { petId: c.config.persona.petId } : {}),
             ...(c.homeSessionId() ? { homeSessionId: c.homeSessionId() } : {}),
           } } };
+        }
+        {
+          const meta = (response._meta ?? {}) as Record<string, unknown>;
+          const codeaw = (meta.codeaw ?? {}) as Record<string, unknown>;
+          response._meta = {
+            ...meta,
+            codeaw: {
+              ...codeaw,
+              agentManagement: !!deps.agentAdmin && this.isLocalDevice,
+              termux: !!deps.termuxCapabilities && this.isLocalDevice,
+            },
+          };
         }
         return response;
       })
@@ -237,6 +267,41 @@ export class FrontendConnection implements ClientHandle {
       .onRequest("_codeaw/companion/orchestrator/run/cancel", passthrough, ctx => companionCall(async c => ({
         run: await c.orchestratorHost.cancelFromApp(String(ctx.params.runId ?? "")),
       })))
+      .onRequest("_codeaw/companion/orchestrator/session/new", passthrough, ctx => companionCall(c => c.createOrchestratorSession({
+        cwd: typeof ctx.params.cwd === "string" && ctx.params.cwd.trim() ? deps.guard.directory(ctx.params.cwd) : undefined,
+        projectless: ctx.params.projectless === true,
+        ticketId: typeof ctx.params.ticketId === "string" && ctx.params.ticketId.trim() ? ctx.params.ticketId.trim() : undefined,
+        title: typeof ctx.params.title === "string" && ctx.params.title.trim() ? ctx.params.title.trim() : undefined,
+      })))
+      .onRequest("_codeaw/agents/manage/list", passthrough, () => agentAdminCall(a => a.list()))
+      .onRequest("_codeaw/agents/manage/catalog", passthrough, ctx => agentAdminCall(a => a.catalog(ctx.params.refresh === true)))
+      .onRequest("_codeaw/agents/manage/install", passthrough, ctx => agentAdminCall(a => a.startInstall(String(ctx.params.id ?? ""))))
+      .onRequest("_codeaw/agents/manage/install_npm", passthrough, ctx => agentAdminCall(a => a.startCustomNpmInstall(ctx.params)))
+      .onRequest("_codeaw/agents/manage/install_status", passthrough, () => agentAdminCall(a => a.installStatus()))
+      .onRequest("_codeaw/agents/manage/detect", passthrough, () => agentAdminCall(a => a.detectLocal()))
+      .onRequest("_codeaw/agents/manage/upsert", passthrough, ctx => agentAdminCall(a => a.upsertAgent(ctx.params.agent ?? ctx.params)))
+      .onRequest("_codeaw/agents/manage/remove", passthrough, ctx => agentAdminCall(a => a.removeAgent(String(ctx.params.id ?? ""), ctx.params.uninstallManaged === true)))
+      .onRequest("_codeaw/agents/manage/apply", passthrough, () => agentAdminCall(async a => { await a.syncAllLiveAgents(); return a.list(); }))
+      .onRequest("_codeaw/agents/config/files", passthrough, ctx => agentAdminCall(a => a.listConfigFiles(String(ctx.params.agentId ?? ""))))
+      .onRequest("_codeaw/agents/config/read", passthrough, ctx => agentAdminCall(a => a.readConfigFile(String(ctx.params.agentId ?? ""), String(ctx.params.fileId ?? ""))))
+      .onRequest("_codeaw/agents/config/write", passthrough, ctx => agentAdminCall(a => a.writeConfigFile(
+        String(ctx.params.agentId ?? ""),
+        String(ctx.params.fileId ?? ""),
+        String(ctx.params.content ?? ""),
+        typeof ctx.params.expectedRevision === "string" ? ctx.params.expectedRevision : undefined,
+      )))
+      .onRequest("_codeaw/agents/config/patch", passthrough, ctx => agentAdminCall(a => a.patchStructuredConfig(
+        String(ctx.params.agentId ?? ""),
+        String(ctx.params.fileId ?? ""),
+        (ctx.params.patch ?? {}) as Record<string, unknown>,
+        typeof ctx.params.expectedRevision === "string" ? ctx.params.expectedRevision : undefined,
+      )))
+      .onRequest("_codeaw/termux/status", passthrough, () => termuxCall(t => t.status()))
+      .onRequest("_codeaw/termux/service", passthrough, ctx => termuxCall(t => t.serviceAction(String(ctx.params.action ?? "status"))))
+      .onRequest("_codeaw/termux/wakelock", passthrough, ctx => termuxCall(t => t.setWakeLock(ctx.params.enabled === true)))
+      .onRequest("_codeaw/termux/autostart", passthrough, ctx => termuxCall(t => t.setAutostart(ctx.params.enabled === true)))
+      .onRequest("_codeaw/termux/tmux", passthrough, ctx => termuxCall(t => t.setTmux(ctx.params.enabled === true)))
+      .onRequest("_codeaw/termux/pkg_install", passthrough, ctx => termuxCall(t => t.installPackage(String(ctx.params.package ?? ""))))
       .onRequest("_codeaw/companion/channels/get", passthrough, () => companionCall(c => c.channelSettings()))
       .onRequest("_codeaw/companion/channels/configure", passthrough, ctx => companionCall(c => {
         const kind = ctx.params.kind;

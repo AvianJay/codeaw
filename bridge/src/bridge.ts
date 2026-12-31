@@ -40,6 +40,10 @@ import { CompanionService } from "./companion/service.js";
 import { COMPANION_AGENT_ID } from "./companion/backend.js";
 import { Subbridges } from "./subbridge/network.js";
 import { peerDirectory } from "./subbridge/identity.js";
+import { AgentAdmin } from "./agents/manage.js";
+import type { AgentInstaller } from "./agents/install.js";
+import type { AgentAutoUpdater } from "./agents/auto-update.js";
+import { TermuxCapabilities } from "./termux/capabilities.js";
 
 const log = logger("bridge");
 
@@ -59,6 +63,12 @@ export interface BridgeOptions {
   gatewayPipe?: string;
   /** Runtime-owned updater used to report automatic bridge updates to clients. */
   updater?: BridgeUpdater;
+  /** Runtime-owned ACP installer shared between CLI/tray and in-app RPC. */
+  installer?: AgentInstaller;
+  /** Runtime-owned ACP auto-updater shared between CLI/tray and in-app RPC. */
+  agentUpdater?: AgentAutoUpdater;
+  /** Optional Termux capability controller (auto-created on Termux; injectable in tests). */
+  termuxCapabilities?: TermuxCapabilities;
   /** Tests stand in for a running Claude desktop app. */
   claudeProcessAlive?: (pid: number) => boolean;
   /** Tests stand in for ending the desktop app's process for a chat. */
@@ -73,6 +83,8 @@ export interface Bridge {
   manager: SessionManager;
   den: DenPublisher;
   registry: AgentRegistry;
+  agentAdmin: AgentAdmin;
+  termuxCapabilities?: TermuxCapabilities;
   companion: CompanionService;
   devices: DeviceStore;
   notifier: PushNotifier;
@@ -182,8 +194,16 @@ export async function startBridge(loaded: LoadedConfig, opts: BridgeOptions = {}
   } : undefined);
   const desktop = new DesktopManager({ devices, enabled: () => config.remoteDesktop.enabled,
     backendFactory: opts.desktopBackendFactory, ...(opts.desktopBackendFactory ? { available: () => true } : {}) });
+  const agentAdmin = new AgentAdmin({
+    file: loaded.file,
+    installer: opts.installer,
+    agentUpdater: opts.agentUpdater,
+    registry: () => registry,
+    onAgentsChanged: () => manager.broadcastAgentsChanged(),
+  });
+  const termuxCapabilities = opts.termuxCapabilities ?? (termux ? new TermuxCapabilities({ file: loaded.file }) : undefined);
   const handlers = createHttpHandlers({ manager, registry, guard, notifier, terminals, cpa, devices, store, uploads, hostName: os.hostname(), webRoot, desktop, bridgeUpdater: opts.updater, companion,
-    subbridges, advertise: () => ({ port, url: config.subbridgeUrl }) });
+    agentAdmin, termuxCapabilities, subbridges, advertise: () => ({ port, url: config.subbridgeUrl }) });
 
   const servers = new Map<string, PrivateHttpListener>();
   const draining = new Set<PrivateHttpListener>();
@@ -234,6 +254,7 @@ export async function startBridge(loaded: LoadedConfig, opts: BridgeOptions = {}
       server.close(() => resolve());
     })));
     await companion.stop();
+    await agentAdmin.stop();
     await manager.shutdown();
     await registry.stopAll();
     await mcp?.stop();
@@ -321,6 +342,8 @@ export async function startBridge(loaded: LoadedConfig, opts: BridgeOptions = {}
     webRoot,
     manager,
     registry,
+    agentAdmin,
+    termuxCapabilities,
     companion,
     devices,
     notifier,

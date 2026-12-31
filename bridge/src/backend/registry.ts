@@ -12,19 +12,22 @@ export type InProcessAgentFactory = (id: string, cfg: AgentConfig, handlers: Age
 export class AgentRegistry {
   private readonly agents = new Map<string, AgentBackend>();
 
-  constructor(configs: Record<string, AgentConfig>, private readonly handlers: AgentHandlers, dataDir: string, startTimeoutMs?: number,
-    inProcess: Partial<Record<"companion", InProcessAgentFactory>> = {}) {
+  constructor(configs: Record<string, AgentConfig>, private readonly handlers: AgentHandlers, private readonly dataDir: string, private readonly startTimeoutMs?: number,
+    private readonly inProcess: Partial<Record<"companion", InProcessAgentFactory>> = {}) {
     for (const [id, cfg] of Object.entries(configs)) {
       if (!cfg.enabled) continue;
-      if (cfg.transport === "companion") {
-        const create = inProcess.companion;
-        if (create) this.agents.set(id, create(id, cfg, handlers));
-        continue;
-      }
-      const desktop = cfg.desktopSync !== false && ((id === "codex" && process.platform === "win32") || cfg.desktopSync === true || typeof cfg.desktopSync === "object");
-      const Backend = cfg.transport === "agy" ? AgyBackend : desktop ? CodexDesktopBackend : AgentProcess;
-      this.agents.set(id, new Backend(id, cfg, handlers, path.join(dataDir, "logs"), startTimeoutMs));
+      const backend = this.createBackend(id, cfg);
+      if (backend) this.agents.set(id, backend);
     }
+  }
+
+  private createBackend(id: string, cfg: AgentConfig): AgentBackend | undefined {
+    if (cfg.transport === "companion") {
+      return this.inProcess.companion?.(id, cfg, this.handlers);
+    }
+    const desktop = cfg.desktopSync !== false && ((id === "codex" && process.platform === "win32") || cfg.desktopSync === true || typeof cfg.desktopSync === "object");
+    const Backend = cfg.transport === "agy" ? AgyBackend : desktop ? CodexDesktopBackend : AgentProcess;
+    return new Backend(id, cfg, this.handlers, path.join(this.dataDir, "logs"), this.startTimeoutMs);
   }
 
   /** Adds an in-bridge agent that was enabled while the bridge runs; existing agents are kept. */
@@ -32,6 +35,49 @@ export class AgentRegistry {
     let agent = this.agents.get(id);
     if (!agent) this.agents.set(id, agent = create(this.handlers));
     return agent;
+  }
+
+  /** Hot-add or update a configured non-companion agent without restarting the bridge. */
+  async upsert(id: string, cfg: AgentConfig): Promise<void> {
+    if (cfg.transport === "companion") return;
+    const existing = this.agents.get(id);
+    if (!cfg.enabled) {
+      await this.remove(id);
+      return;
+    }
+    if (existing) {
+      const same = existing.config.command === cfg.command
+        && existing.config.name === cfg.name
+        && existing.config.transport === cfg.transport
+        && existing.config.cwd === cfg.cwd
+        && existing.config.mcp === cfg.mcp
+        && JSON.stringify(existing.config.args) === JSON.stringify(cfg.args)
+        && JSON.stringify(existing.config.env) === JSON.stringify(cfg.env);
+      if (same) return;
+      await existing.stop("agent configuration updated");
+    }
+    const next = this.createBackend(id, cfg);
+    if (next) this.agents.set(id, next);
+  }
+
+  /** Hot-remove a configured non-companion agent. */
+  async remove(id: string): Promise<void> {
+    const existing = this.agents.get(id);
+    if (!existing || existing.config.transport === "companion") return;
+    this.agents.delete(id);
+    await existing.stop("agent removed or disabled");
+  }
+
+  /** Reconcile all non-companion agents with a freshly loaded config map. */
+  async sync(configs: Record<string, AgentConfig>): Promise<void> {
+    for (const [id, agent] of [...this.agents.entries()]) {
+      if (agent.config.transport === "companion") continue;
+      if (!configs[id] || !configs[id]!.enabled) await this.remove(id);
+    }
+    for (const [id, cfg] of Object.entries(configs)) {
+      if (cfg.transport === "companion") continue;
+      if (cfg.enabled) await this.upsert(id, cfg);
+    }
   }
 
   ids(): string[] {

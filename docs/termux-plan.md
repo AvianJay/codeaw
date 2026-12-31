@@ -69,10 +69,13 @@ are retained so running processes do not lose their files.
    start it again with the same home and port. Check interrupted work before
    retrying. `restart` reloads config; it does not reload updated JavaScript.
 
-Only foreground use and loopback are supported. The CLI rejects network binds,
-shared storage for configuration and workspaces, and desktop-only commands.
-Managed tmux, peer agent terminals, desktop capture and agent auto-install
-are unavailable. Older Android clients may still show unavailable buttons.
+Only foreground use and loopback are supported by default, with optional opt-in
+`termux-services` (`runit`), Termux:Boot autostart, and npm/uv ACP agent installation:
+- `codeaw-bridge agents list|install <id>|update` (or **設定 → Agent 安裝與設定工具** in the app) installs npm/uvx ACP adapters and custom npm ACP packages into private `~/.codeaw/agents/`.
+- `codeaw-bridge service install|uninstall|start|stop|restart|status|logs` manages a `termux-services` (`runit`) service (requires `pkg install termux-services`).
+- `codeaw-bridge autostart install|uninstall|status` manages `~/.termux/boot/codeaw-bridge.sh` for Termux:Boot.
+- In-app **設定 → Termux 環境與服務** provides one-tap controls for runit service, `termux-wake-lock`, Termux:Boot autostart, `terminal.tmux`, and allowlisted Termux `pkg install` utilities.
+The CLI still rejects network binds, shared storage for configuration and workspaces, and desktop-only commands.
 
 ## Interactive terminal
 

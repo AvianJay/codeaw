@@ -7,6 +7,8 @@ import { bridgeInvocation } from "./process.js";
 import { controlAddress, runningStatus } from "./control.js";
 import { SERVICE_HOST, SERVICE_INSTALL_SCRIPT } from "./windows-service.js";
 import { desktopEnvironment } from "../util/environment.js";
+import { termux } from "../util/termux.js";
+import { TermuxCapabilities } from "../termux/capabilities.js";
 
 export function serviceName(file: string): string {
   const absolute = path.resolve(file);
@@ -46,6 +48,12 @@ export function launchdPlist(file: string, name: string, invocation = bridgeInvo
 }
 
 export async function manageService(file: string, action: string): Promise<void> {
+  if (termux) {
+    const caps = new TermuxCapabilities({ file });
+    const result = await caps.serviceAction(action);
+    if (result.output) process.stdout.write(result.output + "\n");
+    return;
+  }
   if (process.platform === "linux" && action === "logs") {
     await run("journalctl", ["--user", "--unit", `${serviceName(file)}.service`, "--lines=100", "--no-pager", "--output=cat"]);
     return;

@@ -56,6 +56,7 @@ export interface TestBridgeOptions {
   /** `companion` section of the bridge config. */
   companion?: Record<string, unknown>;
   runtime?: Record<string, unknown>;
+  termuxCapabilities?: BridgeOptions["termuxCapabilities"];
 }
 
 export interface TestBridge {
@@ -100,7 +101,7 @@ export async function startTestBridge(opts: TestBridgeOptions = {}): Promise<Tes
   });
   const dataDir = path.join(home, opts.freshData ? `data-${Date.now()}` : "data");
   const loaded: LoadedConfig = { config, file: path.join(home, "config.yaml"), home, dataDir };
-  const bridge = await startBridge(loaded, { hosts: opts.hosts ?? ["127.0.0.1"], port: opts.port ?? 0, fetchImpl: opts.fetchImpl, webRoot: opts.webRoot, claudeProcessAlive: opts.claudeProcessAlive, endClaudeProcess: opts.endClaudeProcess, followMs: opts.followMs ?? 0 });
+  const bridge = await startBridge(loaded, { hosts: opts.hosts ?? ["127.0.0.1"], port: opts.port ?? 0, fetchImpl: opts.fetchImpl, webRoot: opts.webRoot, claudeProcessAlive: opts.claudeProcessAlive, endClaudeProcess: opts.endClaudeProcess, followMs: opts.followMs ?? 0, termuxCapabilities: opts.termuxCapabilities });
   const tokens = new Map<string, string>();
   return {
     bridge,

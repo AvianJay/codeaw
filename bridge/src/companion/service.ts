@@ -188,8 +188,44 @@ export class CompanionService {
 
   get orchestratorHost(): CompanionOrchestratorHost {
     return this.workerHost ??= new CompanionOrchestratorHost(this.orchestrator, {
-      client: () => this.client(), model: () => this.config.model, manager: () => this.manager,
+      client: () => this.client(),
+      model: () => this.config.model,
+      chatDepth: (sessionId) => {
+        try { return this.backend?.chatDepth(parseExtId(sessionId).backendId) ?? 0; }
+        catch { return 0; }
+      },
+      homeSessionId: () => this.homeSessionId(),
+      manager: () => this.manager,
     });
+  }
+
+  /** Open a dedicated Orchestrator session (separate from the casual Companion home chat). */
+  async createOrchestratorSession(opts: { cwd?: string; projectless?: boolean; ticketId?: string; title?: string } = {}): Promise<{ sessionId: string; cwd: string }> {
+    if (!this.enabled) throw new Error("Turn on the companion first");
+    if (!this.config.apiKey) throw new Error("Set the companion's API key first");
+    if (!this.manager) throw new Error("The bridge is still starting");
+    let ticketTitle: string | undefined;
+    let ticketFolder: string | undefined;
+    if (opts.ticketId) {
+      const ticket = this.orchestrator.getTicket(opts.ticketId);
+      if (!ticket) throw new Error("Ticket not found");
+      ticketTitle = `${ticket.id} · ${ticket.title}`;
+      ticketFolder = ticket.folder;
+    }
+    const cwd = opts.projectless ? "" : (opts.cwd || ticketFolder || "");
+    const projectless = opts.projectless ?? !cwd;
+    const title = opts.title?.trim() || (ticketTitle ? `Orchestrator · ${ticketTitle}` : "Orchestrator Session");
+    const created = await this.manager.createOrchestratorSession({
+      cwd: projectless ? undefined : cwd,
+      projectless,
+      ticketId: opts.ticketId,
+      title,
+    });
+    if (opts.ticketId) {
+      try { this.orchestrator.updateTicket(opts.ticketId, { sessionId: created.sessionId }); }
+      catch { /* best effort ticket link */ }
+    }
+    return created;
   }
 
   onBridgeEvent(event: BridgeEvent): void {

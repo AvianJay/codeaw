@@ -12,6 +12,8 @@ import { RuntimeDenied } from "../runtime/budget.js";
 type Completion = { status: Exclude<SubAgentRun["status"], "running">; summary?: string };
 const log = logger("orchestrator");
 
+const MAX_ORCHESTRATOR_DEPTH = 2;
+
 export class CompanionOrchestratorHost implements OrchestratorHost {
   private active = new Map<string, { done: Promise<void>; stop(): void | Promise<unknown> }>();
   private generation = 0;
@@ -19,7 +21,9 @@ export class CompanionOrchestratorHost implements OrchestratorHost {
   constructor(private store: OrchestratorStore, private dependencies: {
     client(): Pick<ResponsesClient, "stream">;
     model(): string;
-    manager(): Pick<SessionManager, "mcpCreateConversation" | "startDelegatedConversation" | "cancelRun"> & Partial<Pick<SessionManager, "mcpSteerConversation">> | undefined;
+    chatDepth?(sessionId: string): number;
+    homeSessionId?(): string | undefined;
+    manager(): (Pick<SessionManager, "mcpCreateConversation" | "startDelegatedConversation" | "cancelRun"> & Partial<Pick<SessionManager, "mcpSteerConversation" | "createOrchestratorSession" | "startOrchestratorChildTurn" | "steerOrchestratorChild">>) | undefined;
   }) {
     for (const run of store.listSubAgents("running")) {
       store.updateSubAgent(run.runId, { status: "failed", summary: "The bridge restarted before this run finished." });
@@ -93,8 +97,64 @@ export class CompanionOrchestratorHost implements OrchestratorHost {
     return this.track(run, active.done, stop);
   }
 
+  private async orchestratorSession(input: SpawnSubAgent, ctx: ToolContext, sessionId?: string): Promise<SubAgentRun> {
+    const manager = this.dependencies.manager();
+    if (!manager?.createOrchestratorSession || !manager.startOrchestratorChildTurn) {
+      throw new Error("Orchestrator child sessions are unavailable");
+    }
+    const parentDepth = this.dependencies.chatDepth?.(ctx.sessionId) ?? 0;
+    if (!sessionId && parentDepth >= MAX_ORCHESTRATOR_DEPTH) {
+      throw new Error(`Maximum orchestrator nesting depth (${MAX_ORCHESTRATOR_DEPTH}) reached`);
+    }
+    if (this.store.listSubAgents("running").filter(run => run.agentId === "orchestrator" || (run.agentId === "companion" && !run.sessionId.startsWith("native:"))).length >= 4) {
+      throw new Error("Four orchestrator session workers are already active");
+    }
+    const generation = this.generation;
+    const cwd = input.cwd ? ctx.filePath(input.cwd) : undefined;
+    if (cwd && !statSync(cwd).isDirectory()) throw new Error("Choose an existing working directory");
+    const target = sessionId
+      ? { sessionId, cwd: cwd ?? ctx.cwd }
+      : await manager.createOrchestratorSession({
+          sourceSessionId: ctx.sessionId,
+          cwd,
+          projectless: !cwd,
+          ticketId: input.ticketId,
+          depth: parentDepth + 1,
+          model: input.model,
+          effort: input.effort,
+        });
+    ctx.signal.throwIfAborted();
+    if (generation !== this.generation) throw new Error("Worker launch cancelled");
+    const active = await manager.startOrchestratorChildTurn(
+      ctx.sessionId,
+      target.sessionId,
+      input.prompt,
+      this.dependencies.homeSessionId?.(),
+    );
+    const stop = () => manager.cancelRun({ sessionId: target.sessionId, runId: active.runId });
+    let run: SubAgentRun;
+    try {
+      if (generation !== this.generation) throw new Error("Worker launch cancelled");
+      run = this.store.registerSubAgent({
+        ...input,
+        agentId: "orchestrator",
+        cwd: target.cwd,
+        sessionId: target.sessionId,
+        runId: active.runId,
+        sourceSessionId: ctx.sessionId,
+      });
+    } catch (error) {
+      await stop().catch(() => log.warn("Could not stop an untracked orchestrator run"));
+      throw error;
+    }
+    return this.track(run, active.done, stop);
+  }
+
   async spawn(input: SpawnSubAgent, ctx: ToolContext): Promise<SubAgentRun> {
     if (input.ticketId && !this.store.getTicket(input.ticketId)) throw new Error("Ticket not found");
+    if (input.agentId === "orchestrator" || (input.agentId === "companion" && input.mode === "session")) {
+      return this.orchestratorSession(input, ctx);
+    }
     return input.agentId === "companion" ? this.native(input, ctx) : this.acp(input, ctx);
   }
 
@@ -118,6 +178,9 @@ export class CompanionOrchestratorHost implements OrchestratorHost {
       throw new Error("Worker is busy; use status to wait");
     }
     const input = { agentId: run.agentId, cwd: run.cwd, ticketId: run.ticketId, prompt };
+    if (run.agentId === "orchestrator" || (run.agentId === "companion" && !run.sessionId.startsWith("native:"))) {
+      return this.orchestratorSession(input, ctx, run.sessionId);
+    }
     return run.agentId === "companion"
       ? this.native({ ...input, model: run.model, effort: run.effort as SpawnSubAgent["effort"] }, ctx, run)
       : this.acp(input, ctx, run.sessionId);
@@ -125,9 +188,13 @@ export class CompanionOrchestratorHost implements OrchestratorHost {
 
   async steer(run: SubAgentRun, prompt: string, ctx: ToolContext): Promise<unknown> {
     this.checkOwner(run, ctx);
-    if (run.agentId === "companion") throw new Error("Native analysis workers cannot be steered mid-turn; cancel or wait for status");
+    if (run.sessionId.startsWith("native:")) throw new Error("Native analysis workers cannot be steered mid-turn; cancel or wait for status");
     if (run.status !== "running") throw new Error("Worker is not currently running; use message for a follow-up turn");
     const manager = this.dependencies.manager();
+    if (run.agentId === "orchestrator" || run.sessionId.startsWith("companion:")) {
+      if (!manager?.steerOrchestratorChild) throw new Error("Steering is unavailable");
+      return manager.steerOrchestratorChild(ctx.sessionId, run.sessionId, prompt);
+    }
     if (!manager?.mcpSteerConversation) throw new Error("Steering is unavailable");
     return manager.mcpSteerConversation(ctx.sessionId, run.sessionId, prompt);
   }

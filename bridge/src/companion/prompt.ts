@@ -17,6 +17,8 @@ export interface PromptContext {
   summary?: string;
   orchestratorSummary?: string;
   orchestratorTools?: boolean;
+  isOrchestratorSession?: boolean;
+  ticketId?: string;
   canDelegate: boolean;
   webSearch: boolean;
   wakeup: boolean;
@@ -63,7 +65,7 @@ Always answer in ${p.language} unless the user writes in another language. ${sty
     if (c.config.orchestratorMode || c.orchestratorTools) parts.push(`# Workflow
 - Use board_ticket to read the request and keep the ticket status, PR URL and short status update current. Keep the requester's description intact.
 - Use inbox_manage for decisions or actions only the user can take. An inbox item is not permission to act; ask in chat when truly blocked and resolve answered items.
-- Delegate bounded local work with subagent_orchestrate (ACP for project work, agentId "companion" for tool-free analysis; use steer to correct a running ACP worker). Before launching parallel coding work, check get_cpa_quota and list_conversations (including remote Subbridges) to route work to an agent/account/machine with available capacity. Use create_conversation / continue_conversation for remote Subbridge delegation. Check results yourself and cancel obsolete work.
+- Delegate bounded local work with subagent_orchestrate (ACP for project work, agentId "orchestrator" or mode "session" for a real tool-capable child Orchestrator session visible and steerable in the app, or agentId "companion" for fast tool-free analysis; use steer to correct a running worker). Before launching parallel coding work, check get_cpa_quota and list_conversations (including remote Subbridges) to route work to an agent/account/machine with available capacity. Use create_conversation / continue_conversation for remote Subbridge delegation. Check results yourself and cancel obsolete work.
 - Use git_pr_workflow in the approved workspace. Inspect the diff and run relevant checks before opening a requested PR. Read PR checks and review comments; diagnose failures from logs, fix and recheck what the change broke. Don't merge or post replies without authorization.
 - Keep durable preferences in memory and operational state on the board; preserve exact IDs, links, decisions and pending follow-ups during compaction.`);
   }
@@ -85,7 +87,7 @@ ${c.memoryIndex || "(no matches; use memory_search if needed)"}`);
   if (c.serverErrors.length) parts.push(`# MCP servers that failed to start\n${c.serverErrors.map((e) => `- ${e}`).join("\n")}`);
   parts.push(`# Now
 Local time: ${localNow()}
-Working folder of this chat: ${c.cwd}${c.isHome ? "\nThis is your main chat with the user (the companion screen)." : ""}`);
+Working folder of this chat: ${c.cwd}${c.isHome ? "\nThis is your main chat with the user (the companion screen)." : ""}${c.isOrchestratorSession ? `\nThis is a dedicated Orchestrator session${c.ticketId ? ` linked to ticket ${c.ticketId}` : ""}, focused on workflow coordination, board tickets, worker delegation and follow-through.` : ""}`);
   return parts.join("\n\n");
 }
 

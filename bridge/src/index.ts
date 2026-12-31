@@ -64,12 +64,15 @@ Options:
   -h, --help           Show this help
 `;
 
-const TERMUX_COMMANDS = ["start", "init", "status", "stop", "restart", "pair", "devices", "revoke", "den"];
+const TERMUX_COMMANDS = ["start", "init", "status", "stop", "restart", "pair", "devices", "revoke", "den", "agents", "service", "autostart"];
 const TERMUX_HELP = `codeaw-bridge ${VERSION} · Termux
 
 Usage: codeaw-bridge [${TERMUX_COMMANDS.join("|")}] [--config <file>] [--port <port>]
-Run start in the foreground. Pair this phone manually at ws://127.0.0.1:7860/acp
-(default port). Use pair in a second Termux session for a new one-time code.
+Commands:
+  start                    Run in the foreground (pair at ws://127.0.0.1:7860/acp)
+  agents <list|install|update>  Install or update npm/ACP agents in Termux
+  service <install|uninstall|start|stop|restart|status|logs>  Manage termux-services (runit)
+  autostart <install|uninstall|status>  Manage ~/.termux/boot/codeaw-bridge.sh (Termux:Boot)
 Projects: ~/projects · Settings: ${defaultConfigFile()}
 `;
 

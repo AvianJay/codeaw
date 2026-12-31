@@ -20,6 +20,7 @@ class CompanionBrief {
     required this.name,
     this.petId,
     this.homeSessionId,
+    this.supportsOrchestratorSession = false,
   });
 
   final bool enabled;
@@ -28,6 +29,7 @@ class CompanionBrief {
   final String name;
   final String? petId;
   final String? homeSessionId;
+  final bool supportsOrchestratorSession;
 
   static CompanionBrief? fromJson(Object? json) {
     if (json is! Map || json['supported'] != true) return null;
@@ -38,6 +40,7 @@ class CompanionBrief {
       name: _companionName(json['name']) ?? defaultCompanionName,
       petId: json['petId'] as String?,
       homeSessionId: json['homeSessionId'] as String?,
+      supportsOrchestratorSession: json['orchestratorSession'] == true,
     );
   }
 }
@@ -335,6 +338,24 @@ class CompanionApi extends ChangeNotifier {
   Future<void> deleteTicket(String id) => _call('orchestrator/ticket/delete', {'id': id});
   Future<void> resolveOrchestratorInbox(String id, String resolution) => _call('orchestrator/inbox/resolve', {'id': id, 'resolution': resolution});
   Future<void> cancelOrchestratorRun(String runId) => _call('orchestrator/run/cancel', {'runId': runId});
+
+  Future<({String sessionId, String cwd})> createOrchestratorSession({
+    String? cwd,
+    bool projectless = false,
+    String? ticketId,
+    String? title,
+  }) async {
+    final res = await _call('orchestrator/session/new', {
+      if (cwd != null && cwd.isNotEmpty) 'cwd': cwd,
+      if (projectless) 'projectless': true,
+      if (ticketId != null && ticketId.isNotEmpty) 'ticketId': ticketId,
+      if (title != null && title.isNotEmpty) 'title': title,
+    });
+    return (
+      sessionId: '${res['sessionId'] ?? ''}',
+      cwd: '${res['cwd'] ?? ''}',
+    );
+  }
 
   Future<Map<String, dynamic>> channelSettings() => _call('channels/get');
   Future<Map<String, dynamic>> configureChannel(String kind, Map<String, dynamic>? config) async {

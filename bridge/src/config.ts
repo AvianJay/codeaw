@@ -258,9 +258,16 @@ export function loadConfig(file = defaultConfigFile()): LoadedConfig {
 export const KNOWN_AGENTS: Array<{ id: string; probe: string; agent: AgentConfig }> = [
   { id: "claude", probe: "claude-agent-acp", agent: { name: "Claude Code", command: "claude-agent-acp", args: [], env: {}, enabled: true } },
   { id: "codex", probe: "codex-acp", agent: { name: "Codex", command: "codex-acp", args: [], env: {}, enabled: true } },
+  { id: "gemini", probe: "gemini", agent: { name: "Gemini CLI", command: "gemini", args: ["--experimental-acp"], env: {}, enabled: true } },
+  { id: "kimi", probe: "kimi-code", agent: { name: "Kimi Code", command: "kimi-code", args: [], env: {}, enabled: true } },
   { id: "kimi", probe: "kimi", agent: { name: "Kimi Code", command: "kimi", args: ["acp"], env: {}, enabled: true } },
   { id: "hermes", probe: "hermes", agent: { name: "Hermes Agent", command: "hermes", args: ["acp"], env: {}, enabled: true } },
   { id: "omp", probe: "omp", agent: { name: "Oh My Pi", command: "omp", args: ["acp"], env: {}, enabled: true } },
+  { id: "pi", probe: "pi-acp", agent: { name: "Pi ACP", command: "pi-acp", args: [], env: {}, enabled: true } },
+  { id: "opencode", probe: "opencode", agent: { name: "OpenCode", command: "opencode", args: ["acp"], env: {}, enabled: true } },
+  { id: "qwen", probe: "qwen", agent: { name: "Qwen Code", command: "qwen", args: ["--acp"], env: {}, enabled: true } },
+  { id: "grok", probe: "grok", agent: { name: "Grok Build", command: "grok", args: ["acp"], env: {}, enabled: true } },
+  { id: "cline", probe: "cline", agent: { name: "Cline", command: "cline", args: ["--acp"], env: {}, enabled: true } },
   { id: "antigravity", probe: "agy", agent: { name: "Antigravity CLI", command: "agy", args: [], env: {}, enabled: true, transport: "agy" } },
   { id: "deepseek", probe: "dsh", agent: { name: "DeepSeek Harness", command: "dsh", args: ["--profile", "acp"], env: {}, enabled: true } },
   {

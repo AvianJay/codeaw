@@ -39,6 +39,10 @@ interface SavedChat {
   effort: string;
   fast: boolean;
   mode: "full" | "ask";
+  role?: "orchestrator" | "companion";
+  ticketId?: string;
+  parentSessionId?: string;
+  depth?: number;
   items: InputItem[];
   checkpoints?: Record<string, number>;
   channelItems?: InputItem[];
@@ -142,9 +146,16 @@ export class CompanionBackend implements AgentBackend {
 
   private save(chat: Chat): void {
     if (chat.transient) return;
-    const { id, cwd, model, effort, fast, mode, items, checkpoints, channelItems, calibration, summary, titled, created } = chat;
+    const { id, cwd, model, effort, fast, mode, role, ticketId, parentSessionId, depth, items, checkpoints, channelItems, calibration, summary, titled, created } = chat;
     fs.mkdirSync(this.dir, { recursive: true });
-    writeFileAtomic(this.file(id), JSON.stringify({ id, cwd, model, effort, fast, mode, items, checkpoints, channelItems, calibration, summary, titled, created } satisfies SavedChat));
+    writeFileAtomic(this.file(id), JSON.stringify({
+      id, cwd, model, effort, fast, mode,
+      ...(role ? { role } : {}),
+      ...(ticketId ? { ticketId } : {}),
+      ...(parentSessionId ? { parentSessionId } : {}),
+      ...(depth ? { depth } : {}),
+      items, checkpoints, channelItems, calibration, summary, titled, created,
+    } satisfies SavedChat));
   }
 
   private chat(id: string): Chat {
@@ -161,6 +172,16 @@ export class CompanionBackend implements AgentBackend {
   /** Whether a backend chat id still exists (the service uses it to validate the home chat). */
   hasChat(id: string): boolean {
     return this.chats.has(id) || fs.existsSync(this.file(id));
+  }
+
+  /** Nesting depth of a companion/orchestrator session (0 for top-level sessions). */
+  chatDepth(id: string): number {
+    try { return this.chat(id).depth ?? 0; } catch { return 0; }
+  }
+
+  /** Whether a chat was created as a dedicated/child orchestrator session. */
+  isOrchestratorChat(id: string): boolean {
+    try { return this.chat(id).role === "orchestrator"; } catch { return false; }
   }
 
   private async configOptions(chat: Chat): Promise<acp.SessionConfigOption[]> {
@@ -225,11 +246,32 @@ export class CompanionBackend implements AgentBackend {
       const p = raw as any;
       if (method === "session/new") {
         const cfg = this.service.config;
-        const chat: Chat = { id: crypto.randomUUID(), cwd: p.cwd || this.service.root, model: cfg.model, effort: cfg.effort, fast: cfg.fast, mode: cfg.mode,
-          items: [], created: nowIso(), servers: fromAcpServers(p.mcpServers), allowAlways: new Set() };
+        const orch = p._meta?.codeaw?.orchestratorSession;
+        const isOrch = orch === true || (!!orch && typeof orch === "object");
+        const orchObj = orch && typeof orch === "object" ? orch as Record<string, unknown> : undefined;
+        const ticketId = typeof orchObj?.ticketId === "string" && orchObj.ticketId.trim() ? orchObj.ticketId.trim() : undefined;
+        const parentSessionId = typeof orchObj?.parentSessionId === "string" && orchObj.parentSessionId.trim() ? orchObj.parentSessionId.trim() : undefined;
+        const depth = typeof orchObj?.depth === "number" && Number.isInteger(orchObj.depth) && orchObj.depth > 0 ? orchObj.depth : undefined;
+        const initialTitle = typeof orchObj?.title === "string" && orchObj.title.trim() ? orchObj.title.trim().slice(0, 120) : undefined;
+        const chat: Chat = {
+          id: crypto.randomUUID(), cwd: p.cwd || this.service.root, model: cfg.model, effort: cfg.effort, fast: cfg.fast, mode: cfg.mode,
+          ...(isOrch ? { role: "orchestrator" as const } : {}),
+          ...(ticketId ? { ticketId } : {}),
+          ...(parentSessionId ? { parentSessionId } : {}),
+          ...(depth ? { depth } : {}),
+          ...(initialTitle ? { titled: true } : {}),
+          items: [], created: nowIso(), servers: fromAcpServers(p.mcpServers), allowAlways: new Set(),
+        };
         this.chats.set(chat.id, chat);
         this.save(chat);
-        return await this.setup(chat) as T;
+        const setup = await this.setup(chat);
+        if (initialTitle) this.update(chat, { sessionUpdate: "session_info_update", title: initialTitle });
+        else if (isOrch) {
+          chat.titled = true;
+          this.save(chat);
+          this.update(chat, { sessionUpdate: "session_info_update", title: ticketId ? `Orchestrator · ${ticketId}` : "Orchestrator Session" });
+        }
+        return setup as T;
       }
       const chat = this.chat(p.sessionId);
       if (method === "session/fork") {
@@ -441,11 +483,12 @@ export class CompanionBackend implements AgentBackend {
     }
     const wanted = [...defs.values()].filter((d) => !disabled.has(d.name));
     const { connections, errors } = wanted.length ? await this.service.hub.connect(wanted) : { connections: [], errors: [] };
+    const allowOrch = cfg.orchestratorMode && (paired || (chat.role === "orchestrator" && (chat.depth ?? 0) < 2));
     const baseNative = wakeup
       ? builtinTools(this.service.fetchImpl, safeWakeup.some(t => t === "git_pr_workflow" || t === "board_ticket" || t === "inbox_manage"), false)
       : paired
-      ? builtinTools(this.service.fetchImpl, cfg.orchestratorMode, !!this.service.channels.statuses().length, cfg.toolGroups)
-      : builtinTools(this.service.fetchImpl, false, false, cfg.toolGroups);
+      ? builtinTools(this.service.fetchImpl, allowOrch, !!this.service.channels.statuses().length, cfg.toolGroups)
+      : builtinTools(this.service.fetchImpl, allowOrch, false, cfg.toolGroups);
     const native = baseNative.filter(tool =>
       (tool.name !== "image_create" || (chat.turn?.images && imageEndpoint(cfg))) &&
       (tool.name !== "persona_update" || chat.turn?.persona));
@@ -656,7 +699,7 @@ export class CompanionBackend implements AgentBackend {
     const runtime = this.service.manager?.companionContext(extId(this.id, chat.id), meta.runId);
     if (!runtime) throw new RuntimeDenied("No active runtime");
     const deviceTurn = meta.pairedPrompt === true || meta.queuedDevicePrompt === true;
-    chat.turn = { runtime, abort, ...(!wakeup && !channel && deviceTurn && { steering: new Map() }),
+    chat.turn = { runtime, abort, ...(!wakeup && !channel && (deviceTurn || chat.role === "orchestrator") && { steering: new Map() }),
       ...(wakeup?.silentAllowed ? { hold: [] } : {}) };
     // Keep cancellation and delivery on the target session, but never send or
     // persist the target transcript, summary or calibration in a timer run.
@@ -811,6 +854,8 @@ export class CompanionBackend implements AgentBackend {
         config: { ...config, orchestratorMode: orchestratorTools, autoApproveMemory: !!paired && config.autoApproveMemory },
         profile: wakeup || channel ? "" : this.service.memory.profile().slice(0, 4000),
         orchestratorSummary, orchestratorTools,
+        isOrchestratorSession: chat.role === "orchestrator",
+        ticketId: chat.ticketId,
         memoryIndex: channel && !channelAssistant ? "" : this.service.memory.relevant(wakeup?.prompt ?? textOf(blocks), session, wakeup || channelAssistant ? 6 : 12),
         upcoming: channel && !channelAssistant ? "" : this.service.upcomingText(session), cwd: chat.cwd, hostName: this.service.hostName, isHome,
         servers, serverErrors: errors, canDelegate, wakeup: !!wakeup || channelAssistant, wakeupAllowedTools: wakeup?.allowedTools ?? channelTools,

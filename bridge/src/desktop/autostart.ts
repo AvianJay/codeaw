@@ -6,6 +6,8 @@ import { promisify } from "node:util";
 import { bridgeInvocation } from "./process.js";
 import { launchdPlist, quoteWindowsArgument, serviceName } from "./service.js";
 import { windowsLauncher } from "./windows-launcher.js";
+import { termux } from "../util/termux.js";
+import { TermuxCapabilities, termuxBootScriptPath } from "../termux/capabilities.js";
 
 export function loginPlistPath(file: string): string {
   return path.join(os.homedir(), "Library", "LaunchAgents", `tw.codeaw.${serviceName(file)}.tray.plist`);
@@ -25,6 +27,7 @@ export function loginCommand(file: string, invocation = bridgeInvocation(), laun
 }
 
 export async function loginStartupEnabled(file: string): Promise<boolean> {
+  if (termux) return fs.existsSync(termuxBootScriptPath());
   if (process.platform === "darwin") return fs.existsSync(loginPlistPath(file));
   if (process.platform !== "win32") throw new Error("Login tray startup is available on Windows");
   try {
@@ -37,6 +40,10 @@ export async function loginStartupEnabled(file: string): Promise<boolean> {
 }
 
 export async function setLoginStartup(file: string, enabled: boolean): Promise<void> {
+  if (termux) {
+    await new TermuxCapabilities({ file }).setAutostart(enabled);
+    return;
+  }
   if (process.platform === "darwin") {
     const target = loginPlistPath(file);
     if (enabled) {
