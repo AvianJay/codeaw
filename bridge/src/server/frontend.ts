@@ -158,6 +158,21 @@ export class FrontendConnection implements ClientHandle {
         return { sessionId: await c.ensureHome() };
       }))
       .onRequest("_codeaw/companion/tools/list", passthrough, () => companionCall(c => c.catalog()))
+      .onRequest("_codeaw/companion/skills/list", passthrough, () => companionCall(c => ({ skills: c.listSkills() })))
+      .onRequest("_codeaw/companion/skills/read", passthrough, ctx => companionCall(c => {
+        const skill = c.readSkill(String(ctx.params.id ?? ""));
+        if (!skill) throw new Error("Unknown skill");
+        return { skill };
+      }))
+      .onRequest("_codeaw/companion/skills/write", passthrough, ctx => companionCall(c => ({
+        skill: c.writeSkill({
+          id: String(ctx.params.id ?? ""), title: String(ctx.params.title ?? ""),
+          description: String(ctx.params.description ?? ""), body: String(ctx.params.body ?? ""),
+        }),
+      })))
+      .onRequest("_codeaw/companion/skills/delete", passthrough, ctx => companionCall(c => ({
+        deleted: c.deleteSkill(String(ctx.params.id ?? "")),
+      })))
       .onRequest("_codeaw/companion/art/review", passthrough, ctx => companionCall(c => c.reviewArt(ctx.params)))
       .onRequest("_codeaw/companion/portrait/generate", passthrough, ctx =>
         companionCall(c => this.portraits.generate(c.config, c.fetchImpl, c.artRequest(ctx.params, "portrait"), ctx.signal)))
@@ -200,11 +215,35 @@ export class FrontendConnection implements ClientHandle {
         memories: c.memory.list("").map(m => m.name),
       })))
       .onRequest("_codeaw/companion/tasks/create", passthrough, ctx => companionCall(c => ({ id: c.tasks.create(ctx.params.task) })))
+      .onRequest("_codeaw/companion/tasks/update", passthrough, ctx => companionCall(c => ({ id: c.tasks.update(String(ctx.params.id ?? ""), ctx.params.task) })))
       .onRequest("_codeaw/companion/tasks/state", passthrough, ctx => companionCall(c => {
         c.tasks.setState(ctx.params.id, ctx.params.state);
         return {};
       }))
       .onRequest("_codeaw/companion/tasks/run", passthrough, ctx => companionCall(c => c.tasks.run(ctx.params.id, ctx.params.requestId)))
+      .onRequest("_codeaw/companion/orchestrator/get", passthrough, () => companionCall(c => c.orchestratorSnapshot()))
+      .onRequest("_codeaw/companion/orchestrator/ticket/upsert", passthrough, ctx => companionCall(c => {
+        const t = (ctx.params.ticket ?? {}) as Record<string, any>;
+        const id = typeof t.id === "string" && t.id.trim() ? t.id.trim() : undefined;
+        const { id: _ignored, ...fields } = t;
+        return { ticket: id ? c.orchestrator.updateTicket(id, fields) : c.orchestrator.createTicket(fields as any) };
+      }))
+      .onRequest("_codeaw/companion/orchestrator/ticket/delete", passthrough, ctx => companionCall(c => ({
+        ticket: c.orchestrator.deleteTicket(String(ctx.params.id ?? "")),
+      })))
+      .onRequest("_codeaw/companion/orchestrator/inbox/resolve", passthrough, ctx => companionCall(c => ({
+        item: c.orchestrator.resolveInboxItem(String(ctx.params.id ?? ""), String(ctx.params.resolution ?? "")),
+      })))
+      .onRequest("_codeaw/companion/orchestrator/run/cancel", passthrough, ctx => companionCall(async c => ({
+        run: await c.orchestratorHost.cancelFromApp(String(ctx.params.runId ?? "")),
+      })))
+      .onRequest("_codeaw/companion/channels/get", passthrough, () => companionCall(c => c.channelSettings()))
+      .onRequest("_codeaw/companion/channels/configure", passthrough, ctx => companionCall(c => {
+        const kind = ctx.params.kind;
+        if (kind !== "telegram" && kind !== "discord" && kind !== "imessage") throw new Error("Invalid channel kind");
+        const patch = ctx.params.config === null ? null : (ctx.params.config ?? {}) as Record<string, unknown>;
+        return c.configureChannel(kind, patch);
+      }))
       .onRequest("_codeaw/companion/schedules/list", passthrough, () => companionCall((c) => ({ schedules: c.scheduler.list() })))
       .onRequest("_codeaw/companion/schedules/upsert", passthrough, (ctx) => companionCall((c) => ({ schedule: c.upsertSchedule(ctx.params.schedule ?? {}) })))
       .onRequest("_codeaw/companion/schedules/approve", passthrough, (ctx) => companionCall((c) => ({ schedule: c.scheduler.approve(String(ctx.params.id ?? ""), String(ctx.params.reviewId ?? "")) })))

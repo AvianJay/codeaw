@@ -24,6 +24,7 @@ import { MAX_BOX, RPC_PATH } from "../subbridge/transport.js";
 import { AdminError, manage, type Advertise } from "../subbridge/admin.js";
 import { DeviceTls } from "./device-tls.js";
 import { bridgeInbox } from "../subbridge/inbox.js";
+import { MAX_AUDIO_BYTES } from "../companion/audio.js";
 
 const log = logger("http");
 const HEARTBEAT_MS = 20_000;
@@ -201,6 +202,31 @@ export function createHttpHandlers(deps: HttpDeps): HttpHandlers {
         const found = deps.store.blob(blob[1]);
         if (!found) return sendJson(res, 404, { error: "Not found" });
         return sendFile(res, found.file, found.mimeType);
+      }
+      if (req.method === "POST" && url.pathname === "/api/companion/transcribe") {
+        if (!deps.companion) return sendJson(res, 404, { error: "Companion unavailable" });
+        const chunks: Buffer[] = [];
+        let size = 0;
+        try {
+          await new Promise<void>((resolve, reject) => {
+            req.on("data", (chunk: Buffer) => {
+              size += chunk.length;
+              if (size > MAX_AUDIO_BYTES) { req.destroy(); reject(new Error("音訊檔案超過 25 MiB 上限")); return; }
+              chunks.push(chunk);
+            });
+            req.on("end", () => resolve());
+            req.on("error", reject);
+          });
+          const result = await deps.companion.transcribe(
+            Buffer.concat(chunks),
+            url.searchParams.get("filename") ?? "voice.m4a",
+            req.headers["content-type"],
+            url.searchParams.get("language") ?? undefined,
+          );
+          return sendJson(res, 200, result);
+        } catch (err) {
+          return sendJson(res, 400, { error: (err as Error).message || "語音轉錄失敗" });
+        }
       }
       const pet = url.pathname.match(/^\/api\/companion\/pet\/([A-Za-z0-9._-]{1,100})\/sprite$/);
       if (req.method === "GET" && pet) {

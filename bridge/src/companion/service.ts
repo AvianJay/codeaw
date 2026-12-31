@@ -19,18 +19,20 @@ import { imageChoices } from "./image-tool.js";
 import { hasLegacyCompanionIdentity, personaRevision } from "./persona.js";
 import { imageEndpoint, isAnimation, isPortrait, portraitFile, withPortrait } from "./portraits.js";
 import type { AnimationPlayback } from "./animation.js";
-import { ArtInbox, artTtl, skillSummaries, type ArtContext, type ArtDraft } from "./skills.js";
+import { ArtInbox, artTtl, deleteUserSkill, readSkillDocument, skillSummaries, writeUserSkill, type ArtContext, type ArtDraft } from "./skills.js";
 import { McpHub } from "./mcp-client.js";
 import { MemoryStore, MEMORY_CONFIDENCE, MEMORY_TYPES } from "./memory.js";
 import { OrchestratorStore } from "./orchestrator.js";
 import { CompanionOrchestratorHost } from "./orchestrator-host.js";
 import { memoryExtractionPrompt } from "./prompt.js";
-import { TaskStore } from "./tasks.js";
+import { TaskStore, type BridgeEvent } from "./tasks.js";
 import { inWindow, Scheduler, type FireResult, type Schedule, type ScheduleInput } from "./scheduler.js";
 import { toolCatalog } from "./registry.js";
 import { builtinTools, companionPaths, localNow, stopAllJobs } from "./tools.js";
 import { ChannelManager, channelThread } from "./channels/manager.js";
+import { ChannelCredentialStore } from "./channels/store.js";
 import type { ChannelStatus, InboundMessage } from "./channels/types.js";
+import { transcribeAudio } from "./audio.js";
 
 const log = logger("companion");
 const MODELS_TTL_MS = 10 * 60_000;
@@ -67,9 +69,11 @@ export interface CompanionInfo {
   utilityModel?: string;
   supportsImageTool: boolean;
   imageModel?: string;
+  audioModel?: string;
   mode: "full" | "ask";
   orchestratorMode?: boolean;
   autoApproveMemory?: boolean;
+  toolGroups?: CompanionConfig["toolGroups"];
   personaPreset?: CompanionConfig["personaPreset"];
   channels: ChannelStatus[];
   persona: CompanionConfig["persona"];
@@ -112,6 +116,7 @@ export class CompanionService {
   registry?: AgentRegistry;
   backend?: CompanionBackend;
   private readonly credentials: ProviderCredentials;
+  private readonly channelStore: ChannelCredentialStore;
   private readonly artInbox = new ArtInbox();
   private provisioning = false;
   private modelCache?: { at: number; key: string; models: string[] };
@@ -125,6 +130,7 @@ export class CompanionService {
   constructor(private loaded: LoadedConfig, readonly hostName = os.hostname(), fetchImpl?: typeof fetch) {
     this.fetchImpl = fetchImpl ?? fetch;
     this.credentials = new ProviderCredentials(loaded.home, this.fetchImpl);
+    this.channelStore = new ChannelCredentialStore(loaded.home);
     this.root = path.join(loaded.dataDir, "companion");
     this.stateFile = path.join(this.root, "state.json");
     this.memory = new MemoryStore(this.root);
@@ -142,13 +148,13 @@ export class CompanionService {
         if (!this.manager) throw new Error("Bridge not ready");
         this.manager.verifyWorker(worker);
       },
-      dispatch: async (task, attempt, valid) => {
+      dispatch: async (task, attempt, valid, promptOverride) => {
         if (!this.manager || (!task.worker && !this.config.apiKey)) throw new Error("Agent unavailable");
         const session = task.worker?.sessionId ?? await this.ensureHome();
         const quiet = this.config.quietHours;
         const silent = task.delivery === "silent" || (!!quiet && inWindow(new Date(), quiet.from, quiet.to));
         attempt.silent = silent;
-        return this.manager.startTask(session, task, attempt, valid, silent);
+        return this.manager.startTask(session, task, attempt, valid, silent, promptOverride);
       },
     });
     this.scheduler = new Scheduler({ dir: this.root, fire: (s) => this.fire(s), quietHours: () => this.config.quietHours });
@@ -162,12 +168,17 @@ export class CompanionService {
   catalog() {
     const home = this.backend?.homeTools();
     const config = this.config;
-    const tools = toolCatalog(builtinTools(this.fetchImpl, config.orchestratorMode, !!this.channels.statuses().length), home?.model ?? config.model,
+    const tools = toolCatalog(builtinTools(this.fetchImpl, config.orchestratorMode, !!this.channels.statuses().length, config.toolGroups), home?.model ?? config.model,
       this.enabled && !!config.apiKey, home?.observed, config.protocol === "responses");
     const images = tools.find(tool => tool.id === "native:image_create");
     if (images && !imageEndpoint(config)) Object.assign(images, { available: false, reason: "setup" });
     return { tools, discovered: !!home?.observed };
   }
+
+  listSkills() { return skillSummaries(this.root); }
+  readSkill(id: string) { return readSkillDocument(id, this.root); }
+  writeSkill(input: { id: string; title: string; description: string; body: string }) { return writeUserSkill(this.root, input); }
+  deleteSkill(id: string) { return deleteUserSkill(this.root, id); }
 
   filePaths(cwd: string) { return companionPaths(this.loaded, cwd); }
 
@@ -179,6 +190,19 @@ export class CompanionService {
     return this.workerHost ??= new CompanionOrchestratorHost(this.orchestrator, {
       client: () => this.client(), model: () => this.config.model, manager: () => this.manager,
     });
+  }
+
+  onBridgeEvent(event: BridgeEvent): void {
+    this.tasks.triggerEvent(event);
+  }
+
+  orchestratorSnapshot() {
+    return {
+      enabled: this.config.orchestratorMode,
+      tickets: this.orchestrator.listTickets(),
+      inbox: this.orchestrator.listInboxItems(),
+      runs: this.orchestrator.listSubAgents(),
+    };
   }
 
   get config(): CompanionConfig {
@@ -262,21 +286,50 @@ export class CompanionService {
       writeFileAtomic(file, JSON.stringify({ ...readJson<Record<string, string>>(file, {}), [key]: sessionId }));
     }
     const sender = message.senderId.replace(/[\x00-\x1f\x7f\[\]]/g, "").slice(0, 120);
+    const effective = this.channelStore.effective(this.config.channels);
+    const accessMode = message.kind === "telegram" ? effective.telegram?.accessMode
+      : message.kind === "discord" ? effective.discord?.accessMode
+      : effective.imessage?.accessMode;
     const turn = await manager.startBridgeTurn(sessionId, `[${message.kind} from ${sender}]\n${message.text}`,
-      { inboundChannel: message.kind }, { queueIfBusy: true });
+      { inboundChannel: message.kind, channelAccessMode: accessMode ?? "chat" }, { queueIfBusy: true });
     const result = await turn.done;
     const reply = (result._meta?.codeaw as { channelReply?: unknown } | undefined)?.channelReply;
     return result.stopReason === "end_turn" && typeof reply === "string" ? reply : undefined;
+  }
+
+  channelSettings() {
+    return {
+      statuses: this.channels.statuses(),
+      config: this.channelStore.summary(this.config.channels),
+    };
+  }
+
+  configureChannel(kind: "telegram" | "discord" | "imessage", patch: Record<string, unknown> | null) {
+    const effective = this.channelStore.update(this.config.channels, kind, patch);
+    if (this.enabled && !this.config.paused && this.config.apiKey && this.manager) {
+      this.channels.start(effective);
+    }
+    return this.channelSettings();
+  }
+
+  async transcribe(bytes: Buffer, filename: string, mimeType?: string, language?: string, signal?: AbortSignal) {
+    if (!this.enabled || this.config.paused) throw new Error("夥伴目前未啟用或已暫停");
+    const models = await this.models().catch(() => [] as string[]);
+    return transcribeAudio(this.config, this.fetchImpl, bytes, filename, mimeType, language, models, signal);
   }
 
   // ───────────────────────────── schedules ─────────────────────────────
 
   syncBuiltins(): void {
     const cfg = this.config;
-    this.scheduler.syncBuiltin("briefing", cfg.briefing.enabled ? { label: "每日簡報", prompt: BRIEFING_PROMPT, kind: "daily", time: cfg.briefing.time } : undefined);
+    this.scheduler.syncBuiltin("briefing", cfg.briefing.enabled ? {
+      label: "每日簡報", prompt: BRIEFING_PROMPT, kind: "daily", time: cfg.briefing.time,
+      ...(cfg.briefing.allowedTools?.length ? { allowedTools: cfg.briefing.allowedTools } : {}),
+    } : undefined);
     this.scheduler.syncBuiltin("checkin", cfg.checkins.enabled ? {
       label: "例行關心", prompt: CHECKIN_PROMPT, kind: "interval", everyMinutes: Math.round(cfg.checkins.everyHours * 60),
       from: cfg.checkins.from, to: cfg.checkins.to, silentAllowed: true,
+      ...(cfg.checkins.allowedTools?.length ? { allowedTools: cfg.checkins.allowedTools } : {}),
     } : undefined);
   }
 
@@ -291,7 +344,10 @@ export class CompanionService {
       return { outcome: "failed", error: "A wake-up needs an existing companion chat" };
     }
     const started = await this.manager.startBridgeTurn(sessionId, `⏰ ${s.label}`, {
-      wakeup: { scheduleId: s.id, wasEnabled: s.enabled, label: s.label, prompt: s.prompt, silentAllowed: s.silentAllowed },
+      wakeup: {
+        scheduleId: s.id, wasEnabled: s.enabled, label: s.label, prompt: s.prompt, silentAllowed: s.silentAllowed,
+        ...(s.allowedTools?.length ? { allowedTools: s.allowedTools } : {}),
+      },
     }, { queueIfBusy: !s.silentAllowed });
     if (started.outcome === "busy") return { outcome: "busy", sessionId };
     const done = started.done.then((r) => {
@@ -400,14 +456,14 @@ export class CompanionService {
       enabled: !!this.loaded.config.companion?.enabled, configured: !!c.apiKey, agentId: COMPANION_AGENT_ID, homeSessionId: this.homeSessionId(),
       provider: c.provider,
       paused: c.paused, protocol: c.protocol, baseUrl: c.baseUrl, model: c.model, effort: c.effort, fast: c.fast, ...(c.utilityModel ? { utilityModel: c.utilityModel } : {}), mode: c.mode,
-      orchestratorMode: c.orchestratorMode, autoApproveMemory: c.autoApproveMemory, personaPreset: c.personaPreset,
+      orchestratorMode: c.orchestratorMode, autoApproveMemory: c.autoApproveMemory, toolGroups: c.toolGroups, personaPreset: c.personaPreset,
       channels: this.channels.statuses(),
-      supportsImageTool: true, ...(c.imageModel && { imageModel: c.imageModel }),
+      supportsImageTool: true, ...(c.imageModel && { imageModel: c.imageModel }), ...(c.audioModel && { audioModel: c.audioModel }),
       supportsPortraits: true, supportsAnimations: true,
       ...(isAnimation(c.persona.petId) && c.animationFrameMs && {
         animationFrameMs: c.animationFrameMs, ...(c.animationPlayOnIdle && { animationPlayOnIdle: true }),
       }),
-      skills: skillSummaries(), artDrafts: this.artInbox.list(),
+      skills: skillSummaries(this.root), artDrafts: this.artInbox.list(),
       persona: c.persona, personaRevision: personaRevision(c.persona), briefing: c.briefing, checkins: c.checkins, ...(c.quietHours ? { quietHours: c.quietHours } : {}),
       importClaudeMcp: c.importClaudeMcp, disabledMcpServers: c.disabledMcpServers, mcpServers: this.mcpServerNames(),
     };
@@ -478,7 +534,7 @@ export class CompanionService {
   }
 
   private applySettings(patch: Record<string, any>, playback?: AnimationPlayback | null): CompanionInfo {
-    const allowed = ["enabled", "provider", "protocol", "paused", "baseUrl", "apiKey", "model", "effort", "fast", "utilityModel", "imageModel", "mode", "persona", "briefing", "checkins", "quietHours", "importClaudeMcp", "disabledMcpServers", "orchestratorMode", "autoApproveMemory", "personaPreset"];
+    const allowed = ["enabled", "provider", "protocol", "paused", "baseUrl", "apiKey", "model", "effort", "fast", "utilityModel", "imageModel", "audioModel", "mode", "persona", "briefing", "checkins", "quietHours", "importClaudeMcp", "disabledMcpServers", "orchestratorMode", "autoApproveMemory", "toolGroups", "personaPreset"];
     const previousPersona = personaRevision(this.config.persona);
     const original = fs.readFileSync(this.loaded.file, "utf8");
     const doc = YAML.parseDocument(original);
@@ -520,7 +576,7 @@ export class CompanionService {
       }
       if ((key === "provider" || key === "baseUrl") && value == null) throw new Error("請指定服務與 API 位址");
       if (value === null) { doc.deleteIn(["companion", key]); continue; }
-      if (key === "persona" || key === "briefing" || key === "checkins") {
+      if (key === "persona" || key === "briefing" || key === "checkins" || key === "toolGroups") {
         for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
           if (v === null) doc.deleteIn(["companion", key, k]);
           else doc.setIn(["companion", key, k], v);
@@ -599,7 +655,7 @@ export class CompanionService {
     if (running && config.orchestratorMode) void this.orchestratorHost;
     else void this.workerHost?.stop();
     this.syncBuiltins();
-    if (running && config.apiKey && this.manager) this.channels.start(config.channels);
+    if (running && config.apiKey && this.manager) this.channels.start(this.channelStore.effective(config.channels));
     else this.channels.stop();
     if (!running) { this.scheduler.stop(); this.tasks.stop(); return; }
     this.scheduler.start();
@@ -616,6 +672,7 @@ export class CompanionService {
     stopAllJobs();
     await this.workerHost?.stop();
     await this.hub.closeAll();
+    this.memory.close();
   }
 
   exportProfile() {

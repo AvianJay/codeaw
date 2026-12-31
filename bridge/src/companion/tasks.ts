@@ -4,18 +4,30 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { writeFileAtomic } from '../util/paths.js';
 import { logger } from '../util/log.js';
-import { nextRun } from './scheduler.js';
+import { nextRun, parseCron, SAFE_WAKEUP_TOOLS } from './scheduler.js';
 
 const log = logger('companion-tasks');
+export interface BridgeEvent {
+  kind: "acp_turn_completed" | "acp_turn_failed" | "quota_recovered";
+  sessionId: string;
+  agentId: string;
+  runId?: string;
+  title?: string;
+  error?: string;
+}
+
 const Trigger = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('manual') }).strict(),
   z.object({ kind: z.literal('daily'), time: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/) }).strict(),
   z.object({ kind: z.literal('interval'), everyMinutes: z.number().int().min(5).max(10080) }).strict(),
+  z.object({ kind: z.literal('cron'), cron: z.string().trim().refine(v => !!parseCron(v), 'Invalid cron expression') }).strict(),
   z.object({ kind: z.literal('after'), taskId: z.string().uuid() }).strict(),
+  z.object({ kind: z.literal('event'), event: z.enum(['acp_turn_completed', 'acp_turn_failed', 'quota_recovered']), agentId: z.string().trim().min(1).max(64).optional() }).strict(),
 ]);
 export const TaskTemplateSchema = z.object({
   id: z.string().uuid(), label: z.string().trim().min(1).max(80), prompt: z.string().trim().min(1).max(8000),
   trigger: Trigger, delivery: z.enum(['notify', 'silent']), memory: z.string().min(1).max(128).optional(),
+  allowedTools: z.array(z.enum(SAFE_WAKEUP_TOOLS)).max(20).optional(),
   worker: z.object({ sessionId: z.string().min(1), fingerprint: z.string().length(64) }).strict().optional(),
 }).strict();
 export type TaskTemplate = z.infer<typeof TaskTemplateSchema>;
@@ -32,13 +44,13 @@ interface Host {
   ready(): boolean;
   snapshot(memory: string): string;
   verify(worker: NonNullable<Task['worker']>): void;
-  dispatch(task: Task, attempt: Attempt, valid: () => boolean): Promise<{
+  dispatch(task: Task, attempt: Attempt, valid: () => boolean, promptOverride?: string): Promise<{
     runId: string; sessionId: string; done: Promise<'completed' | 'failed' | 'cancelled'>;
   } | undefined>;
 }
 function next(task: TaskTemplate, at: number) {
   const t = task.trigger;
-  if (t.kind === 'manual' || t.kind === 'after') return;
+  if (t.kind === 'manual' || t.kind === 'after' || t.kind === 'event') return;
   return nextRun({ ...t, id: task.id, prompt: task.prompt, label: task.label, enabled: true,
     silentAllowed: false, createdBy: 'user', createdAt: new Date(at).toISOString() }, new Date(at))!.getTime();
 }
@@ -51,6 +63,7 @@ export class TaskStore {
   private timer?: ReturnType<typeof setInterval>;
   private generation = 0;
   private readonly revisions = new Map<string, number>();
+  private readonly lastEventAt = new Map<string, number>();
   private healthy = true;
   constructor(dir: string, private host: Host) {
     this.file = path.join(dir, 'tasks.json');
@@ -62,7 +75,7 @@ export class TaskStore {
         for (const t of data.tasks) {
           TaskTemplateSchema.strip().parse(t);
           if (!['active', 'paused', 'archived'].includes(t.state) || !Array.isArray(t.history) ||
-              (t.next !== undefined && (!['daily','interval'].includes(t.trigger.kind) || !Number.isSafeInteger(t.next)))) throw new Error();
+              (t.next !== undefined && (!['daily','interval','cron'].includes(t.trigger.kind) || !Number.isSafeInteger(t.next)))) throw new Error();
           for (const a of t.history) if (a.status === 'running') { a.status = 'interrupted'; recovered = true; }
         }
         this.tasks = data.tasks;
@@ -101,6 +114,42 @@ export class TaskStore {
     this.save();
     return spec.id;
   }
+  update(id: string, input: unknown) {
+    const task = this.get(id);
+    if (task.state === 'archived') throw new Error('Archived task cannot be edited');
+    if (task.history[0]?.status === 'running') throw new Error('Wait for the running attempt to finish before editing');
+    const raw = input && typeof input === 'object' ? { ...(input as Record<string, unknown>), id } : input;
+    const spec = TaskTemplateSchema.parse(raw);
+    if (spec.worker) this.host.verify(spec.worker);
+    if (spec.trigger.kind === 'after') {
+      if (spec.trigger.taskId === id) throw new Error('Task cannot depend on itself');
+      if (this.get(spec.trigger.taskId).state === 'archived') throw new Error('Archived dependency');
+      // Prevent cycles when changing an existing task's dependency.
+      let cur: string | undefined = spec.trigger.taskId;
+      const seen = new Set<string>([id]);
+      while (cur) {
+        if (seen.has(cur)) throw new Error('Dependency cycle detected');
+        seen.add(cur);
+        const parent = this.tasks.find(t => t.id === cur);
+        cur = parent?.trigger.kind === 'after' ? parent.trigger.taskId : undefined;
+      }
+    }
+    const baseline = spec.memory
+      ? (spec.memory === task.memory ? task.baseline : this.host.snapshot(spec.memory))
+      : undefined;
+    this.revisions.set(id, (this.revisions.get(id) ?? 0) + 1);
+    task.label = spec.label;
+    task.prompt = spec.prompt;
+    task.trigger = spec.trigger;
+    task.delivery = spec.delivery;
+    task.memory = spec.memory;
+    task.allowedTools = spec.allowedTools;
+    task.worker = spec.worker;
+    task.baseline = baseline;
+    task.next = task.state === 'active' ? next(spec, Date.now()) : undefined;
+    this.save();
+    return task.id;
+  }
   setState(id: string, state: unknown) {
     const task = this.get(id);
     if (task.state === 'archived') throw new Error('Archived task');
@@ -130,7 +179,23 @@ export class TaskStore {
   async run(id: string, requestId: unknown) {
     return this.execute(this.get(id), z.string().uuid().parse(requestId));
   }
-  private async execute(t: Task, id: string, originRunId?: string): Promise<Attempt> {
+  triggerEvent(ev: BridgeEvent): void {
+    if (!this.host.ready() || !this.healthy) return;
+    const now = Date.now();
+    for (const t of this.tasks) {
+      if (t.state !== 'active' || t.trigger.kind !== 'event' || t.trigger.event !== ev.kind) continue;
+      if (t.trigger.agentId && t.trigger.agentId !== ev.agentId) continue;
+      if (t.history[0]?.status === 'running') continue;
+      const last = this.lastEventAt.get(t.id) ?? 0;
+      if (now - last < 10_000) continue;
+      this.lastEventAt.set(t.id, now);
+      const header = `[Bridge event: ${ev.kind} · agent=${ev.agentId}${ev.sessionId ? ` · session=${ev.sessionId}` : ""}${ev.title ? ` · title=${ev.title.slice(0, 120)}` : ""}${ev.error ? ` · error=${ev.error.slice(0, 240)}` : ""}]`;
+      const promptOverride = `${header}\n\n${t.prompt}`;
+      const occId = `event:${ev.kind}:${ev.runId ?? randomUUID()}`;
+      void this.execute(t, occId, ev.runId, promptOverride).catch(() => log.warn('Event-triggered task not dispatched'));
+    }
+  }
+  private async execute(t: Task, id: string, originRunId?: string, promptOverride?: string): Promise<Attempt> {
     this.check();
     const previous = t.history.find(a => a.id === id);
     if (previous) return previous;
@@ -148,7 +213,7 @@ export class TaskStore {
       if (t.memory && snapshot === t.baseline) { a.status = 'unchanged'; this.save(); return a; }
       if (t.worker) this.host.verify(t.worker);
       this.save();
-      const run = await this.host.dispatch(t, a, valid);
+      const run = await this.host.dispatch(t, a, valid, promptOverride);
       if (!run) { a.status = 'busy'; this.save(); return a; }
       a.sessionId = run.sessionId;
       a.runId = run.runId;

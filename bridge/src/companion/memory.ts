@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { MemoryHistory, type Provenance } from "./memory-history.js";
+import { MemoryFtsIndex, type IndexedDoc } from "./memory-index.js";
 import YAML from "yaml";
 import { writeFileAtomic } from "../util/paths.js";
 
@@ -114,11 +115,17 @@ export class MemoryStore {
   readonly journalDir: string;
 
   private readonly versions: MemoryHistory;
+  private readonly fts: MemoryFtsIndex;
 
   constructor(root: string) {
     this.dir = path.join(root, "memory");
     this.versions = new MemoryHistory(this.dir);
+    this.fts = new MemoryFtsIndex(this.dir);
     this.journalDir = path.join(this.dir, "journal");
+  }
+
+  close(): void {
+    this.fts.close();
   }
 
   private file(name: string): string {
@@ -156,6 +163,7 @@ export class MemoryStore {
   list(sessionId?: string): MemoryEntry[] {
     let names: string[];
     try { names = fs.readdirSync(this.dir); } catch { return []; }
+    const usage = this.fts.allLastUsed();
     const entries: MemoryEntry[] = [];
     for (const file of names) {
       if (!file.endsWith(".md") || file === "MEMORY.md") continue;
@@ -163,7 +171,11 @@ export class MemoryStore {
       if (name === PROFILE || name === "memory" || !NAME.test(name)) continue;
       try {
         const parsed = this.parse(name, fs.readFileSync(path.join(this.dir, file), "utf8"));
-        if (parsed && this.visible(parsed.entry, sessionId)) entries.push(parsed.entry);
+        if (parsed && this.visible(parsed.entry, sessionId)) {
+          const used = usage.get(name);
+          if (used && (!parsed.entry.lastUsed || used > parsed.entry.lastUsed)) parsed.entry.lastUsed = used;
+          entries.push(parsed.entry);
+        }
       } catch { /* unreadable: skip */ }
     }
     return entries.sort((a, b) => b.updated.localeCompare(a.updated) || a.name.localeCompare(b.name));
@@ -174,12 +186,16 @@ export class MemoryStore {
     return sessionId === undefined || entry.scope === "local_private" || entry.sessionId === sessionId;
   }
 
-  read(name: string, sessionId?: string): { entry: MemoryEntry; body: string } | undefined {
+  read(name: string, sessionId?: string, trackUse = false): { entry: MemoryEntry; body: string } | undefined {
     if (!NAME.test(name) || name === PROFILE || name === "memory") return;
     const file = this.file(name);
     if (!fs.existsSync(file)) return;
     const result = this.parse(name, fs.readFileSync(file, "utf8"));
-    return result && this.visible(result.entry, sessionId) ? result : undefined;
+    if (!result || !this.visible(result.entry, sessionId)) return;
+    if (trackUse) this.fts.touch(name);
+    const used = this.fts.lastUsed(name);
+    if (used && (!result.entry.lastUsed || used > result.entry.lastUsed)) result.entry.lastUsed = used;
+    return result;
   }
 
   history(name: string) {
@@ -381,14 +397,76 @@ export class MemoryStore {
     this.versions.observe(PROFILE, body + "\n", body, {}, provenance);
   }
 
-  /** Rank visible metadata locally. No body, pending suggestion or archived version is injected. */
+  private syncFts(): { docsByKey: Map<string, { entry?: MemoryEntry; body: string }>; ok: boolean } {
+    const docs: IndexedDoc[] = [];
+    const docsByKey = new Map<string, { entry?: MemoryEntry; body: string }>();
+    const sigParts: string[] = [];
+    let names: string[] = [];
+    try { names = fs.readdirSync(this.dir); } catch { /* empty */ }
+    for (const file of names) {
+      if (!file.endsWith(".md") || file === "MEMORY.md") continue;
+      const name = file.slice(0, -3);
+      if (name === PROFILE || name === "memory" || !NAME.test(name)) continue;
+      try {
+        const full = path.join(this.dir, file);
+        const st = fs.statSync(full);
+        const parsed = this.parse(name, fs.readFileSync(full, "utf8"));
+        if (!parsed) continue;
+        sigParts.push(`m:${name}:${st.mtimeMs}:${st.size}`);
+        docs.push({
+          kind: "memory", name, scope: parsed.entry.scope, sessionId: parsed.entry.sessionId ?? "",
+          type: parsed.entry.type, description: parsed.entry.description, topic: parsed.entry.topic ?? "", body: parsed.body,
+        });
+        docsByKey.set(`memory:${name}`, { entry: parsed.entry, body: parsed.body });
+      } catch { /* skip unreadable */ }
+    }
+    let journals: string[] = [];
+    try { journals = fs.readdirSync(this.journalDir).filter((f) => /^\d{4}-\d{2}-\d{2}\.md$/.test(f)).sort().reverse().slice(0, 365); }
+    catch { /* no journal yet */ }
+    for (const file of journals) {
+      try {
+        const full = path.join(this.journalDir, file);
+        const st = fs.statSync(full);
+        const body = fs.readFileSync(full, "utf8");
+        const name = file.slice(0, -3);
+        sigParts.push(`j:${name}:${st.mtimeMs}:${st.size}`);
+        docs.push({ kind: "journal", name, scope: "local_private", sessionId: "", type: "journal", description: "journal", topic: "", body });
+        docsByKey.set(`journal:${name}`, { body });
+      } catch { /* skip */ }
+    }
+    const ok = this.fts.sync(docs, sigParts.join("|"));
+    return { docsByKey, ok };
+  }
+
+  /** Rank visible memories locally using SQLite FTS5 (including body) with fallback scoring.
+   * Only index summaries (never full body, pending suggestions or archived versions) are injected. */
   relevant(query: string, sessionId: string, limit = 12): string {
     const words = terms(query.slice(0, 2000)).filter(w => w.length > 1).slice(0, 48);
     const eventQuery = /考試|日程|什麼時候|提醒|截止|行程|約會|明天|今天|deadline|when|exam|schedule|appointment|event|remind/i.test(query);
-    const ranked = this.list(sessionId).map(entry => ({ entry,
-      rank: score(`${entry.name} ${entry.description}${entry.topic ? " " + entry.topic : ""}`, words) * 5 +
-        (sessionId && (entry.type === "feedback" || (entry.type === "event" && eventQuery)) ? 1 : 0),
-    })).filter(r => r.rank).sort((a, b) => b.rank - a.rank);
+    const entries = this.list(sessionId);
+    if (!entries.length) return "";
+    const byName = new Map(entries.map(e => [e.name, e]));
+    const ftsScores = new Map<string, number>();
+    const { docsByKey, ok } = this.syncFts();
+    if (ok && words.length) {
+      const ftsHits = this.fts.search(query, sessionId, Math.max(limit * 2, 24), false);
+      if (ftsHits) for (const hit of ftsHits) ftsScores.set(hit.name, hit.rank);
+    }
+    const ranked = entries.map(entry => {
+      const doc = docsByKey.get(`memory:${entry.name}`);
+      const metaScore = score(`${entry.name} ${entry.description}${entry.topic ? " " + entry.topic : ""}`, words) * 5;
+      const bodyScore = doc ? score(doc.body.slice(0, 8000), words) : 0;
+      const ftsBonus = (ftsScores.get(entry.name) ?? 0) * 6;
+      const kindBonus = sessionId && (entry.type === "feedback" || (entry.type === "event" && eventQuery)) ? 1 : 0;
+      const confBonus = entry.confidence === "high" ? 0.5 : 0;
+      const base = metaScore + bodyScore + ftsBonus;
+      return { entry, rank: base > 0 ? base + kindBonus + confBonus : kindBonus };
+    }).filter(r => r.rank > 0).sort((a, b) => b.rank - a.rank);
+    // Fallback: include entries matched via FTS even if exact token terms differed.
+    for (const [name, rank] of ftsScores) {
+      const entry = byName.get(name);
+      if (entry && !ranked.some(r => r.entry.name === name)) ranked.push({ entry, rank });
+    }
     return ranked.slice(0, limit).map(({ entry: e }) =>
       `- ${e.name} [${e.type}${e.when ? ` ${e.when}` : ""}]: ${e.description}`).join("\n").slice(0, 3200);
   }
@@ -444,21 +522,54 @@ export class MemoryStore {
   search(query: string, limit = 10, sessionId?: string): SearchHit[] {
     const words = terms(query.slice(0, 2000)).slice(0, 64);
     if (!words.length) return [];
-    const hits: SearchHit[] = [];
+    const { docsByKey, ok } = this.syncFts();
+    const hits = new Map<string, SearchHit>();
+    if (ok) {
+      const ftsHits = this.fts.search(query, sessionId, Math.max(limit * 2, 20), true);
+      if (ftsHits) {
+        for (const hit of ftsHits) {
+          const key = `${hit.kind}:${hit.name}`;
+          const doc = docsByKey.get(key);
+          if (!doc) continue;
+          if (hit.kind === "memory" && doc.entry && !this.visible(doc.entry, sessionId)) continue;
+          hits.set(key, {
+            kind: hit.kind,
+            name: hit.name,
+            description: hit.kind === "memory" ? (doc.entry?.description ?? "") : "journal",
+            excerpt: excerpt(doc.body, words),
+            score: hit.rank * 10,
+          });
+        }
+      }
+    }
     for (const e of this.list(sessionId)) {
-      const memory = this.read(e.name, sessionId);
-      if (!memory) continue;
-      const s = score(`${e.name} ${e.description}`, words) * 3 + score(memory.body, words);
-      if (s > 0) hits.push({ kind: "memory", name: e.name, description: e.description, excerpt: excerpt(memory.body, words), score: s });
+      const key = `memory:${e.name}`;
+      const doc = docsByKey.get(key) ?? this.read(e.name, sessionId);
+      if (!doc) continue;
+      const s = score(`${e.name} ${e.description}${e.topic ? " " + e.topic : ""}`, words) * 3 + score(doc.body, words);
+      if (s > 0) {
+        const existing = hits.get(key);
+        hits.set(key, {
+          kind: "memory", name: e.name, description: e.description, excerpt: excerpt(doc.body, words),
+          score: (existing?.score ?? 0) + s,
+        });
+      }
     }
     let journals: string[] = [];
     try { journals = fs.readdirSync(this.journalDir).filter((f) => /^\d{4}-\d{2}-\d{2}\.md$/.test(f)).sort().reverse().slice(0, 365); }
     catch { /* no journal yet */ }
     for (const file of journals) {
-      const text = fs.readFileSync(path.join(this.journalDir, file), "utf8");
+      const name = file.slice(0, -3);
+      const key = `journal:${name}`;
+      const text = docsByKey.get(key)?.body ?? fs.readFileSync(path.join(this.journalDir, file), "utf8");
       const s = score(text, words);
-      if (s > 0) hits.push({ kind: "journal", name: file.slice(0, -3), description: "journal", excerpt: excerpt(text, words), score: s });
+      if (s > 0) {
+        const existing = hits.get(key);
+        hits.set(key, { kind: "journal", name, description: "journal", excerpt: excerpt(text, words), score: (existing?.score ?? 0) + s });
+      }
     }
-    return hits.sort((a, b) => b.score - a.score).slice(0, limit);
+    const sorted = [...hits.values()].sort((a, b) => b.score - a.score).slice(0, limit);
+    for (const h of sorted) if (h.kind === "memory") this.fts.touch(h.name);
+    return sorted;
   }
 }

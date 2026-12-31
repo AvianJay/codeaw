@@ -156,7 +156,7 @@ describe("workflow records and tools", () => {
     expect(descriptorForAction(git, "create_pr").approval).toBe("always");
     expect(descriptorForAction(entries.get("board_ticket")!.descriptor, "delete").approval).toBe("always");
     expect(list.find(tool => tool.type === "function" && tool.name === "subagent_orchestrate"))
-      .toMatchObject({ strict: false, parameters: { required: ["action"], properties: { action: { enum: ["spawn", "list", "status", "message", "cancel"] } } } });
+      .toMatchObject({ strict: false, parameters: { required: ["action"], properties: { action: { enum: ["spawn", "list", "status", "message", "steer", "cancel"] } } } });
   });
 });
 

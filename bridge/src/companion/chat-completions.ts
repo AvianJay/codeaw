@@ -64,6 +64,10 @@ export async function readChat(res: Response, handlers: StreamHandlers, redact: 
     finish = c.finish_reason ?? finish;
     const d = c.delta ?? c.message;
     if (!d) return;
+    const reasoning = typeof d.reasoning_content === 'string' ? d.reasoning_content
+      : typeof d.reasoning === 'string' ? d.reasoning
+      : typeof d.reasoning_text === 'string' ? d.reasoning_text : '';
+    if (reasoning) handlers.onReasoning?.(reasoning);
     if (typeof d.content === 'string' && d.content) { result.text += d.content; handlers.onText?.(d.content); }
     for (const [i, tool] of (d.tool_calls ?? []).entries()) {
       const index = tool.index ?? i;

@@ -40,6 +40,7 @@ interface SavedChat {
   fast: boolean;
   mode: "full" | "ask";
   items: InputItem[];
+  checkpoints?: Record<string, number>;
   channelItems?: InputItem[];
   calibration?: { model: string; scale: number };
   summary?: string;
@@ -62,7 +63,7 @@ interface Chat extends SavedChat {
   observed?: ToolDescriptor[];
 }
 
-interface WakeupMeta { scheduleId?: string; wasEnabled?: boolean; label?: string; prompt?: string; silentAllowed?: boolean }
+interface WakeupMeta { scheduleId?: string; wasEnabled?: boolean; label?: string; prompt?: string; silentAllowed?: boolean; allowedTools?: string[] }
 
 function nowIso(): string { return new Date().toISOString(); }
 
@@ -100,7 +101,7 @@ export class CompanionBackend implements AgentBackend {
   lastUsed = Date.now();
   inflight = 0;
   readonly supportsSteering = true;
-  readonly supportsForkAtMessage = false;
+  readonly supportsForkAtMessage = true;
   readonly capabilities: acp.AgentCapabilities = {
     loadSession: false,
     promptCapabilities: { image: true, audio: false, embeddedContext: true },
@@ -141,9 +142,9 @@ export class CompanionBackend implements AgentBackend {
 
   private save(chat: Chat): void {
     if (chat.transient) return;
-    const { id, cwd, model, effort, fast, mode, items, channelItems, calibration, summary, titled, created } = chat;
+    const { id, cwd, model, effort, fast, mode, items, checkpoints, channelItems, calibration, summary, titled, created } = chat;
     fs.mkdirSync(this.dir, { recursive: true });
-    writeFileAtomic(this.file(id), JSON.stringify({ id, cwd, model, effort, fast, mode, items, channelItems, calibration, summary, titled, created } satisfies SavedChat));
+    writeFileAtomic(this.file(id), JSON.stringify({ id, cwd, model, effort, fast, mode, items, checkpoints, channelItems, calibration, summary, titled, created } satisfies SavedChat));
   }
 
   private chat(id: string): Chat {
@@ -192,11 +193,27 @@ export class CompanionBackend implements AgentBackend {
     ] };
   }
 
+  private emitUsage(chat: Chat, usedTokens?: number): void {
+    if (chat.transient) return;
+    const size = this.service.config.contextWindowTokens;
+    const scale = chat.calibration?.model === chat.model ? chat.calibration.scale : 1;
+    const used = Math.max(0, Math.round(usedTokens ?? ((estimateTokens(chat.items) + (chat.summary ? estimateTokens(chat.summary) : 0)) * scale)));
+    this.update(chat, { sessionUpdate: "usage_update", used, size } as any);
+  }
+
   private async setup(chat: Chat): Promise<acp.NewSessionResponse> {
-    this.update(chat, { sessionUpdate: "available_commands_update", availableCommands: imageEndpoint(this.service.config) ? [
-      { name: "image", description: "直接生圖 1 張（可能計費）；附上的相片會傳給生圖服務，不經聊天模型", input: { hint: "圖片描述，可搭配 1 至 4 張相片" } },
-      { name: "image-sources", description: "查看或設定本聊天允許使用的參考圖來源", input: { hint: "list、allow、remove、clear" } },
-    ] : [] });
+    const commands: Array<{ name: string; description: string; input?: { hint: string } }> = [
+      { name: "compact", description: "壓縮較早的對話內容成摘要，釋放上下文空間", input: { hint: "選填 all 壓縮全部" } },
+      { name: "persona", description: "直接修改夥伴角色欄位並套用到所有對話", input: { hint: "name|style|personality|language 內容" } },
+    ];
+    if (imageEndpoint(this.service.config)) {
+      commands.push(
+        { name: "image", description: "直接生圖 1 張（可能計費）；附上的相片會傳給生圖服務，不經聊天模型", input: { hint: "圖片描述，可搭配 1 至 4 張相片" } },
+        { name: "image-sources", description: "查看或設定本聊天允許使用的參考圖來源", input: { hint: "list、allow、remove、clear" } },
+      );
+    }
+    this.update(chat, { sessionUpdate: "available_commands_update", availableCommands: commands });
+    if (chat.items.length || chat.summary) this.emitUsage(chat);
     return { sessionId: chat.id, configOptions: await this.configOptions(chat), modes: this.modes(chat) };
   }
 
@@ -215,6 +232,27 @@ export class CompanionBackend implements AgentBackend {
         return await this.setup(chat) as T;
       }
       const chat = this.chat(p.sessionId);
+      if (method === "session/fork") {
+        const msgId = p._meta?.jetbrains?.air?.fork?.messageId;
+        let cut = chat.items.length;
+        if (typeof msgId === "string" && msgId) {
+          const index = chat.checkpoints?.[msgId];
+          if (typeof index !== "number" || index < 0 || index > chat.items.length) {
+            throw acp.RequestError.invalidRequest(undefined, "Cannot branch from this earlier message (history was compacted or predates fork support)");
+          }
+          cut = index;
+        }
+        const checkpoints: Record<string, number> = {};
+        for (const [k, v] of Object.entries(chat.checkpoints ?? {})) if (v <= cut) checkpoints[k] = v;
+        const forked: Chat = {
+          id: crypto.randomUUID(), cwd: p.cwd || chat.cwd, model: chat.model, effort: chat.effort, fast: chat.fast, mode: chat.mode,
+          items: structuredClone(chat.items.slice(0, cut)), checkpoints, calibration: chat.calibration ? { ...chat.calibration } : undefined,
+          summary: chat.summary, titled: chat.titled, created: nowIso(), servers: fromAcpServers(p.mcpServers), allowAlways: new Set(),
+        };
+        this.chats.set(forked.id, forked);
+        this.save(forked);
+        return await this.setup(forked) as T;
+      }
       if (method === "session/resume" || method === "session/load") {
         chat.servers = fromAcpServers(p.mcpServers);
         if (p.cwd) chat.cwd = p.cwd;
@@ -366,6 +404,11 @@ export class CompanionBackend implements AgentBackend {
       if (!fits(summary)) return;
       chat.summary = summary;
       chat.items = chat.items.slice(cut);
+      if (chat.checkpoints) {
+        const next: Record<string, number> = {};
+        for (const [k, v] of Object.entries(chat.checkpoints)) if (v > cut) next[k] = v - cut;
+        chat.checkpoints = next;
+      }
       this.save(chat);
       log.info(`compacted companion chat ${chat.id}: ${old.length} items summarized`);
     } catch (error) {
@@ -381,23 +424,32 @@ export class CompanionBackend implements AgentBackend {
       (this.service.config.importClaudeMcp || !d.id.startsWith("mcp:claude:"))) };
   }
 
-  private async tools(chat: Chat, wakeup: boolean, paired: boolean): Promise<{ entries: Map<string, ToolEntry>; list: Tool[]; servers: Array<{ name: string; tools: number; instructions?: string }>; errors: string[] }> {
+  private async tools(chat: Chat, wakeup: boolean, paired: boolean, wakeupAllowedTools?: string[]): Promise<{ entries: Map<string, ToolEntry>; list: Tool[]; servers: Array<{ name: string; tools: number; instructions?: string }>; errors: string[] }> {
     const cfg = this.service.config;
     const disabled = new Set(cfg.disabledMcpServers);
     const defs = new Map<string, McpServerDef>();
-    // Never start a configured MCP process on behalf of a timer. Dispatch uses the
-    // same allowlist as discovery, even if a model calls a tool from chat history.
+    const safeWakeup = wakeup ? (wakeupAllowedTools ?? []) : [];
+    // Never start an external MCP process on behalf of a timer. If a user
+    // explicitly whitelisted read-only bridge codeaw tools on a schedule/task,
+    // only connect this chat's own in-process bridge codeaw endpoint.
     if (!wakeup) {
       if (cfg.importClaudeMcp) for (const d of claudeMcpServers(chat.cwd)) defs.set(d.name, d);
       for (const d of fromConfigServers(cfg.mcpServers)) defs.set(d.name, d);
       for (const d of chat.servers) defs.set(d.name, d);
+    } else if (safeWakeup.some(t => t.startsWith("mcp__codeaw__"))) {
+      for (const d of chat.servers) if (d.source === "chat" && d.name === "codeaw") defs.set(d.name, d);
     }
     const wanted = [...defs.values()].filter((d) => !disabled.has(d.name));
-    const { connections, errors } = wakeup ? { connections: [], errors: [] } : await this.service.hub.connect(wanted);
-    const native = (paired ? builtinTools(this.service.fetchImpl, cfg.orchestratorMode, !!this.service.channels.statuses().length) : this.builtins).filter(tool =>
+    const { connections, errors } = wanted.length ? await this.service.hub.connect(wanted) : { connections: [], errors: [] };
+    const baseNative = wakeup
+      ? builtinTools(this.service.fetchImpl, safeWakeup.some(t => t === "git_pr_workflow" || t === "board_ticket" || t === "inbox_manage"), false)
+      : paired
+      ? builtinTools(this.service.fetchImpl, cfg.orchestratorMode, !!this.service.channels.statuses().length, cfg.toolGroups)
+      : builtinTools(this.service.fetchImpl, false, false, cfg.toolGroups);
+    const native = baseNative.filter(tool =>
       (tool.name !== "image_create" || (chat.turn?.images && imageEndpoint(cfg))) &&
       (tool.name !== "persona_update" || chat.turn?.persona));
-    const { entries, list, collisions } = toolRegistry(native, connections, chat.model, wakeup, cfg.protocol === "responses");
+    const { entries, list, collisions } = toolRegistry(native, connections, chat.model, wakeup, cfg.protocol === "responses", safeWakeup);
     if (collisions.size) errors.push(`Excluded ${collisions.size} ambiguous MCP tool names`);
     if (!wakeup) chat.observed = [...entries.values()].filter(e => e.source === "mcp").map(e => e.descriptor);
     const servers = connections.map(conn => ({ name: conn.def.name, tools: conn.tools.length,
@@ -417,6 +469,7 @@ export class CompanionBackend implements AgentBackend {
   private async approve(chat: Chat, toolCallId: string, entry: ToolEntry, shown: { title: string; kind: acp.ToolKind }, args: unknown, signal: AbortSignal, operationId?: string): Promise<boolean> {
     const oneShot = entry.descriptor.approval === "always" ||
       (entry.descriptor.id === "native:shell" && (args as { background?: unknown } | null)?.background === true);
+    if (chat.transient && entry.descriptor.effects.every(e => e === "read" || e === "network")) return true;
     if (!oneShot && (chat.mode === "full" || entry.descriptor.approval === "none")) return true;
     const remember = !oneShot && entry.source === "builtin";
     const key = entry.descriptor.id;
@@ -513,6 +566,9 @@ export class CompanionBackend implements AgentBackend {
     };
     if (parseError) return finish({ text: parseError, isError: true });
     if (!entry) return finish({ text: `Unknown tool ${call.name}`, isError: true });
+    if (chat.transient && entry.descriptor.effects.some(e => e !== "read" && e !== "network")) {
+      return finish({ text: "Scheduled wake-ups only allow read-only actions of whitelisted tools.", isError: true });
+    }
     try {
       const { descriptor } = entry;
       const resolve: ToolContext["filePath"] = (input, write) => this.service.filePaths(chat.cwd)(input, write);
@@ -529,7 +585,7 @@ export class CompanionBackend implements AgentBackend {
       if (signal.aborted) return finish({ text: "Cancelled", isError: true });
       const liveConfig = this.service.config;
       const workflow = descriptor.capability.startsWith("orchestrator.");
-      if (!this.service.enabled || !liveConfig.apiKey || (workflow && (!liveConfig.orchestratorMode || liveConfig.paused)) ||
+      if (!this.service.enabled || !liveConfig.apiKey || (!chat.transient && workflow && (!liveConfig.orchestratorMode || liveConfig.paused)) ||
         (descriptor.id === "native:channel_send" && liveConfig.paused) ||
         (entry.source === "mcp" && (!entry.conn.alive || liveConfig.disabledMcpServers.includes(entry.server) ||
         (entry.conn.def.source === "claude" && !this.service.config.importClaudeMcp)))) {
@@ -540,11 +596,27 @@ export class CompanionBackend implements AgentBackend {
       if (entry.source === "builtin") {
         const ctx: ToolContext = {
           cwd: chat.cwd, filePath: this.service.filePaths(chat.cwd), runId: runtime.runId, sessionId: extId(this.id, chat.id), signal, scheduled: chat.transient, memory: this.service.memory, scheduler: this.service.scheduler,
+          skillsRoot: this.service.root,
           autoApproveMemory: !chat.turn?.readWeb && liveConfig.autoApproveMemory && this.service.manager?.isPairedCompanionTurn(extId(this.id, chat.id), runtime.runId),
           ...(workflow && { orchestrator: this.service.orchestrator, orchestratorHost: this.service.orchestratorHost, modelMeter: runtime }),
           ...(descriptor.id === "native:channel_send" && { channels: this.service.channels }),
           homeSessionId: this.service.homeSessionId(), createImage: image?.run, updatePersona,
           art: chat.transient ? undefined : this.service.artContext(extId(this.id, chat.id)),
+          onMemoryProposal: chat.transient ? undefined : (proposal) => {
+            this.service.manager?.showCard(extId(this.id, chat.id), {
+              kind: "companion_memory_proposal", proposalId: proposal.id, op: proposal.op, name: proposal.name,
+              ...(proposal.description ? { description: proposal.description } : {}),
+              ...(proposal.memoryType ? { memoryType: proposal.memoryType } : {}),
+              ...(proposal.body ? { body: proposal.body } : {}),
+              ...(proposal.when ? { when: proposal.when } : {}),
+            });
+          },
+          onScheduleDraft: chat.transient ? undefined : (draft) => {
+            this.service.manager?.showCard(extId(this.id, chat.id), {
+              kind: "companion_schedule_draft", scheduleId: draft.id, reviewId: draft.reviewId,
+              label: draft.label, whenText: draft.whenText, prompt: draft.prompt, silentAllowed: draft.silentAllowed,
+            });
+          },
           progress: (text) => this.emit(chat, { sessionUpdate: "tool_call_update", toolCallId, content: [{ type: "content", content: { type: "text", text: "```\n" + clip(text.trim(), 8000) + "\n```" } }] }),
         };
         const out = await entry.tool.run(args, ctx);
@@ -570,6 +642,7 @@ export class CompanionBackend implements AgentBackend {
     const abort = new AbortController();
     const wakeup: WakeupMeta | undefined = meta.wakeup && typeof meta.wakeup === "object" ? meta.wakeup : undefined;
     const channel = ["telegram", "discord", "imessage"].includes(meta.inboundChannel) ? meta.inboundChannel as string : undefined;
+    const channelAssistant = !!channel && meta.channelAccessMode === "assistant";
     if (this.service.config.paused || !this.service.enabled) {
       if (wakeup) return { stopReason: "cancelled" };
       throw acp.RequestError.invalidRequest(undefined, "夥伴已暫停，請到「任務」重新啟用。");
@@ -629,6 +702,34 @@ export class CompanionBackend implements AgentBackend {
       target.turn!.images = images;
       // Parse only the paired user's actual command, never model text, tool
       // arguments, file contents or a second block obtained via an @mention.
+      if (!channel && !wakeup && /^\/compact(?:\s|$)/i.test(textOf(blocks))) {
+        const arg = textOf(blocks).replace(/^\/compact\s*/i, "").trim().toLowerCase();
+        const beforeTokens = estimateTokens(chat.items) + (chat.summary ? estimateTokens(chat.summary) : 0);
+        const userIndices = chat.items.map((item, i) => item.type === "message" && item.role === "user" ? i : -1).filter(i => i >= 0);
+        const cut = arg === "all" ? chat.items.length
+          : userIndices.length > 2 ? userIndices[userIndices.length - 2]
+          : userIndices.length > 1 ? userIndices[userIndices.length - 1]
+          : chat.items.length;
+        let text: string;
+        if (!cut) {
+          text = "目前對話沒有可壓縮的較早內容。";
+        } else {
+          const compactModel = this.service.config.utilityModel?.trim() || chat.model;
+          const prevLen = chat.items.length;
+          await this.compact(chat, cut, compactModel, signal, () => true, this.service.config.orchestratorMode ? this.service.orchestrator.contextSummary() : undefined);
+          if (signal.aborted) return { stopReason: "cancelled" };
+          if (chat.items.length < prevLen) {
+            const afterTokens = estimateTokens(chat.items) + (chat.summary ? estimateTokens(chat.summary) : 0);
+            this.emitUsage(chat, afterTokens);
+            text = `已壓縮 ${prevLen - chat.items.length} 筆較早紀錄成摘要（使用 ${compactModel}），估算上下文約 ${beforeTokens} → ${afterTokens} tokens。`;
+          } else {
+            text = "壓縮未完成（模型未回傳完整摘要或內容超出單次摘要上限），已保留原本對話紀錄。";
+          }
+        }
+        const msgId = "m_" + crypto.randomUUID();
+        this.emit(chat, { sessionUpdate: "agent_message_chunk", messageId: msgId, content: { type: "text", text } } as any);
+        return { stopReason: "end_turn" };
+      }
       if (!channel && !wakeup && /^\/image-sources(?:\s|$)/i.test(textOf(blocks))) {
         const help = "請直接傳送 /image-sources，不支援排隊、引述或夾帶附件。";
         const text = images && blocks.length === 1 && blocks[0].type === "text"
@@ -653,6 +754,34 @@ export class CompanionBackend implements AgentBackend {
         this.emit(chat, { sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
         return { stopReason: "end_turn" };
       }
+      if (channelAssistant) {
+        const rawLine = textOf(blocks).replace(/^\[[^\]]+\]\n?/, "").trim();
+        if (/^\/tasks\b/i.test(rawLine)) {
+          const active = this.service.tasks.list().filter(t => t.state === "active");
+          const reply = active.length
+            ? "可執行的已核准任務：\n" + active.map(t => `- ${t.label}（/run ${t.label}）`).join("\n")
+            : "目前沒有啟用中的任務。";
+          this.emit(chat, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: reply } });
+          return { stopReason: "end_turn", _meta: { codeaw: { channelReply: reply } } };
+        }
+        const runCmd = /^\/run\s+(.+)$/i.exec(rawLine);
+        if (runCmd) {
+          const query = runCmd[1].trim().toLowerCase();
+          const match = this.service.tasks.list().find(t => t.state === "active" && (t.id.toLowerCase() === query || t.label.toLowerCase() === query));
+          let reply: string;
+          if (!match) reply = `找不到啟用中的任務「${runCmd[1].trim()}」。輸入 /tasks 查看可用清單。`;
+          else {
+            try {
+              const attempt = await this.service.tasks.run(match.id, crypto.randomUUID());
+              reply = `已觸發任務「${match.label}」（狀態：${attempt.status}）。`;
+            } catch (err) {
+              reply = `無法執行任務「${match.label}」：${(err as Error).message}`;
+            }
+          }
+          this.emit(chat, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: reply } });
+          return { stopReason: "end_turn", _meta: { codeaw: { channelReply: reply } } };
+        }
+      }
       if (!chat.titled) {
         chat.titled = true;
         const title = isHome ? this.service.config.persona.name : textOf(blocks).replace(/\s+/g, " ").slice(0, 60);
@@ -665,33 +794,53 @@ export class CompanionBackend implements AgentBackend {
       if (paired) {
         chat.turn!.persona = config.persona;
       }
-      let { entries, list, servers, errors } = channel ? { entries: new Map<string, ToolEntry>(), list: [], servers: [], errors: [] }
-        : await this.tools(chat, !!wakeup, deviceTurn);
+      const channelTools = channelAssistant
+        ? ["board_ticket", "inbox_manage", "search_web", "mcp__codeaw__get_cpa_quota", "mcp__codeaw__list_conversations", "mcp__codeaw__follow_conversation"]
+        : undefined;
+      let { entries, list, servers, errors } = channel && !channelAssistant
+        ? { entries: new Map<string, ToolEntry>(), list: [], servers: [], errors: [] }
+        : await this.tools(chat, !!wakeup || channelAssistant, deviceTurn, wakeup?.allowedTools ?? channelTools);
       const canDelegate = [...entries.values()].some(e => e.descriptor.id === "bridge:create_conversation");
-      const orchestratorTools = entries.has("board_ticket");
+      const orchestratorTools = !wakeup && !channel && entries.has("board_ticket");
       const orchestratorSummary = orchestratorTools ? this.service.orchestrator.contextSummary() : undefined;
-      const maxSteps = wakeup ? Math.min(8, this.service.config.maxSteps) : this.service.config.maxSteps;
-      const session = wakeup ? "" : extId(this.id, chat.id);
-      const window = wakeup ? Math.min(32768, config.contextWindowTokens) : config.contextWindowTokens;
+      const maxSteps = wakeup ? Math.min(8, this.service.config.maxSteps) : channelAssistant ? 6 : this.service.config.maxSteps;
+      const session = wakeup || channel ? "" : extId(this.id, chat.id);
+      const window = wakeup || channel ? Math.min(32768, config.contextWindowTokens) : config.contextWindowTokens;
       const scale = () => chat.calibration?.model === chat.model ? chat.calibration.scale : 1;
       const context = {
         config: { ...config, orchestratorMode: orchestratorTools, autoApproveMemory: !!paired && config.autoApproveMemory },
         profile: wakeup || channel ? "" : this.service.memory.profile().slice(0, 4000),
         orchestratorSummary, orchestratorTools,
-        memoryIndex: channel ? "" : this.service.memory.relevant(wakeup?.prompt ?? textOf(blocks), session, wakeup ? 6 : 12),
-        upcoming: channel ? "" : this.service.upcomingText(session), cwd: chat.cwd, hostName: this.service.hostName, isHome,
-        servers, serverErrors: errors, canDelegate, wakeup: !!wakeup, webSearch: !channel && !wakeup && config.protocol === "responses" && supportsWebSearch(chat.model),
+        memoryIndex: channel && !channelAssistant ? "" : this.service.memory.relevant(wakeup?.prompt ?? textOf(blocks), session, wakeup || channelAssistant ? 6 : 12),
+        upcoming: channel && !channelAssistant ? "" : this.service.upcomingText(session), cwd: chat.cwd, hostName: this.service.hostName, isHome,
+        servers, serverErrors: errors, canDelegate, wakeup: !!wakeup || channelAssistant, wakeupAllowedTools: wakeup?.allowedTools ?? channelTools,
+        webSearch: !channel && !wakeup && config.protocol === "responses" && supportsWebSearch(chat.model),
       };
-      let instructions = channel
+      let instructions = channel && !channelAssistant
         ? `You are Orchestrator, Codeaw's assistant replying over ${channel}. Answer the incoming message in the user's language. Keep it concise and natural. You only have this channel conversation; do not claim you accessed private chats, files or tools.`
+        : channelAssistant
+        ? `${systemPrompt({ ...context, summary: undefined })}\n\n# External channel (${channel})\nYou are replying over ${channel} in read-only assistant mode. Keep replies concise for messaging apps. You can use the granted read-only tools to check schedules, memory, quotas, conversations or board tickets, and remind the user they can send /tasks or /run <name> to trigger pre-approved tasks.`
         : systemPrompt({ ...context, summary: chat.summary });
-      if (orchestratorTools && !tryFitContext(chat.items, instructions, list, window, scale())) {
-        entries = new Map([...entries].filter(([, entry]) => !entry.descriptor.capability.startsWith("orchestrator.")));
-        list = list.filter(tool => tool.type !== "function" || entries.has(tool.name));
-        context.config.orchestratorMode = context.orchestratorTools = false;
-        context.orchestratorSummary = undefined;
-        instructions = systemPrompt({ ...context, summary: chat.summary });
-      }
+      const shedToFit = (items: InputItem[]) => {
+        if (tryFitContext(items, instructions, list, window, scale())) return;
+        if (entries.has("board_ticket")) {
+          entries = new Map([...entries].filter(([, entry]) => !entry.descriptor.capability.startsWith("orchestrator.")));
+          list = list.filter(tool => tool.type !== "function" || entries.has(tool.name));
+          context.config.orchestratorMode = context.orchestratorTools = false;
+          context.orchestratorSummary = undefined;
+          instructions = systemPrompt({ ...context, summary: chat.summary });
+          if (tryFitContext(items, instructions, list, window, scale())) return;
+        }
+        if (!wakeup && !channel) {
+          entries = new Map([...entries].filter(([, entry]) =>
+            !["native:data_script", "native:python", "native:node", "native:search_web"].includes(entry.descriptor.id)));
+          list = list.filter(tool => tool.type !== "function" || entries.has(tool.name));
+          if (tryFitContext(items, instructions, list, window, scale())) return;
+          entries = new Map([...entries].filter(([, entry]) => !entry.descriptor.capability.startsWith("companion.art.")));
+          list = list.filter(tool => tool.type !== "function" || entries.has(tool.name));
+        }
+      };
+      if (!channel) shedToFit(chat.items);
       const utilityModel = config.utilityModel?.trim();
       if (!channel && !wakeup && utilityModel) {
         const { start } = fitContext(chat.items, instructions, list, window, scale());
@@ -720,6 +869,7 @@ export class CompanionBackend implements AgentBackend {
             deferSteering = true;
           }
         }
+        if (!channel) shedToFit(steeredItems ?? chat.items);
         const fitted = fitContext(steeredItems ?? chat.items, instructions, list, window, scale());
         const meter = steeredItems ? {
           beforeModel: () => {
@@ -734,6 +884,7 @@ export class CompanionBackend implements AgentBackend {
           afterModel: (tokens?: number) => runtime.afterModel(tokens),
         } : runtime;
         let stepText = "";
+        const stepMsgId = "m_" + crypto.randomUUID();
         const webCalls = new Set<string>();
         const result = await this.service.client().stream({
           meter, model: chat.model, input: fitted.input, tools: list, effort: chat.effort, fast: chat.fast,
@@ -751,9 +902,9 @@ export class CompanionBackend implements AgentBackend {
               held = "";
               this.release(chat);
             }
-            this.emit(chat, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: delta } });
+            this.emit(chat, { sessionUpdate: "agent_message_chunk", messageId: stepMsgId, content: { type: "text", text: delta } } as any);
           },
-          onReasoning: (delta) => this.emit(chat, { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: delta } }),
+          onReasoning: (delta) => this.emit(chat, { sessionUpdate: "agent_thought_chunk", messageId: stepMsgId, content: { type: "text", text: delta } } as any),
           onServerTool: (e) => {
             if (chat.turn) chat.turn.readWeb = true;
             if (!webCalls.has(e.id)) {
@@ -770,17 +921,26 @@ export class CompanionBackend implements AgentBackend {
           chat.calibration = { model: chat.model, scale: Math.max(scale(), measured / fitted.estimated) };
         }
         chat.items.push(...result.items);
+        if (!chat.transient) {
+          (chat.checkpoints ??= {})[stepMsgId] = chat.items.length;
+          this.emitUsage(chat, measured || fitted.estimated);
+        }
         awaitingToolAnswer = result.calls.length > 0;
         if (stepText) finalText = stepText;
         this.save(chat);
-        if (channel) {
+        if (channel && !channelAssistant) {
           if (result.calls.length || result.incomplete) { blocked = true; finalText = ""; }
+          else if (!signal.aborted) target.channelItems = chat.items.filter(item => item.type === "message").slice(-16);
+          break;
+        }
+        if (channelAssistant && !result.calls.length) {
+          if (result.incomplete) { blocked = true; finalText = ""; }
           else if (!signal.aborted) target.channelItems = chat.items.filter(item => item.type === "message").slice(-16);
           break;
         }
         if (!result.calls.length) {
           if (result.incomplete && wakeup) blocked = true;
-          if (result.incomplete) this.emit(chat, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `\n\n（回答被截斷：${result.incomplete}）` } });
+          if (result.incomplete) this.emit(chat, { sessionUpdate: "agent_message_chunk", messageId: stepMsgId, content: { type: "text", text: `\n\n（回答被截斷：${result.incomplete}）` } } as any);
           if (!result.incomplete && step + 1 < maxSteps && !deferSteering && steering?.size) continue;
           break;
         }
@@ -788,19 +948,8 @@ export class CompanionBackend implements AgentBackend {
         held = "";
         // Check the turn is still active and record the batch before launching siblings.
         runtime.beforeTools(result.calls.length);
-        // Never let a fabricated runtime call fall back to unrestricted shell,
-        // including sibling calls in the same batch.
-        if (result.calls.some(call => unavailableScripts.has(call.name))) {
-          const reason = "未提供所需的安全隔離，已停止本次執行。可用 data_script 處理 JSON 表格。";
-          for (const call of result.calls) chat.items.push({ type: "function_call_output", call_id: call.callId, output: reason });
-          this.release(chat);
-          this.update(chat, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: reason } });
-          blocked = true;
-          silentGate = false;
-          break;
-        }
         // Gate memory writes before launching any sibling of a potential web read.
-        if (chat.turn && result.calls.some(call => call.name === "fetch_url" || call.name === "web_search")) {
+        if (chat.turn && result.calls.some(call => call.name === "fetch_url" || call.name === "web_search" || call.name === "search_web")) {
           chat.turn.readWeb = true;
         }
         const outputs = await Promise.allSettled(result.calls.map(call => this.runTool(chat, call, entries, signal, written)));
@@ -808,6 +957,7 @@ export class CompanionBackend implements AgentBackend {
           if (output.status === "rejected") throw output.reason;
           return output.value;
         }));
+        if (!chat.transient) (chat.checkpoints ??= {})[stepMsgId] = chat.items.length;
         this.save(chat);
         if (wakeup && result.calls.some((call) => !entries.has(call.name))) {
           // Do not let a model retry a policy denial or hide it in a silent check-in.

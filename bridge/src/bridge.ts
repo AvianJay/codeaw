@@ -166,6 +166,7 @@ export async function startBridge(loaded: LoadedConfig, opts: BridgeOptions = {}
   const den = new DenPublisher(home, () => registry.ids(), id => manager.denRun(id), opts.fetchImpl);
   manager.start();
   companion.manager = manager;
+  manager.onBridgeEvent = (ev) => companion.onBridgeEvent(ev);
   if (CompanionService.wanted(loaded)) companion.start();
   const uploads = new UploadStore(dataDir);
   uploads.prune();

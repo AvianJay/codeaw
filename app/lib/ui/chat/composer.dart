@@ -338,6 +338,42 @@ class _ComposerState extends State<Composer> with WidgetsBindingObserver {
   // Larger images go up as files, so the prompt stays within model limits.
   static const _maxInlineImage = 4 * 1024 * 1024;
 
+  Future<void> _transcribeAudio() async {
+    final api = AppScope.read(context).companion;
+    if (api == null || !identical(api.client, c.client)) return;
+    _dismissKeyboard();
+    try {
+      const group = XTypeGroup(
+        label: 'Audio',
+        extensions: ['m4a', 'mp3', 'wav', 'ogg', 'webm', 'flac', 'aac'],
+      );
+      final file = await openFile(acceptedTypeGroups: [group]);
+      if (file == null || !mounted) return;
+      final bytes = await file.readAsBytes();
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('正在轉錄語音…'), duration: Duration(seconds: 2)),
+      );
+      final result = await api.transcribeAudio(bytes, file.name, mimeType: file.mimeType);
+      if (!mounted) return;
+      if (result.text.isEmpty) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('未辨識到語音文字')),
+        );
+        return;
+      }
+      final prefix = _text.text.isEmpty || _text.text.endsWith(' ') || _text.text.endsWith('\n') ? '' : ' ';
+      _replace(_text.text.length, _text.text.length, '$prefix${result.text}');
+      _focus.requestFocus();
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('語音轉文字失敗：$e')),
+        );
+      }
+    }
+  }
+
   Future<void> _pickFiles() async {
     if (_pickingFiles) return;
     final target = c;
@@ -821,6 +857,8 @@ class _ComposerState extends State<Composer> with WidgetsBindingObserver {
           },
           shortcut: '/image',
         ),
+      if (c.agentId == 'companion')
+        _AttachAction(Icons.mic_none_rounded, '語音轉文字', _transcribeAudio),
       if (images) null,
       _AttachAction(Icons.attach_file_rounded, '上傳檔案', _pickFiles),
       if (mention)

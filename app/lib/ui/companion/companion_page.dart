@@ -211,6 +211,7 @@ class _CompanionHeaderState extends State<_CompanionHeader> {
           tooltip: '管理夥伴',
           onSelected: (tab) => context.push('/companion/manage?tab=$tab'),
           itemBuilder: (context) => const [
+            PopupMenuItem(value: 'board', child: Text('看板')),
             PopupMenuItem(value: 'settings', child: Text('設定')),
             PopupMenuItem(value: 'memory', child: Text('記憶')),
             PopupMenuItem(value: 'schedules', child: Text('排程')),

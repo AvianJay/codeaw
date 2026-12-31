@@ -70,6 +70,16 @@ class CompanionInfo {
   bool get supportsWorkflowSettings => json['orchestratorMode'] is bool && json['autoApproveMemory'] is bool;
   bool get orchestratorMode => json['orchestratorMode'] == true;
   bool get autoApproveMemory => json['autoApproveMemory'] == true;
+  Map<String, bool> get toolGroups {
+    final raw = json['toolGroups'] as Map?;
+    return {
+      'scripts': raw?['scripts'] != false,
+      'creative': raw?['creative'] != false,
+      'web': raw?['web'] != false,
+      'orchestrator': raw?['orchestrator'] != false,
+    };
+  }
+  bool get supportsToolGroups => json['toolGroups'] is Map;
   String? get personaPreset => json['personaPreset'] as String?;
   String get mode => json['mode'] as String? ?? 'ask';
   String? get utilityModel => json['utilityModel'] as String?;
@@ -121,7 +131,13 @@ class CompanionInfo {
   List<CompanionSkill> get skills => [
     for (final skill in json['skills'] as List? ?? const [])
       if (skill case {'id': final String id, 'title': final String title, 'description': final String description})
-        (id: id, title: title, description: description),
+        (
+          id: id,
+          title: title,
+          description: description,
+          source: skill['source'] as String? ?? 'builtin',
+          editable: skill['editable'] == true,
+        ),
   ];
 
   List<CompanionPet> get pets => ((json['pets'] as List?) ?? const [])
@@ -131,7 +147,7 @@ class CompanionInfo {
 }
 
 typedef ArtDraft = ({String id, bool animated, String prompt, String action, String target});
-typedef CompanionSkill = ({String id, String title, String description});
+typedef CompanionSkill = ({String id, String title, String description, String source, bool editable});
 typedef CompanionChannel = ({String kind, String state, bool inbound, bool reactions});
 
 class CompanionMemory {
@@ -181,6 +197,7 @@ class CompanionSchedule {
   String? get reviewId => json['reviewId'] as String?;
   bool get needsReview => reviewId != null;
   bool get silentAllowed => json['silentAllowed'] == true;
+  List<String> get allowedTools => ((json['allowedTools'] as List?) ?? const []).whereType<String>().toList();
   String? get builtin => json['builtin'] as String?;
   String? get createdBy => json['createdBy'] as String?;
   DateTime? get nextRun => DateTime.tryParse(json['nextRun'] as String? ?? '')?.toLocal();
@@ -309,8 +326,36 @@ class CompanionApi extends ChangeNotifier {
   Future<Map<String, dynamic>> tasks() => _call('tasks/list');
   Future<Map<String, dynamic>> exportProfile() => _call('profile/export');
   Future<void> createTask(Map<String, dynamic> task) => _call('tasks/create', {'task': task});
+  Future<void> updateTask(String id, Map<String, dynamic> task) => _call('tasks/update', {'id': id, 'task': task});
   Future<void> setTaskState(String id, String state) => _call('tasks/state', {'id': id, 'state': state});
   Future<Map<String, dynamic>> runTask(String id, String requestId) => _call('tasks/run', {'id': id, 'requestId': requestId});
+
+  Future<Map<String, dynamic>> orchestrator() => _call('orchestrator/get');
+  Future<void> upsertTicket(Map<String, dynamic> ticket) => _call('orchestrator/ticket/upsert', {'ticket': ticket});
+  Future<void> deleteTicket(String id) => _call('orchestrator/ticket/delete', {'id': id});
+  Future<void> resolveOrchestratorInbox(String id, String resolution) => _call('orchestrator/inbox/resolve', {'id': id, 'resolution': resolution});
+  Future<void> cancelOrchestratorRun(String runId) => _call('orchestrator/run/cancel', {'runId': runId});
+
+  Future<Map<String, dynamic>> channelSettings() => _call('channels/get');
+  Future<Map<String, dynamic>> configureChannel(String kind, Map<String, dynamic>? config) async {
+    final result = await _call('channels/configure', {'kind': kind, 'config': config});
+    await refresh();
+    return result;
+  }
+
+  Future<({String text, String model})> transcribeAudio(Uint8List bytes, String filename, {String? mimeType}) =>
+      client.transcribeCompanionAudio(bytes, filename, mimeType: mimeType);
+
+  Future<Map<String, dynamic>> readSkill(String id) async =>
+      ((await _call('skills/read', {'id': id}))['skill'] as Map?)?.cast<String, dynamic>() ?? const {};
+  Future<void> writeSkill({required String id, required String title, required String description, required String body}) async {
+    await _call('skills/write', {'id': id, 'title': title, 'description': description, 'body': body});
+    await refresh();
+  }
+  Future<void> deleteSkill(String id) async {
+    await _call('skills/delete', {'id': id});
+    await refresh();
+  }
 
   Future<CompanionCatalog> catalog() async {
     final r = await _call('tools/list');

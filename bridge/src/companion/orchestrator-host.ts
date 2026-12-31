@@ -19,7 +19,7 @@ export class CompanionOrchestratorHost implements OrchestratorHost {
   constructor(private store: OrchestratorStore, private dependencies: {
     client(): Pick<ResponsesClient, "stream">;
     model(): string;
-    manager(): Pick<SessionManager, "mcpCreateConversation" | "startDelegatedConversation" | "cancelRun"> | undefined;
+    manager(): Pick<SessionManager, "mcpCreateConversation" | "startDelegatedConversation" | "cancelRun"> & Partial<Pick<SessionManager, "mcpSteerConversation">> | undefined;
   }) {
     for (const run of store.listSubAgents("running")) {
       store.updateSubAgent(run.runId, { status: "failed", summary: "The bridge restarted before this run finished." });
@@ -123,12 +123,30 @@ export class CompanionOrchestratorHost implements OrchestratorHost {
       : this.acp(input, ctx, run.sessionId);
   }
 
+  async steer(run: SubAgentRun, prompt: string, ctx: ToolContext): Promise<unknown> {
+    this.checkOwner(run, ctx);
+    if (run.agentId === "companion") throw new Error("Native analysis workers cannot be steered mid-turn; cancel or wait for status");
+    if (run.status !== "running") throw new Error("Worker is not currently running; use message for a follow-up turn");
+    const manager = this.dependencies.manager();
+    if (!manager?.mcpSteerConversation) throw new Error("Steering is unavailable");
+    return manager.mcpSteerConversation(ctx.sessionId, run.sessionId, prompt);
+  }
+
   async cancel(run: SubAgentRun, ctx: ToolContext): Promise<SubAgentRun> {
     this.checkOwner(run, ctx);
     const active = this.active.get(run.runId);
     if (!active) throw new Error("Worker is not running");
     await active.stop();
     return this.status(run, 250, ctx);
+  }
+
+  async cancelFromApp(runId: string): Promise<SubAgentRun> {
+    const run = this.store.getSubAgent(runId);
+    if (!run) throw new Error("Sub-agent run not found");
+    const active = this.active.get(runId);
+    if (active) await active.stop();
+    else if (run.status === "running") this.store.updateSubAgent(runId, { status: "cancelled", summary: "Cancelled from app." });
+    return this.store.getSubAgent(runId) ?? run;
   }
 
   async stop(): Promise<void> {

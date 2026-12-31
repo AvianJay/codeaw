@@ -10,6 +10,7 @@ import '../../data/session_controller.dart';
 import '../../data/text_preview.dart';
 import '../../data/timeline.dart';
 import '../companion/art_card.dart';
+import '../companion/review_cards.dart';
 import '../common/app_theme.dart';
 import '../common/image_preview.dart';
 import '../common/markdown_image.dart';
@@ -26,6 +27,10 @@ class AgentCardView extends StatelessWidget {
         'files' => _FilesCard(item, controller: controller),
         'companion_art' when controller.agentId == 'companion' && item.card['draftId'] is String =>
           CompanionArtCard(key: ValueKey(item.cardId), controller: controller, card: item.card),
+        'companion_memory_proposal' when controller.agentId == 'companion' && item.card['proposalId'] is String =>
+          CompanionMemoryProposalCard(key: ValueKey(item.cardId), controller: controller, card: item.card),
+        'companion_schedule_draft' when controller.agentId == 'companion' && item.card['scheduleId'] is String =>
+          CompanionScheduleDraftCard(key: ValueKey(item.cardId), controller: controller, card: item.card),
         'conversation' when item.card['sessionId'] is String => ListTile(
           leading: const Icon(Icons.forum_outlined),
           title: Text('${item.card['title'] ?? 'ACP 對話'}'),

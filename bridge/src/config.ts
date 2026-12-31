@@ -101,10 +101,18 @@ export const CompanionSchema = z.object({
   utilityModel: z.string().optional(),
   /** Explicit Images API override; an omitted value follows the saved provider's discovery. */
   imageModel: z.string().trim().regex(/^[a-zA-Z0-9][a-zA-Z0-9._:+/-]{0,199}$/).optional(),
+  /** Optional model ID for OpenAI-compatible /audio/transcriptions voice input. */
+  audioModel: z.string().trim().regex(/^[a-zA-Z0-9][a-zA-Z0-9._:+/-]{0,199}$/).optional(),
   /** Interactive permissions. Wake-ups always use a restricted tool set. */
   mode: z.enum(["full", "ask"]).default("ask"),
   orchestratorMode: z.boolean().default(true),
   autoApproveMemory: z.boolean().default(true),
+  toolGroups: z.object({
+    scripts: z.boolean().default(true),
+    creative: z.boolean().default(true),
+    web: z.boolean().default(true),
+    orchestrator: z.boolean().default(true),
+  }).default({ scripts: true, creative: true, web: true, orchestrator: true }),
   personaPreset: z.enum(["orchestrator"]).optional(),
   channels: ChannelsSchema,
   persona: z.object({
@@ -123,12 +131,17 @@ export const CompanionSchema = z.object({
   animationPlayOnIdle: z.boolean().optional(),
   /** The chat that wake-ups and the app's companion screen use; created on first use. */
   homeSessionId: z.string().optional(),
-  briefing: z.object({ enabled: z.boolean().default(true), time: ClockSchema.default("07:30") }).default({ enabled: true, time: "07:30" }),
+  briefing: z.object({
+    enabled: z.boolean().default(true),
+    time: ClockSchema.default("07:30"),
+    allowedTools: z.array(z.string().max(80)).max(20).optional(),
+  }).default({ enabled: true, time: "07:30" }),
   checkins: z.object({
     enabled: z.boolean().default(true),
     everyHours: z.number().min(1).max(24).default(3),
     from: ClockSchema.default("09:00"),
     to: ClockSchema.default("22:00"),
+    allowedTools: z.array(z.string().max(80)).max(20).optional(),
   }).default({ enabled: true, everyHours: 3, from: "09:00", to: "22:00" }),
   /** No proactive messages in this window (reminders the user asked for still fire). */
   quietHours: z.object({ from: ClockSchema, to: ClockSchema }).optional(),

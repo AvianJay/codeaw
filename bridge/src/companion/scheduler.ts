@@ -9,6 +9,28 @@ const log = logger("companion-schedule");
 export type ScheduleKind = "once" | "daily" | "weekly" | "interval" | "cron";
 export type RunStatus = "ok" | "silent" | "skipped" | "failed" | "queued" | "missed";
 
+/** Read-only tools a user may explicitly whitelist on a scheduled wake-up or task. */
+export const SAFE_WAKEUP_TOOLS = [
+  "read_file",
+  "list_dir",
+  "search_files",
+  "search_web",
+  "fetch_url",
+  "git_pr_workflow",
+  "board_ticket",
+  "inbox_manage",
+  "mcp__codeaw__get_cpa_quota",
+  "mcp__codeaw__list_conversations",
+  "mcp__codeaw__follow_conversation",
+] as const;
+
+export function sanitizeAllowedTools(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const set = new Set<string>(SAFE_WAKEUP_TOOLS);
+  const out = [...new Set(raw.filter((v): v is string => typeof v === "string" && set.has(v)))];
+  return out.length ? out : undefined;
+}
+
 export interface Schedule {
   id: string;
   /** Shown in the chat when it fires, e.g. "喝水提醒". */
@@ -36,6 +58,8 @@ export interface Schedule {
   createdAt: string;
   /** Chat the turn runs in; the companion's home chat when unset. */
   sessionId?: string;
+  /** Optional user-approved read-only tools permitted during this wake-up. */
+  allowedTools?: string[];
   nextRun?: string;
   lastRun?: string;
   lastStatus?: RunStatus;
@@ -203,6 +227,7 @@ export interface ScheduleInput {
   enabled?: boolean;
   silentAllowed?: boolean;
   sessionId?: string;
+  allowedTools?: string[];
 }
 
 export function validateSchedule(input: ScheduleInput, now = new Date()): Omit<Schedule, "id" | "createdBy" | "createdAt" | "enabled" | "silentAllowed"> & { enabled?: boolean; silentAllowed?: boolean } {
@@ -210,7 +235,12 @@ export function validateSchedule(input: ScheduleInput, now = new Date()): Omit<S
   const prompt = String(input.prompt ?? "").trim().slice(0, 4000);
   if (!label) throw new Error("label is required");
   if (!prompt) throw new Error("prompt is required");
-  const base = { label, prompt, kind: input.kind, enabled: input.enabled, silentAllowed: input.silentAllowed, ...(input.sessionId ? { sessionId: input.sessionId } : {}) };
+  const allowedTools = sanitizeAllowedTools(input.allowedTools);
+  const base = {
+    label, prompt, kind: input.kind, enabled: input.enabled, silentAllowed: input.silentAllowed,
+    ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+    ...(allowedTools ? { allowedTools } : {}),
+  };
   switch (input.kind) {
     case "once": {
       let at: Date | undefined;
@@ -357,11 +387,13 @@ export class Scheduler {
     } as Schedule;
     // Keys a kind does not use must not linger from an earlier kind.
     for (const key of ["at", "time", "days", "everyMinutes", "from", "to", "cron"] as const) if (!(key in valid)) delete s[key];
+    if (!("allowedTools" in valid) && "allowedTools" in input) delete s.allowedTools;
     s.nextRun = nextRun(s, new Date(now.getTime() - 1000))?.toISOString();
     if (s.createdBy === "companion") {
       s.enabled = false;
       delete s.nextRun;
       delete s.approvedAt;
+      if (createdBy === "companion") delete s.allowedTools;
       s.reviewId = crypto.randomUUID();
     }
     if (existing) this.schedules[this.schedules.indexOf(existing)] = s;
@@ -417,7 +449,8 @@ export class Scheduler {
       return;
     }
     const same = current && current.enabled && current.kind === spec.kind && current.time === spec.time && current.everyMinutes === spec.everyMinutes &&
-      current.from === spec.from && current.to === spec.to && current.prompt === spec.prompt && current.label === spec.label;
+      current.from === spec.from && current.to === spec.to && current.prompt === spec.prompt && current.label === spec.label &&
+      JSON.stringify(current.allowedTools ?? []) === JSON.stringify(sanitizeAllowedTools(spec.allowedTools) ?? []);
     if (same) return;
     this.upsert({ ...spec, id: current?.id, enabled: true }, "system", kind);
   }

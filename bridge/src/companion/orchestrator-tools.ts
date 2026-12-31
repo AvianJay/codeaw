@@ -24,7 +24,7 @@ const subAgent = z.discriminatedUnion("action", [
     cwd: z.string().max(4096).optional(), ticketId: id.max(40).optional(), prompt: message }).strict(),
   listStatus(z.enum(["running", "completed", "failed", "cancelled"])),
   byId("status").extend({ waitMs: z.number().int().min(0).max(25_000).optional() }),
-  byId("message").extend({ message }), byId("cancel"),
+  byId("message").extend({ message }), byId("steer").extend({ message }), byId("cancel"),
 ]);
 
 export type SpawnSubAgent = Omit<Extract<z.infer<typeof subAgent>, { action: "spawn" }>, "action">;
@@ -32,6 +32,7 @@ export interface OrchestratorHost {
   spawn(input: SpawnSubAgent, ctx: ToolContext): Promise<SubAgentRun>;
   status(run: SubAgentRun, waitMs: number, ctx: ToolContext): Promise<SubAgentRun>;
   message(run: SubAgentRun, message: string, ctx: ToolContext): Promise<SubAgentRun>;
+  steer?(run: SubAgentRun, message: string, ctx: ToolContext): Promise<unknown>;
   cancel(run: SubAgentRun, ctx: ToolContext): Promise<SubAgentRun>;
 }
 
@@ -135,7 +136,7 @@ export const orchestratorTools: BuiltinTool[] = [
         case "resolve": return s.resolveInboxItem(args.id, args.resolution);
       }
     }),
-  workflowTool("subagent_orchestrate", "Spawn an ACP agent for authorized project work or agentId companion for tool-free analysis. Use status with waitMs for completion. Message starts a follow-up turn after completion; cancel stops your own active run.", subAgent,
+  workflowTool("subagent_orchestrate", "Spawn an ACP agent for authorized project work or agentId companion for tool-free analysis. Use status with waitMs for completion. Steer sends a mid-turn correction to a running ACP worker; message starts a follow-up turn after completion; cancel stops your own active run.", subAgent,
     async (args, ctx) => {
       const s = store(ctx);
       if (args.action === "list") return s.listSubAgents(args.status);
@@ -143,6 +144,10 @@ export const orchestratorTools: BuiltinTool[] = [
       if (args.action === "spawn") { const { action, ...fields } = args; return host.spawn(fields, ctx); }
       const run = required(s.getSubAgent(args.id), "Sub-agent run");
       if (args.action === "status") return host.status(run, args.waitMs ?? 0, ctx);
+      if (args.action === "steer") {
+        if (!host.steer) throw new Error("Steering unavailable");
+        return host.steer(run, args.message, ctx);
+      }
       if (args.action === "message") return host.message(run, args.message, ctx);
       return host.cancel(run, ctx);
     }),

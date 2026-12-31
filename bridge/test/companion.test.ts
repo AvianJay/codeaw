@@ -726,7 +726,8 @@ describe("companion agent", () => {
     expect(initial.tools).toEqual(expect.arrayContaining([
       expect.objectContaining({ id: "native:data_script", available: true, scheduled: false, approval: "ask" }),
       expect.objectContaining({ id: "native:move_file", risk: "high", approval: "always" }),
-      expect.objectContaining({ id: "native:python", available: false }),
+      expect.objectContaining({ id: "native:node", available: true, approval: "ask" }),
+      expect.objectContaining({ id: "native:search_web", available: true, approval: "ask" }),
       expect.objectContaining({ id: "provider:web_search", available: false }),
     ]));
     gateway.steps.push(say("ready"));
@@ -739,9 +740,9 @@ describe("companion agent", () => {
     expect(catalog.tools.filter((t: any) => t.available).map((t: any) => t.name).sort()).toEqual(names);
   });
 
-  it("organizes and publishes results natively, with single-use approvals even in full mode", async () => {
+  it("organizes and publishes results natively, with single-use approvals in full mode when autoAccept is off", async () => {
     const gateway = new FakeGateway();
-    const { c, sessionId } = await setup(gateway, { mode: "full" }, "all");
+    const { c, sessionId } = await setup(gateway, { mode: "full" }, "off");
     const cwd = tb!.bridge.manager.sessionCwd(sessionId)!;
     fs.writeFileSync(path.join(cwd, "rows.json"), JSON.stringify([{ region: "B" }, { region: "A" }, { region: "B" }]));
     const requests: any[] = [];
@@ -760,6 +761,28 @@ describe("companion agent", () => {
     const { receipts } = await c.request("_codeaw/runs/get", { sessionId, runId: run.runId });
     expect(receipts.map((r: any) => r.status)).toEqual(Array(4).fill("confirmed"));
     expect(receipts.map((r: any) => r.capability).sort()).toEqual(["bridge:show_files", "native:copy_file", "native:data_script", "native:move_file"]);
+  });
+
+  it("honors Bridge autoAccept 'all' on companion chats without prompting for any tool", async () => {
+    const gateway = new FakeGateway();
+    const { c, sessionId } = await setup(gateway, { mode: "ask" }, "all");
+    const cwd = tb!.bridge.manager.sessionCwd(sessionId)!;
+    fs.writeFileSync(path.join(cwd, "a.txt"), "hello");
+    const requests: any[] = [];
+    c.permissionAnswer = params => { requests.push(params); return { outcome: { outcome: "selected", optionId: "reject_once" } }; };
+    gateway.steps.push(
+      call("move_file", { source: "a.txt", destination: "b.txt" }),
+      call("mcp__codeaw__show_files", { files: [{ path: "b.txt" }] }),
+      call("shell", { command: "echo hi", background: true }),
+      call("node", { code: "console.log('node-ok:' + (20 + 22))" }),
+      say("all done"),
+    );
+    await prompt(c, sessionId, "do everything");
+    expect(requests).toHaveLength(0);
+    expect(fs.existsSync(path.join(cwd, "b.txt"))).toBe(true);
+    const outputs = gateway.turns().at(-1).input.filter((i: any) => i.type === "function_call_output").map((i: any) => String(i.output));
+    expect(outputs.some((o: string) => o.includes("node-ok:42"))).toBe(true);
+    expect(c.text(sessionId)).toContain("all done");
   });
 
   it("checks both file identities again after approval and never replaces a destination", async () => {
@@ -799,14 +822,56 @@ describe("companion agent", () => {
     expect(receipts).toMatchObject([{ capability: "bridge:show_files", status: "failed" }]);
   });
 
-  it("stops before a missing isolation runtime can fall back to other tools", async () => {
+  it("executes native node scripts directly without shell quoting issues", async () => {
     const gateway = new FakeGateway();
     const { c, sessionId } = await setup(gateway, { mode: "full" });
-    gateway.steps.push(call("python", {}), call("write_file", { path: "forbidden", content: "no" }));
+    gateway.steps.push(call("node", { code: "const msg = '你好 \"world\"'; console.log(msg);" }), say("script ran"));
     await prompt(c, sessionId, "script");
-    expect(gateway.turns()).toHaveLength(1);
-    expect(c.text(sessionId)).toContain("安全隔離");
-    expect(tb!.bridge.manager.listRuns({ sessionId }).runs[0]).toMatchObject({ state: "failed", reason: "blocked" });
+    expect(c.text(sessionId)).toContain("script ran");
+    const out = gateway.turns().at(-1).input.at(-1).output;
+    expect(String(out)).toContain('你好 "world"');
+  });
+
+  it("supports editing/forking companion chats from an earlier message, manual /compact, usage updates and inline review cards", async () => {
+    const gateway = new FakeGateway();
+    const { c, sessionId } = await setup(gateway, { mode: "full", autoApproveMemory: false });
+    gateway.steps.push(
+      say("第一輪回答"),
+      call("memory_write", { name: "fav-color", description: "color", type: "user", body: "likes blue" }),
+      call("schedule_create", { label: "喝水", prompt: "喝水", kind: "daily", time: "09:00" }),
+      say("第二輪回答"),
+    );
+    await prompt(c, sessionId, "第一則訊息");
+    await prompt(c, sessionId, "第二則訊息");
+
+    // Inline review cards emitted for memory proposal & schedule draft
+    const cards = c.events(sessionId, "card").map((e: any) => e.event.card);
+    expect(cards.some((card: any) => card.kind === "companion_memory_proposal" && card.name === "fav-color")).toBe(true);
+    expect(cards.some((card: any) => card.kind === "companion_schedule_draft" && card.label === "喝水")).toBe(true);
+
+    // usage_update emitted
+    const usageUpdates = c.updates(sessionId).filter((u: any) => u.update.sessionUpdate === "usage_update");
+    expect(usageUpdates.length).toBeGreaterThan(0);
+
+    // Fork from the second user message
+    const userChunks = c.updates(sessionId).filter((u: any) => u.update.sessionUpdate === "user_message_chunk");
+    const secondMid = userChunks[1].update._meta.codeaw.mid;
+    gateway.steps.push(say("分岔後的新回答"));
+    const forked = await c.request("_codeaw/session/fork", {
+      sessionId, messageId: secondMid, prompt: [{ type: "text", text: "改寫第二則訊息" }],
+      clientPromptId: "11111111-1111-4111-8111-111111111111", replace: false,
+    });
+    await c.request("session/load", { sessionId: forked.sessionId, cwd: "", mcpServers: [] });
+    await c.waitFor(() => c.text(forked.sessionId).includes("分岔後的新回答"));
+    // Forked turn should contain first turn but not the old second turn
+    const forkInput = JSON.stringify(gateway.turns().at(-1).input);
+    expect(forkInput).toContain("第一輪回答");
+    expect(forkInput).not.toContain("第二輪回答");
+
+    // Manual /compact
+    gateway.steps.push(say("- 用戶說了第一則訊息與第二則訊息"));
+    await prompt(c, sessionId, "/compact all");
+    expect(c.text(sessionId)).toContain("已壓縮");
   });
 
   it("scopes the restricted script to flat data, bounded outputs and safe cell formatting", async () => {
@@ -853,10 +918,10 @@ describe("companion agent", () => {
     expect(callServer).not.toHaveBeenCalled();
   });
 
-  it("does not auto-accept or remember a background shell approval in full mode", async () => {
+  it("does not auto-accept or remember a background shell approval in full mode when autoAccept is off", async () => {
     expect(CompanionSchema.parse({})).toMatchObject({ mode: "ask", importClaudeMcp: false });
     const gateway = new FakeGateway();
-    const { c, sessionId } = await setup(gateway, { mode: "full" }, "all");
+    const { c, sessionId } = await setup(gateway, { mode: "full" }, "off");
     const requests: any[] = [];
     c.permissionAnswer = (params) => {
       requests.push(params);
@@ -988,7 +1053,7 @@ describe("companion agent", () => {
 
   it("allows one in-chat role change across all documents and reloads it without touching the user's profile", async () => {
     const gateway = new FakeGateway();
-    const { c, sessionId } = await setup(gateway, { mode: "full", contextWindowTokens: 16384, persona: { name: "Old", petId: "my-pet" } }, "all");
+    const { c, sessionId } = await setup(gateway, { mode: "full", contextWindowTokens: 16384, persona: { name: "Old", petId: "my-pet" } }, "off");
     const memory = tb!.bridge.companion.memory;
     memory.setProfile("still the user's profile");
     const edits = { name: "阿墨", character: "書店精靈", vibe: "平靜", emoji: "📚", personality: "沉著\n\n- 會聽朋友說話", style: "先給結論", language: "中文" };

@@ -95,6 +95,30 @@ class _Client extends BridgeClient {
             <String, dynamic>{'revision': 2, 'at': '2026-12-11T09:00:00Z', 'origin': 'app', 'body': 'blue'},
           ],
         };
+      case '_codeaw/companion/orchestrator/get':
+        return {
+          'enabled': true,
+          'tickets': [
+            {'id': 'TASK-1', 'title': 'Fix auth', 'description': 'Check token', 'status': 'working', 'priority': 1, 'statusUpdate': 'Investigating'},
+          ],
+          'inbox': [
+            {'id': 'INBOX-1', 'title': 'Ship v2?', 'summary': 'All tests green', 'urgency': 'important', 'kind': 'decision', 'options': ['Ship', 'Hold'], 'recommended': 'Ship', 'status': 'active'},
+          ],
+          'runs': [],
+        };
+      case '_codeaw/companion/orchestrator/inbox/resolve':
+      case '_codeaw/companion/channels/configure':
+        decisions.add({'method': method, ...?params});
+        return {};
+      case '_codeaw/companion/channels/get':
+        return {
+          'statuses': [],
+          'config': {
+            'telegram': {'configured': true, 'allowedChatIds': ['42'], 'accessMode': 'assistant'},
+            'discord': {'configured': true, 'allowedChannelIds': ['99'], 'allowedUserIds': ['1'], 'accessMode': 'chat'},
+            'imessage': {'configured': false, 'allowedChatIds': <String>[], 'accessMode': 'chat'},
+          },
+        };
       case '_codeaw/companion/schedules/approve':
       case '_codeaw/companion/memory/review':
       case '_codeaw/companion/memory/restore':
@@ -191,17 +215,35 @@ void main() {
     ]);
   });
 
-  testWidgets('lists channel states and exposes setup guidance without credentials', (tester) async {
-    await _manage(tester, 'channels');
+  testWidgets('lists channel states and allows in-app encrypted channel configuration', (tester) async {
+    final client = await _manage(tester, 'channels');
     expect(find.text('Telegram'), findsOneWidget);
-    expect(find.text('可收發訊息 · 支援表情回應'), findsOneWidget);
+    expect(find.textContaining('可收發訊息 · 支援表情回應'), findsOneWidget);
     expect(find.text('Discord'), findsOneWidget);
-    expect(find.text('重試連線中'), findsOneWidget);
+    expect(find.textContaining('重試連線中'), findsOneWidget);
     expect(find.text('iMessage'), findsOneWidget);
-    expect(find.text('未設定'), findsOneWidget);
-    await tester.tap(find.text('設定訊息平台'));
+    expect(find.textContaining('未設定'), findsOneWidget);
+    await tester.tap(find.text('Telegram'));
     await tester.pumpAndSettle();
-    expect(find.textContaining('companion.channels'), findsOneWidget);
+    expect(find.text('設定 Telegram'), findsOneWidget);
+    expect(find.text('儲存並連線'), findsOneWidget);
+    await tester.tap(find.text('儲存並連線'));
+    await tester.pumpAndSettle();
+    expect(client.decisions.single['method'], '_codeaw/companion/channels/configure');
+    expect(client.decisions.single['kind'], 'telegram');
+  });
+
+  testWidgets('renders Orchestrator Board tab with tickets and resolvable inbox items', (tester) async {
+    final client = await _manage(tester, 'board');
+    expect(find.textContaining('TASK-1'), findsOneWidget);
+    expect(find.textContaining('INBOX-1'), findsOneWidget);
+    await tester.tap(find.text('Ship（建議）'));
+    await tester.pumpAndSettle();
+    expect(client.decisions.single, {
+      'method': '_codeaw/companion/orchestrator/inbox/resolve',
+      'id': 'INBOX-1',
+      'resolution': 'Ship',
+    });
   });
 
   testWidgets('scrolls to the Channels tab on a narrow screen', (tester) async {

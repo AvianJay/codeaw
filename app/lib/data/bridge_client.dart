@@ -516,6 +516,32 @@ class BridgeClient extends ChangeNotifier {
     return null;
   }
 
+  /// Transcribes a user-supplied audio recording through the bridge's companion endpoint.
+  Future<({String text, String model})> transcribeCompanionAudio(
+    Uint8List bytes,
+    String filename, {
+    String? mimeType,
+  }) async {
+    final response = await upload_transport.uploadBytes(
+      httpUri('/api/companion/transcribe', {'filename': filename}),
+      {...authHeaders, 'Content-Type': mimeType ?? 'application/octet-stream'},
+      bytes,
+    );
+    Map<String, dynamic> decoded;
+    try {
+      decoded = (jsonDecode(response.body) as Map).cast<String, dynamic>();
+    } catch (_) {
+      throw Exception('語音轉錄回應格式無效（HTTP ${response.statusCode}）');
+    }
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw Exception(decoded['error']?.toString() ?? '語音轉錄失敗（HTTP ${response.statusCode}）');
+    }
+    return (
+      text: decoded['text'] as String? ?? '',
+      model: decoded['model'] as String? ?? '',
+    );
+  }
+
   /// Authenticated URL for bridge-hosted bytes (blobs, raw files).
   Uri httpUri(String path, [Map<String, String>? query]) => host.httpUri(
     _verified?.wsUrl ?? activeUrl ?? host.urls.first,

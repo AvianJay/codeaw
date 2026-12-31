@@ -10,9 +10,10 @@ import type { LoadedConfig } from "../config.js";
 import { desktopEnvironment } from "../util/environment.js";
 import { termux } from "../util/termux.js";
 import { nativeFiles } from "./native-files.js";
+import { scriptTools } from "./scripts.js";
 import { imageTool } from "./image-tool.js";
 import { personaTool } from "./persona.js";
-import { creativeTools, type ArtContext } from "./skills.js";
+import { artTools, creativeTools, skillTools, type ArtContext } from "./skills.js";
 import { MEMORY_CONFIDENCE, type MemoryStore } from "./memory.js";
 import type { Scheduler, ScheduleInput } from "./scheduler.js";
 import type { OrchestratorStore } from "./orchestrator.js";
@@ -49,8 +50,14 @@ export interface ToolContext {
   updatePersona?(): ToolOutput;
   art?: ArtContext;
   scheduler?: Scheduler;
+  /** Root directory of companion state (used to load user Markdown skills). */
+  skillsRoot?: string;
   /** The companion's home chat, where schedules run by default. */
   homeSessionId?: string;
+  /** Emits an inline review card in the chat when a memory proposal is queued. */
+  onMemoryProposal?(proposal: { id: string; op: "write" | "delete" | "profile"; name: string; description?: string; memoryType?: string; body?: string; when?: string }): void;
+  /** Emits an inline approval card in the chat when a schedule draft is queued. */
+  onScheduleDraft?(draft: { id: string; reviewId: string; label: string; whenText: string; prompt: string; silentAllowed?: boolean }): void;
   /** Reports output while a long tool runs. */
   progress?(text: string): void;
 }
@@ -506,6 +513,63 @@ function htmlToText(html: string): string {
     .replace(/[ \t]+/g, " ").replace(/\n\s*\n+/g, "\n\n").trim();
 }
 
+export function searchWebTool(fetchImpl: typeof fetch = fetch): BuiltinTool {
+  return {
+    name: "search_web",
+    description: "Search the web for current information and return top titles, URLs and snippets. Use fetch_url to inspect a promising result page.",
+    parameters: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "Search query" },
+        limit: { type: "number", description: "Max results (default 6, max 12)" },
+      },
+      required: ["query"],
+    },
+    kind: "search",
+    title: (a) => `Web search: ${String(a?.query ?? "").slice(0, 140)}`,
+    async run(args, ctx) {
+      const query = str(args, "query")!.trim();
+      const limit = Math.min(12, Math.max(1, Math.floor(Number(args?.limit) || 6)));
+      const url = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`;
+      const res = await fetchImpl(url, {
+        signal: AbortSignal.any([ctx.signal, AbortSignal.timeout(20_000)]),
+        headers: {
+          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36",
+          Accept: "text/html,application/xhtml+xml",
+        },
+        redirect: "follow",
+      });
+      if (!res.ok) return { text: `Web search failed (HTTP ${res.status})`, isError: true };
+      const html = (await res.text()).slice(0, 1_000_000);
+      const results: Array<{ title: string; url: string; snippet: string }> = [];
+      const linkRe = /<a[^>]+class="[^"]*result__a[^"]*"[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi;
+      const snippetRe = /<(?:a|div|span)[^>]+class="[^"]*result__snippet[^"]*"[^>]*>([\s\S]*?)<\/(?:a|div|span)>/gi;
+      const snippets: string[] = [];
+      let sm: RegExpExecArray | null;
+      while ((sm = snippetRe.exec(html)) !== null && snippets.length < limit * 2) {
+        snippets.push(htmlToText(sm[1]));
+      }
+      let m: RegExpExecArray | null;
+      let idx = 0;
+      while ((m = linkRe.exec(html)) !== null && results.length < limit) {
+        let href = m[1].replace(/&amp;/g, "&");
+        const uddg = /[?&]uddg=([^&]+)/.exec(href);
+        if (uddg) {
+          try { href = decodeURIComponent(uddg[1]); } catch { /* keep raw */ }
+        }
+        if (!/^https?:\/\//i.test(href)) { idx++; continue; }
+        const title = htmlToText(m[2]);
+        const snippet = snippets[idx++] ?? "";
+        if (title) results.push({ title, url: href, snippet });
+      }
+      if (!results.length) return { text: `No web results found for "${query}".` };
+      return {
+        text: results.map((r, i) => `${i + 1}. ${r.title}\n   ${r.url}${r.snippet ? `\n   ${r.snippet}` : ""}`).join("\n\n"),
+      };
+    },
+  };
+}
+
 export function fetchUrlTool(fetchImpl: typeof fetch = fetch): BuiltinTool {
   return {
     name: "fetch_url",
@@ -575,7 +639,7 @@ const memoryRead: BuiltinTool = {
   async run(args, ctx) {
     const name = str(args, "name")!;
     if (name.startsWith("journal/")) return { text: ctx.memory.journal(name.slice(8)) || "No journal for that day." };
-    const m = ctx.memory.read(name, ctx.scheduled ? "" : ctx.sessionId);
+    const m = ctx.memory.read(name, ctx.scheduled ? "" : ctx.sessionId, true);
     if (!m) return { text: `No memory named ${name}`, isError: true };
     return { text: `${m.entry.name} [${m.entry.type}${m.entry.when ? ` ${m.entry.when}` : ""}] ${m.entry.description}\nupdated ${m.entry.updated}\n\n${m.body}` };
   },
@@ -617,8 +681,12 @@ const memoryWrite: BuiltinTool = {
       ctx.memory.writeDirect({ ...input, source: ctx.sessionId }, { origin: "tool", source: ctx.sessionId, runId: ctx.runId });
       return { text: "Memory saved." };
     }
-    ctx.memory.propose({ op: "write", input }, ctx.sessionId, "tool", ctx.runId);
-    return { text: "Memory suggestion pending user review in the Memory tab." };
+    const proposal = ctx.memory.propose({ op: "write", input }, ctx.sessionId, "tool", ctx.runId);
+    ctx.onMemoryProposal?.({
+      id: proposal.id, op: "write", name: input.name, description: input.description,
+      memoryType: input.type, body: input.body, when: input.when,
+    });
+    return { text: "Memory suggestion pending user review (shown in chat and the Memory tab)." };
   },
 };
 
@@ -629,8 +697,10 @@ const memoryDelete: BuiltinTool = {
   kind: "delete",
   title: (a) => `Forget ${a?.name ?? ""}`,
   async run(args, ctx) {
-    ctx.memory.propose({ op: "delete", name: str(args, "name")! }, ctx.sessionId, "tool", ctx.runId);
-    return { text: "Deletion pending user review in the Memory tab." };
+    const name = str(args, "name")!;
+    const proposal = ctx.memory.propose({ op: "delete", name }, ctx.sessionId, "tool", ctx.runId);
+    ctx.onMemoryProposal?.({ id: proposal.id, op: "delete", name });
+    return { text: "Deletion suggestion shown in chat for review (also in the Memory tab)." };
   },
 };
 
@@ -641,8 +711,10 @@ const profileUpdate: BuiltinTool = {
   kind: "edit",
   title: () => "Update profile",
   async run(args, ctx) {
-    ctx.memory.propose({ op: "profile", text: str(args, "text")! }, ctx.sessionId, "tool", ctx.runId);
-    return { text: "Profile suggestion pending user review in the Memory tab." };
+    const text = str(args, "text")!;
+    const proposal = ctx.memory.propose({ op: "profile", text }, ctx.sessionId, "tool", ctx.runId);
+    ctx.onMemoryProposal?.({ id: proposal.id, op: "profile", name: "核心檔案", body: text });
+    return { text: "Profile suggestion shown in chat for review (also in the Memory tab)." };
   },
 };
 
@@ -684,7 +756,12 @@ const scheduleCreate: BuiltinTool = {
     if (!ctx.scheduler) return { text: "Schedules are not available", isError: true };
     const input: ScheduleInput = { ...args, silentAllowed: args.silent === true, sessionId: ctx.homeSessionId && ctx.sessionId === ctx.homeSessionId ? undefined : ctx.sessionId };
     const s = ctx.scheduler.upsert(input, "companion");
-    return { text: `Draft only. The user must approve it in the Schedules tab. ${describeSchedule(s)}` };
+    if (s.reviewId) {
+      const whenText = s.kind === "once" ? `一次 ${s.at}` : s.kind === "daily" ? `每天 ${s.time}` : s.kind === "weekly" ? `每週 ${s.days?.join(",")} ${s.time}` :
+        s.kind === "interval" ? `每 ${s.everyMinutes} 分鐘` : `cron ${s.cron}`;
+      ctx.onScheduleDraft?.({ id: s.id, reviewId: s.reviewId, label: s.label, whenText, prompt: s.prompt, silentAllowed: s.silentAllowed });
+    }
+    return { text: `Draft created and shown in chat for approval (also in the Schedules tab). ${describeSchedule(s)}` };
   },
 };
 
@@ -736,10 +813,37 @@ export function localNow(d = new Date()): string {
   return `${local}${sign}${hh}:${mm} (${weekday}, ${zone})`;
 }
 
-export function builtinTools(fetchImpl: typeof fetch = fetch, orchestratorMode = false, channelMode = false): BuiltinTool[] {
-  return [shell, shellStatus, shellKill, readFile, writeFile, editFile, ...nativeFiles, listDir, searchFiles, imageTool, fetchUrlTool(fetchImpl),
-    memorySearch, memoryRead, memoryWrite, memoryDelete, profileUpdate, personaTool, scheduleCreate, scheduleList, scheduleCancel, now, ...creativeTools,
-    ...(orchestratorMode ? orchestratorTools : []), ...(channelMode ? [channelSendTool] : [])];
+export interface ToolGroupOptions {
+  scripts?: boolean;
+  creative?: boolean;
+  web?: boolean;
+  orchestrator?: boolean;
+}
+
+export function builtinTools(
+  fetchImpl: typeof fetch = fetch,
+  orchestratorMode = false,
+  channelMode = false,
+  groups: ToolGroupOptions = {},
+): BuiltinTool[] {
+  const scriptsOn = groups.scripts !== false;
+  const creativeOn = groups.creative !== false;
+  const webOn = groups.web !== false;
+  const orchOn = orchestratorMode && groups.orchestrator !== false;
+  return [
+    shell, shellStatus, shellKill,
+    ...(scriptsOn ? scriptTools() : []),
+    readFile, writeFile, editFile,
+    ...(scriptsOn ? nativeFiles : nativeFiles.filter(t => t.name !== "data_script")),
+    listDir, searchFiles, imageTool,
+    ...(webOn ? [searchWebTool(fetchImpl), fetchUrlTool(fetchImpl)] : []),
+    memorySearch, memoryRead, memoryWrite, memoryDelete, profileUpdate, personaTool,
+    scheduleCreate, scheduleList, scheduleCancel, now,
+    ...skillTools,
+    ...(creativeOn ? artTools : []),
+    ...(orchOn ? orchestratorTools : []),
+    ...(channelMode ? [channelSendTool] : []),
+  ];
 }
 
 /** Stops every background shell job (bridge shutdown). */

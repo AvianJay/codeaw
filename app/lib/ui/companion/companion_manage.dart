@@ -15,6 +15,7 @@ import 'portrait_editor.dart';
 import 'persona_files.dart';
 import 'tool_catalog.dart';
 import 'tasks_tab.dart';
+import 'board_tab.dart';
 import '../usage/run_activity.dart';
 
 /// Memory, schedules, activity and settings of the companion.
@@ -24,7 +25,7 @@ class CompanionManagePage extends StatelessWidget {
   final String? task;
   final String? tab;
 
-  static const _tabs = ['memory', 'schedules', 'tasks', 'activity', 'tools', 'settings', 'channels'];
+  static const _tabs = ['board', 'memory', 'schedules', 'tasks', 'activity', 'tools', 'settings', 'channels'];
 
   @override
   Widget build(BuildContext context) {
@@ -32,11 +33,12 @@ class CompanionManagePage extends StatelessWidget {
     if (api == null) return const Scaffold(body: Center(child: Text('尚未連線到電腦')));
     return DefaultTabController(
       length: _tabs.length,
-      initialIndex: _tabs.indexOf(tab ?? 'memory').clamp(0, _tabs.length - 1),
+      initialIndex: _tabs.indexOf(tab ?? 'board').clamp(0, _tabs.length - 1),
       child: Scaffold(
         appBar: AppBar(
           title: const Text('夥伴'),
           bottom: const TabBar(isScrollable: true, tabAlignment: TabAlignment.start, tabs: [
+            Tab(text: '看板'),
             Tab(text: '記憶'),
             Tab(text: '排程'),
             Tab(text: '任務'),
@@ -47,6 +49,7 @@ class CompanionManagePage extends StatelessWidget {
           ]),
         ),
         body: TabBarView(children: [
+          OrchestratorBoardTab(api: api),
           _MemoryTab(api: api),
           _SchedulesTab(api: api),
           TasksTab(api: api, taskId: task),
@@ -69,10 +72,162 @@ class _ChannelsTab extends StatefulWidget {
 }
 
 class _ChannelsTabState extends State<_ChannelsTab> {
+  Future<Map<String, dynamic>>? _details;
+  bool _saving = false;
+
   @override
   void initState() {
     super.initState();
+    _reload();
+  }
+
+  void _reload() {
     unawaited(widget.api.refresh());
+    setState(() {
+      _details = widget.api.channelSettings().catchError((_) => <String, dynamic>{});
+    });
+  }
+
+  Future<void> _edit(String kind, String name, Map<String, dynamic> current) async {
+    final tokenCtrl = TextEditingController();
+    final idsCtrl = TextEditingController(
+      text: ((current[kind == 'discord' ? 'allowedChannelIds' : 'allowedChatIds'] as List?) ?? const []).join(', '),
+    );
+    final usersCtrl = TextEditingController(
+      text: ((current['allowedUserIds'] as List?) ?? const []).join(', '),
+    );
+    final baseUrlCtrl = TextEditingController(text: current['baseUrl'] as String? ?? '');
+    String imessageMode = current['mode'] as String? ?? 'bluebubbles';
+    String accessMode = current['accessMode'] as String? ?? 'chat';
+    final configured = current['configured'] == true;
+
+    final result = await showDialog<({String action, Map<String, dynamic>? config})>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setLocal) => AlertDialog(
+          title: Text('設定 $name'),
+          content: SingleChildScrollView(
+            child: SizedBox(
+              width: 420,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  if (kind == 'imessage') ...[
+                    DropdownButtonFormField<String>(
+                      initialValue: imessageMode,
+                      decoration: const InputDecoration(labelText: '連線方式'),
+                      items: const [
+                        DropdownMenuItem(value: 'bluebubbles', child: Text('BlueBubbles（雙向收發）')),
+                        DropdownMenuItem(value: 'macos', child: Text('macOS 原生訊息（僅傳送）')),
+                      ],
+                      onChanged: (v) => setLocal(() => imessageMode = v ?? 'bluebubbles'),
+                    ),
+                    const SizedBox(height: 8),
+                    if (imessageMode == 'bluebubbles') ...[
+                      TextField(
+                        controller: baseUrlCtrl,
+                        decoration: const InputDecoration(labelText: 'BlueBubbles 網址', hintText: 'http://127.0.0.1:1234'),
+                      ),
+                      const SizedBox(height: 8),
+                      TextField(
+                        controller: tokenCtrl,
+                        obscureText: true,
+                        decoration: InputDecoration(
+                          labelText: '密碼',
+                          hintText: configured ? '留空沿用已保存的加密密碼' : '輸入 BlueBubbles 密碼',
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                    ],
+                  ] else ...[
+                    TextField(
+                      controller: tokenCtrl,
+                      obscureText: true,
+                      decoration: InputDecoration(
+                        labelText: 'Bot Token',
+                        hintText: configured ? '留空沿用已保存的加密 Token' : '貼上 Bot Token（加密存於電腦）',
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                  ],
+                  TextField(
+                    controller: idsCtrl,
+                    decoration: InputDecoration(
+                      labelText: kind == 'discord' ? '允許的 Channel IDs（逗號分隔）' : '允許的 Chat IDs（逗號分隔）',
+                      hintText: kind == 'telegram' ? '例如 123456789' : kind == 'discord' ? '例如 111222333444' : '例如 iMessage;-;+8869...',
+                    ),
+                  ),
+                  if (kind == 'discord') ...[
+                    const SizedBox(height: 8),
+                    TextField(
+                      controller: usersCtrl,
+                      decoration: const InputDecoration(labelText: '允許的 User IDs（逗號分隔，設了才收訊息）'),
+                    ),
+                  ],
+                  const SizedBox(height: 12),
+                  DropdownButtonFormField<String>(
+                    initialValue: accessMode,
+                    decoration: const InputDecoration(labelText: '權限模式'),
+                    items: const [
+                      DropdownMenuItem(value: 'chat', child: Text('純聊天（隔離無工具與私有記憶）')),
+                      DropdownMenuItem(value: 'assistant', child: Text('唯讀助理（帶角色／記憶／查進度／/run 任務）')),
+                    ],
+                    onChanged: (v) => setLocal(() => accessMode = v ?? 'chat'),
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    '憑證只會加密保存在電腦的私人憑證目錄，儲存後即時重連，不需手動改 YAML 或重啟 bridge。',
+                    style: Theme.of(ctx).textTheme.bodySmall,
+                  ),
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            if (configured)
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, (action: 'clear', config: null)),
+                child: const Text('移除設定'),
+              ),
+            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('取消')),
+            FilledButton(
+              onPressed: () {
+                List<String> split(String s) => s.split(RegExp(r'[\s,]+')).map((e) => e.trim()).where((e) => e.isNotEmpty).toList();
+                final cfg = <String, dynamic>{'accessMode': accessMode};
+                if (kind == 'telegram') {
+                  if (tokenCtrl.text.trim().isNotEmpty) cfg['token'] = tokenCtrl.text.trim();
+                  cfg['allowedChatIds'] = split(idsCtrl.text);
+                } else if (kind == 'discord') {
+                  if (tokenCtrl.text.trim().isNotEmpty) cfg['token'] = tokenCtrl.text.trim();
+                  cfg['allowedChannelIds'] = split(idsCtrl.text);
+                  cfg['allowedUserIds'] = split(usersCtrl.text);
+                } else {
+                  cfg['mode'] = imessageMode;
+                  cfg['allowedChatIds'] = split(idsCtrl.text);
+                  if (imessageMode == 'bluebubbles') {
+                    if (baseUrlCtrl.text.trim().isNotEmpty) cfg['baseUrl'] = baseUrlCtrl.text.trim();
+                    if (tokenCtrl.text.trim().isNotEmpty) cfg['password'] = tokenCtrl.text.trim();
+                  }
+                }
+                Navigator.pop(ctx, (action: 'save', config: cfg));
+              },
+              child: const Text('儲存並連線'),
+            ),
+          ],
+        ),
+      ),
+    );
+    for (final c in [tokenCtrl, idsCtrl, usersCtrl, baseUrlCtrl]) {
+      c.dispose();
+    }
+    if (!mounted || result == null) return;
+    setState(() => _saving = true);
+    await _guard(context, () => widget.api.configureChannel(kind, result.action == 'clear' ? null : result.config));
+    if (mounted) {
+      setState(() => _saving = false);
+      _reload();
+    }
   }
 
   @override
@@ -82,45 +237,57 @@ class _ChannelsTabState extends State<_ChannelsTab> {
       final api = widget.api;
       final info = api.info;
       final channels = {for (final channel in info?.channels ?? const <CompanionChannel>[]) channel.kind: channel};
-      return ListView(
-        padding: const EdgeInsets.symmetric(vertical: 8),
-        children: [
-          if (api.loading) const LinearProgressIndicator(),
-          if (api.error != null)
-            ListTile(title: const Text('無法更新訊息平台狀態'), subtitle: Text(errorText('${api.error}'))),
-          if (info != null && !info.supportsChannels)
-            const ListTile(title: Text('這個 bridge 版本尚未提供訊息平台狀態。')),
-          for (final (kind, name) in const [('telegram', 'Telegram'), ('discord', 'Discord'), ('imessage', 'iMessage')])
-            ListTile(
-              title: Text(name),
-              subtitle: Text(switch (channels[kind]) {
-                (state: 'ready', :final inbound, :final reactions, kind: _) =>
-                  [inbound ? '可收發訊息' : '只能傳送訊息', if (reactions) '支援表情回應'].join(' · '),
-                (state: 'connecting', inbound: _, reactions: _, kind: _) => '連線中',
-                (state: 'retrying', inbound: _, reactions: _, kind: _) => '重試連線中',
-                (state: 'stopped', inbound: _, reactions: _, kind: _) => '已停止',
-                (state: 'unavailable', inbound: _, reactions: _, kind: _) => '無法使用',
-                null when info?.supportsChannels == true => '未設定',
-                _ => '狀態未知',
-              }),
-            ),
-          const ExpansionTile(
-            title: Text('設定訊息平台'),
-            childrenPadding: EdgeInsets.fromLTRB(16, 0, 16, 16),
-            expandedCrossAxisAlignment: CrossAxisAlignment.start,
+      return FutureBuilder<Map<String, dynamic>>(
+        future: _details,
+        builder: (context, snap) {
+          final cfg = (snap.data?['config'] as Map?)?.cast<String, dynamic>() ?? const {};
+          return ListView(
+            padding: const EdgeInsets.symmetric(vertical: 8),
             children: [
-              Text('在電腦的 bridge config.yaml 編輯 companion.channels，設定後重啟 bridge。憑證不會顯示在此。'),
-              SizedBox(height: 8),
-              Text('Telegram：telegram.token、allowedChatIds。\nDiscord：discord.token、allowedChannelIds、allowedUserIds。\niMessage：imessage.mode 設為 bluebubbles（baseUrl、password）或 macos（只能傳送），並設定 allowedChatIds。'),
+              if (api.loading || _saving) const LinearProgressIndicator(),
+              if (api.error != null)
+                ListTile(title: const Text('無法更新訊息平台狀態'), subtitle: Text(errorText('${api.error}'))),
+              if (info != null && !info.supportsChannels)
+                const ListTile(title: Text('這個 bridge 版本尚未提供訊息平台狀態。')),
+              for (final (kind, name) in const [('telegram', 'Telegram'), ('discord', 'Discord'), ('imessage', 'iMessage')]) ...[
+                Builder(builder: (_) {
+                  final itemCfg = (cfg[kind] as Map?)?.cast<String, dynamic>() ?? const {};
+                  final access = itemCfg['accessMode'] == 'assistant' ? '唯讀助理模式' : '純聊天模式';
+                  final statusText = switch (channels[kind]) {
+                    (state: 'ready', :final inbound, :final reactions, kind: _) =>
+                      [inbound ? '可收發訊息' : '只能傳送訊息', if (reactions) '支援表情回應', access].join(' · '),
+                    (state: 'connecting', inbound: _, reactions: _, kind: _) => '連線中 · $access',
+                    (state: 'retrying', inbound: _, reactions: _, kind: _) => '重試連線中 · $access',
+                    (state: 'stopped', inbound: _, reactions: _, kind: _) => '已停止',
+                    (state: 'unavailable', inbound: _, reactions: _, kind: _) => '無法使用',
+                    null when info?.supportsChannels == true => '未設定（點此設定）',
+                    _ => '狀態未知',
+                  };
+                  return ListTile(
+                    title: Text(name),
+                    subtitle: Text(statusText),
+                    trailing: const Icon(Icons.tune_rounded),
+                    enabled: !_saving,
+                    onTap: () => _edit(kind, name, itemCfg),
+                  );
+                }),
+              ],
+              const Padding(
+                padding: EdgeInsets.fromLTRB(16, 12, 16, 8),
+                child: Text(
+                  '小提示：啟用「唯讀助理模式」後，可在 Telegram／Discord／iMessage 直接查詢記憶、排程、工單與 CPA 額度，並用 /tasks 與 /run <任務名稱> 安全觸發已核准的任務。',
+                  style: TextStyle(fontSize: 12.5),
+                ),
+              ),
+              ListTile(
+                leading: const Icon(Icons.refresh),
+                title: const Text('重新整理'),
+                enabled: !api.loading && !_saving,
+                onTap: _reload,
+              ),
             ],
-          ),
-          ListTile(
-            leading: const Icon(Icons.refresh),
-            title: const Text('重新整理'),
-            enabled: !api.loading,
-            onTap: api.refresh,
-          ),
-        ],
+          );
+        },
       );
     },
   );
@@ -659,6 +826,17 @@ class _ScheduleDialog extends StatefulWidget {
   State<_ScheduleDialog> createState() => _ScheduleDialogState();
 }
 
+const _safeWakeupTools = <String, String>{
+  'mcp__codeaw__get_cpa_quota': 'CPA 額度',
+  'mcp__codeaw__list_conversations': '對話清單',
+  'mcp__codeaw__follow_conversation': '讀取對話',
+  'git_pr_workflow': 'Git/PR 唯讀',
+  'board_ticket': '工單唯讀',
+  'read_file': '讀取檔案',
+  'search_web': '網頁搜尋',
+  'fetch_url': '抓取網頁',
+};
+
 class _ScheduleDialogState extends State<_ScheduleDialog> {
   late final _label = TextEditingController(text: widget.schedule?.label ?? '');
   late final _prompt = TextEditingController(text: widget.schedule?.prompt ?? '');
@@ -668,6 +846,7 @@ class _ScheduleDialogState extends State<_ScheduleDialog> {
   late DateTime _at = DateTime.tryParse(widget.schedule?.json['at'] as String? ?? '')?.toLocal() ?? DateTime.now().add(const Duration(hours: 1));
   late final Set<int> _days = {...((widget.schedule?.json['days'] as List?) ?? const [1, 2, 3, 4, 5]).map((d) => (d as num).toInt())};
   late final _every = TextEditingController(text: '${widget.schedule?.json['everyMinutes'] ?? 60}');
+  late final Set<String> _allowedTools = {...(widget.schedule?.allowedTools ?? const <String>[])};
 
   static TimeOfDay? _parseTime(String? v) {
     final m = RegExp(r'^(\d\d):(\d\d)$').firstMatch(v ?? '');
@@ -716,20 +895,20 @@ class _ScheduleDialogState extends State<_ScheduleDialog> {
           const SizedBox(height: 8),
           TextField(controller: _prompt, minLines: 2, maxLines: 5, decoration: const InputDecoration(labelText: '到時候要夥伴做什麼', hintText: '提醒我喝水，順便問我今天進度')),
           const SizedBox(height: 12),
-          if (_kind == 'cron')
-            TextField(controller: _cron, decoration: const InputDecoration(labelText: 'Cron（分、時、日、月、星期）'))
-          else
-            SegmentedButton<String>(
-              segments: const [
-                ButtonSegment(value: 'once', label: Text('一次')),
-                ButtonSegment(value: 'daily', label: Text('每天')),
-                ButtonSegment(value: 'weekly', label: Text('每週')),
-                ButtonSegment(value: 'interval', label: Text('間隔')),
-              ],
-              selected: {_kind},
-              onSelectionChanged: (v) => setState(() => _kind = v.first),
-            ),
+          SegmentedButton<String>(
+            segments: const [
+              ButtonSegment(value: 'once', label: Text('一次')),
+              ButtonSegment(value: 'daily', label: Text('每天')),
+              ButtonSegment(value: 'weekly', label: Text('每週')),
+              ButtonSegment(value: 'interval', label: Text('間隔')),
+              ButtonSegment(value: 'cron', label: Text('Cron')),
+            ],
+            selected: {_kind},
+            onSelectionChanged: (v) => setState(() => _kind = v.first),
+          ),
           const SizedBox(height: 8),
+          if (_kind == 'cron')
+            TextField(controller: _cron, decoration: const InputDecoration(labelText: 'Cron（分 時 日 月 星期）', hintText: '30 8 * * 1-5')),
           if (_kind == 'once')
             ListTile(contentPadding: EdgeInsets.zero, leading: const Icon(Icons.event_rounded), title: Text('${_at.month}/${_at.day} ${_at.hour.toString().padLeft(2, '0')}:${_at.minute.toString().padLeft(2, '0')}'), onTap: _pickDateTime),
           if (_kind == 'daily' || _kind == 'weekly')
@@ -740,6 +919,21 @@ class _ScheduleDialogState extends State<_ScheduleDialog> {
                 FilterChip(label: Text(days[i]), selected: _days.contains(i), onSelected: (v) => setState(() => v ? _days.add(i) : _days.remove(i))),
             ]),
           if (_kind == 'interval') TextField(controller: _every, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: '每幾分鐘（至少 5）')),
+          const SizedBox(height: 12),
+          Text('喚醒時允許的唯讀工具', style: Theme.of(context).textTheme.labelMedium),
+          const SizedBox(height: 6),
+          Wrap(
+            spacing: 6,
+            runSpacing: 4,
+            children: [
+              for (final e in _safeWakeupTools.entries)
+                FilterChip(
+                  label: Text(e.value, style: const TextStyle(fontSize: 12)),
+                  selected: _allowedTools.contains(e.key),
+                  onSelected: (v) => setState(() => v ? _allowedTools.add(e.key) : _allowedTools.remove(e.key)),
+                ),
+            ],
+          ),
         ]),
       ),
       actions: [
@@ -762,6 +956,7 @@ class _ScheduleDialogState extends State<_ScheduleDialog> {
                 'from': ?widget.schedule?.json['from'],
                 'to': ?widget.schedule?.json['to'],
               },
+              'allowedTools': _allowedTools.toList(),
             });
           },
           child: const Text('儲存'),
@@ -857,6 +1052,7 @@ class _CompanionSettingsFormState extends State<CompanionSettingsForm> {
   bool _fast = false;
   bool _orchestratorMode = false;
   bool _autoApproveMemory = false;
+  Map<String, bool> _toolGroups = {'scripts': true, 'creative': true, 'web': true, 'orchestrator': true};
   String? _personaPreset;
   String _mode = 'ask';
   String? _pet;
@@ -896,6 +1092,7 @@ class _CompanionSettingsFormState extends State<CompanionSettingsForm> {
     _fast = info.fast;
     _orchestratorMode = info.orchestratorMode;
     _autoApproveMemory = info.autoApproveMemory;
+    _toolGroups = Map<String, bool>.from(info.toolGroups);
     _personaPreset = info.personaPreset;
     _mode = info.mode;
     _savedPet = info.petId;
@@ -977,6 +1174,7 @@ class _CompanionSettingsFormState extends State<CompanionSettingsForm> {
             'autoApproveMemory': _autoApproveMemory,
             if (_personaPreset != _personaBase?.personaPreset) 'personaPreset': _personaPreset,
           },
+          if (_personaBase?.supportsToolGroups == true) 'toolGroups': _toolGroups,
           'mode': _mode,
           'briefing': {'enabled': _briefing, 'time': _briefingTime},
           'checkins': {'enabled': _checkins, 'everyHours': _every.round()},
@@ -995,6 +1193,7 @@ class _CompanionSettingsFormState extends State<CompanionSettingsForm> {
         _personaBase = ok;
         _orchestratorMode = ok.orchestratorMode;
         _autoApproveMemory = ok.autoApproveMemory;
+        _toolGroups = Map<String, bool>.from(ok.toolGroups);
         _personaPreset = ok.personaPreset;
       });
       ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('已儲存')));
@@ -1029,6 +1228,30 @@ class _CompanionSettingsFormState extends State<CompanionSettingsForm> {
             subtitle: const Text('允許符合條件的對話直接儲存記憶；其他變更仍需審核。'),
             value: _autoApproveMemory,
             onChanged: _saving ? null : (v) => setState(() => _autoApproveMemory = v),
+          ),
+        ],
+        if (_personaBase?.supportsToolGroups == true) ...[
+          section('工具模組（關閉不用的可節省 Context）'),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('腳本與資料工具'),
+            subtitle: const Text('python、node、data_script'),
+            value: _toolGroups['scripts'] != false,
+            onChanged: _saving ? null : (v) => setState(() => _toolGroups['scripts'] = v),
+          ),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('頭像與動作工具'),
+            subtitle: const Text('即時姿勢、動作播放、頭像與動畫草稿'),
+            value: _toolGroups['creative'] != false,
+            onChanged: _saving ? null : (v) => setState(() => _toolGroups['creative'] = v),
+          ),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('網頁搜尋與抓取'),
+            subtitle: const Text('search_web、fetch_url'),
+            value: _toolGroups['web'] != false,
+            onChanged: _saving ? null : (v) => setState(() => _toolGroups['web'] = v),
           ),
         ],
         section('角色'),

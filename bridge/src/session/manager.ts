@@ -1,4 +1,4 @@
-import type { Task, Attempt } from "../companion/tasks.js";
+import type { Task, Attempt, BridgeEvent } from "../companion/tasks.js";
 import { digest } from "../runtime/controls.js";
 import { TurnControl } from "./turn-control.js";
 import { ClientRegistry } from "./clients.js";
@@ -322,6 +322,8 @@ export class SessionManager implements AgentHandlers, McpHost {
   }
   /** Checks folders agents name in conversation tools against the devices' workspace rules; unset refuses them. */
   pathGuard?: Pick<PathGuard, "directory">;
+  /** Optional listener for Bridge lifecycle events (used by Companion event-triggered tasks). */
+  onBridgeEvent?: (event: BridgeEvent) => void;
   /** How long a device has to confirm a notice before the bridge pushes instead. */
   notifyAckMs = 5000;
   private readonly autoAccept: AutoAcceptStore;
@@ -479,6 +481,7 @@ export class SessionManager implements AgentHandlers, McpHost {
   private async recoverProvider(provider: string): Promise<void> {
     if (this.shuttingDown) return;
     this.quotaAvailable.add(provider);
+    this.onBridgeEvent?.({ kind: "quota_recovered", sessionId: "", agentId: provider, title: `CPA ${provider} quota recovered` });
     const metas = new Map<string, SessionMeta>();
     for (const meta of this.store.listMetas()) metas.set(meta.id, meta);
     for (const session of this.sessions.values()) metas.set(session.id, session.meta);
@@ -562,7 +565,7 @@ export class SessionManager implements AgentHandlers, McpHost {
     }
   }
 
-  startTask(sessionId: string, task: Task, attempt: Attempt, valid: () => boolean, silent: boolean) {
+  startTask(sessionId: string, task: Task, attempt: Attempt, valid: () => boolean, silent: boolean, promptOverride?: string) {
     if (this.shuttingDown || !valid()) throw new Error("Task paused");
     const s = this.requireLoaded(sessionId);
     const check = () => {
@@ -577,9 +580,10 @@ export class SessionManager implements AgentHandlers, McpHost {
     const runId = this.recorded(this.runs.create(s.meta, promptId, "scheduled", {
       taskId: task.id, occurrenceId: attempt.id, originRunId: attempt.originRunId,
     }, highEffort(s.meta)));
+    const effectivePrompt = promptOverride ?? task.prompt;
     const label = `⏰ ${task.label}`;
-    const blocks: acp.ContentBlock[] = [{ type: "text", text: task.worker ? task.prompt : label }];
-    const wakeup = task.worker ? undefined : { label: task.label, prompt: task.prompt };
+    const blocks: acp.ContentBlock[] = [{ type: "text", text: task.worker ? effectivePrompt : label }];
+    const wakeup = task.worker ? undefined : { label: task.label, prompt: effectivePrompt, ...(task.allowedTools?.length ? { allowedTools: task.allowedTools } : {}) };
     this.logUserMessage(s, blocks, promptId, { taskId: task.id, ...(wakeup && { wakeup: { label: task.label } }) });
     this.receipt(s, promptId, "received");
     const done = this.runTurn(s, runId, promptId, blocks, undefined, wakeup ? { wakeup } : undefined, undefined, { valid: check, silent })
@@ -783,8 +787,9 @@ export class SessionManager implements AgentHandlers, McpHost {
     if (mode === "off" || s.pending.size === 0) return;
     for (const pr of [...s.pending.values()]) {
       if (pr.settled || pr.kind !== "permission") continue;
+      const bridgeEligible = pr.reviewable || (s.meta.agentId === "companion" && codeawMeta(pr.params).async !== true);
       const optionId = pr.interaction ? this.autoConfirmMcp(s, pr.interaction)
-        : pr.reviewable ? autoAcceptOption(mode, pr.params as acp.RequestPermissionRequest, pr.reported)?.optionId : undefined;
+        : bridgeEligible ? autoAcceptOption(mode, pr.params as acp.RequestPermissionRequest, pr.reported)?.optionId : undefined;
       if (optionId) {
         this.permissions.settle(s, pr, { outcome: { outcome: "selected", optionId } }, undefined, "Bridge 自動接受");
       }
@@ -1821,8 +1826,11 @@ export class SessionManager implements AgentHandlers, McpHost {
 
   // Use the bridge's own interaction type, never a provider-supplied title or metadata.
   private autoConfirmMcp(s: BridgeSession, interaction: PendingRequest["interaction"]): string | undefined {
-    return (interaction === "folder" || interaction === "setting") && s.meta.agentId !== "companion" &&
-      this.effectiveAutoAccept(s) === "all" ? "confirm" : undefined;
+    if (this.effectiveAutoAccept(s) !== "all") return undefined;
+    if (s.meta.agentId === "companion") {
+      return interaction && interaction !== "question" ? "confirm" : undefined;
+    }
+    return (interaction === "folder" || interaction === "setting") ? "confirm" : undefined;
   }
 
   private async confirmMcpAction(s: BridgeSession, action: McpConfirmation, title: string, details?: string): Promise<void> {
@@ -2310,8 +2318,9 @@ export class SessionManager implements AgentHandlers, McpHost {
       kind: params.toolCall.kind ?? reported?.kind, locations: params.toolCall.locations ?? reported?.locations });
     const toolTitle = toolCall.title ?? undefined;
     const reviewable = !companion && codeawMeta(params).async !== true;
+    const bridgeAutoEligible = codeawMeta(params).async !== true;
     const delegatedAuto = reviewable && s.turn?.delegation?.permissions === "auto_approve" ? allowOnce : undefined;
-    const bridgeAuto = !delegatedAuto && reviewable ? autoAcceptOption(this.effectiveAutoAccept(s), params, reported) : undefined;
+    const bridgeAuto = !delegatedAuto && bridgeAutoEligible ? autoAcceptOption(this.effectiveAutoAccept(s), params, reported) : undefined;
     const auto = delegatedAuto ?? bridgeAuto;
     const autoBy = delegatedAuto ? "本回合自動批准" : bridgeAuto ? "Bridge 自動接受" : undefined;
     return this.permissions.open(s, {
@@ -3431,6 +3440,9 @@ export class SessionManager implements AgentHandlers, McpHost {
         this.emitState(s, result.stopReason, completedTurn, muted);
         if (!muted && !s.idleTimer) this.push(s, "turn_end", undefined, () => !s.turn);
         resolveDone(result);
+        if (s.meta.agentId !== "companion" && state === "completed") {
+          this.onBridgeEvent?.({ kind: "acp_turn_completed", sessionId: s.id, agentId: s.meta.agentId, runId, title: s.meta.title });
+        }
       } else {
         this.receipt(s, promptId, "failed");
         const e = toRequestError(error);
@@ -3446,6 +3458,9 @@ export class SessionManager implements AgentHandlers, McpHost {
         this.emitState(s, "error", completedTurn);
         this.push(s, "error", message, () => true);
         rejectDone(e);
+        if (s.meta.agentId !== "companion") {
+          this.onBridgeEvent?.({ kind: "acp_turn_failed", sessionId: s.id, agentId: s.meta.agentId, runId, title: s.meta.title, error: message.slice(0, 400) });
+        }
       }
       if (delegation) {
         const run = this.runs.get(runId);
