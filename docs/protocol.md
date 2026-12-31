@@ -715,33 +715,36 @@ run proves exactly-once external execution.
 ### Admission and quota
 
 A root shares its counters and any wall deadline with its local children.
-Interactive prompts (including Companion) and their local delegates have no
-run timer, even when `runtime.minutes` is configured. Stopping the root
-explicitly still cancels its local children. Background and scheduled work,
-including their children, and incoming peer delegations remain time-limited.
-The same SQLite transaction creates a child, checks worker slots and reserves
-its first model call. Rejections are not queued. Unknown effort costs a high
-slot. Delegation depth is one; all worker slots are bridge-wide. A legacy idle
-source uses a shared per-source/day bucket without a run timer.
-`follow_conversation` can wait up to 25 seconds for a child to finish or
-request input, without a scheduled poll.
+Interactive prompts (including Companion) and their local delegates record usage
+without model, tool, child, worker concurrency or wall-clock ceilings, even when
+`runtime.*` limits are configured. Stopping the root explicitly still cancels
+its local children. Background and scheduled work, including their children, and
+incoming peer delegations remain bounded by concurrency, call, child and time
+limits. For bounded runs, the same SQLite transaction creates a child, checks
+worker slots and reserves its first model call. Rejections are not queued.
+Unknown effort costs a high slot. Delegation depth is one; worker slots for
+bounded runs are bridge-wide. A legacy idle source uses a shared per-source/day
+counter bucket without ceilings or a run timer. `follow_conversation` can wait
+up to 25 seconds for a child to finish or request input, without a scheduled poll.
 
-Optional `runtime` keys in `config.yaml` (omit for defaults):
+Optional `runtime` keys in `config.yaml` (omit for defaults; govern background,
+scheduled and incoming peer work):
 
 | Key | Default |
 | --- | --- |
-| `workers`, `highWorkers`, `children` | 2 concurrent, 1 high concurrently, 3 cumulative per interactive root |
+| `workers`, `highWorkers`, `children` | 2 concurrent, 1 high concurrently, 3 cumulative per incoming peer root |
 | `allowBackgroundDelegation` | false; if enabled, at most one non-high child per background/scheduled root |
-| `modelCalls` | 30 interactive, 15 background, 8 scheduled |
+| `modelCalls` | 30 incoming peer, 15 background, 8 scheduled |
 | `minutes` | 30 background or incoming peer, 10 scheduled, starting at dispatch; a peer grant may be shorter |
 | `dailyBackgroundCalls` | 100 background/scheduled model calls per bridge-local calendar day |
 
 Budget views include `models`, `tools`, `children`, `tokens`, `deadline`,
 `limits` and `usage` (`reported`, `partial` or `unknown`). `deadline: 0`
-means no clock is armed; untimed runs omit `limits.minutes`. `tools` is
-a usage count, never a ceiling. There is no `limits.tools` and an old
+means no clock is armed; uncapped runs omit limits (`limits: {}`). `tools` is
+always a usage count, never a ceiling. There is no `limits.tools` and an old
 `runtime.toolCalls` setting is ignored. Companion records tool batches before
-invocation and charges model attempts including retries and utility calls.
+invocation and charges model attempts including retries and utility calls;
+interactive Companion turns have no default `maxSteps` cap unless configured.
 External ACP metering is limited to prompt dispatches and observable tool
 calls; cancellation is best effort. Individual approvals and tool requests
 retain their own timeouts. Zero recorded tokens with unknown usage is **not**

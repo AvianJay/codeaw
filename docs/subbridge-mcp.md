@@ -152,14 +152,14 @@ configuration, workspace checks, or the executor's own worker limits.
   (`allow` or `reject`). Only offered one-time decisions are accepted. If a
   request is ambiguous, leave it to the user on the executing Bridge.
 - There is one delegation hop. Workers cannot redelegate. Each remote send
-  reserves a child slot against the interactive root on the initiating Bridge,
-  including uncertain deliveries. The executor applies its own limits on
-  concurrent workers, high-effort workers, time and model calls. Tool calls
-  are counted but uncapped. These limits apply per Bridge, not across the
-  network. The caller's `_codeaw/runs/get` records
-  `peerChildren` references. The executor's delegated run records qualified
-  `peerSourceSessionId`, `parentRunId` and `rootRunId`. Databases and running
-  processes are never copied.
+  records a child on the interactive root on the initiating Bridge (and counts
+  against any delegation policy's `maxTasks` and `maxConcurrency`), including
+  uncertain deliveries. The executor applies its own limits on concurrent
+  workers, high-effort workers, time and model calls. Tool calls are counted
+  but uncapped. These limits apply per Bridge, not across the network. The
+  caller's `_codeaw/runs/get` records `peerChildren` references. The executor's
+  delegated run records qualified `peerSourceSessionId`, `parentRunId` and
+  `rootRunId`. Databases and running processes are never copied.
 - The separately authenticated external device MCP endpoint offers peer discovery
   to directly paired devices in `bridge_info`; it cannot submit peer commands as an arbitrary parent
   chat. Connect directly to a paired destination to use its device tools.

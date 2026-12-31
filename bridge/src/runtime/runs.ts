@@ -330,16 +330,15 @@ export class RunLedger {
       if (!run || run.kind !== "interactive" || !["running", "waiting"].includes(run.state)) {
         throw new RuntimeDenied("Expected an active interactive root");
       }
-      const max = this.policy.children ?? 3;
       if (policy) {
         const counts = db.prepare(`SELECT COUNT(*) AS used, SUM(status IN ('uncertain','admitted')) AS active
           FROM peer_children WHERE policy=? AND status!='rejected'`).get(policy.id)!;
         if (Number(counts.used) >= policy.maxTasks) throw new RuntimeDenied("Delegation policy task limit reached");
         if (Number(counts.active) >= policy.maxConcurrency) throw new RuntimeDenied("Delegation policy concurrency limit reached");
       }
-      if (this.policy.workers === 0 || !db.prepare(`UPDATE budgets SET children=children+1
-          WHERE id=? AND children<? AND cancelled=0 AND (deadline=0 OR deadline>?) RETURNING id`).get(parent, max, Date.now())) {
-        throw new RuntimeDenied("Root child budget exhausted, disabled or expired");
+      if (!db.prepare(`UPDATE budgets SET children=children+1
+          WHERE id=? AND cancelled=0 AND (deadline=0 OR deadline>?) RETURNING id`).get(parent, Date.now())) {
+        throw new RuntimeDenied("Root budget cancelled or expired");
       }
       db.prepare("INSERT INTO peer_children(id,digest,parent,policy,fingerprint,generation) VALUES (?,?,?,NULLIF(?,''),NULLIF(?,''),?)")
         .run(id, hash, parent, policy?.id ?? "", fingerprint ?? "", generation);

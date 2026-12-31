@@ -92,21 +92,22 @@ describe("runtime storage", () => {
     ledger.reservePeerChild(parent, "peer/negative", "hash");
     ledger.reservePeerChild(parent, "peer/positive", "hash");
     ledger.reservePeerChild(parent, "peer/unknown", "hash");
+    ledger.reservePeerChild(parent, "peer/fourth", "hash");
     ledger.acceptPeerChild("peer/positive", "peer/run", "peer/session");
-    expect(() => ledger.reservePeerChild(parent, "peer/new", "hash")).toThrow("exhausted");
     expect(ledger.rejectPeerChild("peer/negative")).toBe(true);
     expect(ledger.rejectPeerChild("peer/negative")).toBe(false);
     expect(ledger.rejectPeerChild("peer/positive")).toBe(false);
-    expect(ledger.budget(parent)?.children).toBe(2);
+    expect(ledger.budget(parent)?.children).toBe(3);
     ledger.reservePeerChild(parent, "peer/new", "hash");
     ledger.close();
     const reopened = open(dir);
-    expect(reopened.budget(parent)?.children).toBe(3);
+    expect(reopened.budget(parent)?.children).toBe(4);
     expect(() => reopened.reservePeerChild(parent, "peer/negative", "hash")).toThrow("rejected");
     expect(reopened.related(reopened.get(parent)!)?.peerChildren).toEqual(expect.arrayContaining([
       expect.objectContaining({ request: "peer/negative", status: "rejected" }),
       expect.objectContaining({ request: "peer/positive", status: "admitted" }),
       expect.objectContaining({ request: "peer/unknown", status: "uncertain" }),
+      expect.objectContaining({ request: "peer/fourth", status: "uncertain" }),
     ]));
   });
 
@@ -296,14 +297,23 @@ describe("bridge run recording", () => {
     expect(manager.runDetails({ ...paused }).budget).toMatchObject({ models: 2 });
   });
 
-  it("does not spend a fresh allowance when the quota attempt already consumed the limit", async () => {
-    const { client, sessionId, manager } = await connect({ agentId: "claude-acp", runtime: { modelCalls: 1 } });
-    await expect(client.request("session/prompt", promptText(sessionId, "quota-failure"))).rejects.toThrow();
+  it("does not spend a fresh allowance when a background quota attempt already consumed the limit", async () => {
+    const { sessionId, manager } = await connect({ agentId: "claude-acp", runtime: { modelCalls: 1 } });
+    await expect(manager.startBridgeTurn(sessionId, "quota-failure", {}, { queueIfBusy: false }).then(t => t.done)).rejects.toThrow();
     const [original] = manager.listRuns({ sessionId }).runs;
     await manager.continueQuotaBlocked("claude");
     await manager.continueQuotaBlocked("claude");
     expect(manager.listRuns({ sessionId }).runs).toMatchObject([{ runId: original.runId, state: "failed", reason: "budget" }]);
     expect(manager.runDetails({ ...original }).budget).toMatchObject({ models: 1 });
+  });
+
+  it("resumes an interactive quota pause without enforcing runtime.modelCalls", async () => {
+    const { client, sessionId, manager } = await connect({ agentId: "claude-acp", runtime: { modelCalls: 1 } });
+    await expect(client.request("session/prompt", promptText(sessionId, "quota-failure"))).rejects.toThrow();
+    const [original] = manager.listRuns({ sessionId }).runs;
+    await manager.continueQuotaBlocked("claude");
+    expect(manager.listRuns({ sessionId }).runs).toMatchObject([{ runId: original.runId, state: "completed", attempt: 2 }]);
+    expect(manager.runDetails({ ...original }).budget).toMatchObject({ models: 2, limits: {} });
   });
 
   it("holds an automatic continuation until the provider's own retry time", async () => {
@@ -378,10 +388,10 @@ describe("durable decisions and budgets", () => {
     expect([0, 1, 2, 3, 4, 9].map(continuationBackoff).map(ms => ms / 60_000)).toEqual([0, 15, 30, 60, 120, 120]);
   });
 
-  it("reserves the last remaining model call for a queued child", () => {
-    const ledger = new RunLedger(home(), { modelCalls: 1 });
+  it("reserves the last remaining model call for a queued bounded child", () => {
+    const ledger = new RunLedger(home(), { modelCalls: 1, allowBackgroundDelegation: true });
     ledgers.push(ledger);
-    const root = ledger.create(session, "root", "interactive")!;
+    const root = ledger.create(session, "root", "background")!;
     ledger.start(root, "root");
     const child = ledger.create(session, "child", "delegated", { parentRunId: root }, false)!;
     expect(() => ledger.create(session, "child2", "delegated", { parentRunId: root }, false)).toThrow(/model budget/);
@@ -457,8 +467,8 @@ describe("durable decisions and budgets", () => {
     expect(open(dir).get(id)).toMatchObject({ state: "interrupted", attempt: 2 });
   });
 
-  it("shares usage across children and quota resumes without restoring old tool or time limits", () => {
-    const dir = home(), ledger = new RunLedger(dir, { modelCalls: 2 });
+  it("shares usage across children and clears pre-upgrade ceilings on interactive resume", () => {
+    const dir = home(), ledger = new RunLedger(dir, { modelCalls: 2, children: 1, workers: 1, highWorkers: 0, minutes: 30 });
     ledgers.push(ledger);
     const root = ledger.create(session, "root", "interactive")!;
     ledger.start(root, "root");
@@ -478,24 +488,25 @@ describe("durable decisions and budgets", () => {
     ledger.transition(root, "paused", "quota");
     const before = ledger.budget(root);
     ledger.close();
-    // A paused run from an older bridge still has both ceilings in its saved profile.
+    // A paused run from an older bridge still has all ceilings in its saved profile.
     const db = openDatabase(dir);
-    const saved = JSON.parse(String(db.prepare("SELECT profile FROM budgets WHERE id=?").get(root)!.profile));
-    db.prepare("UPDATE budgets SET profile=?,deadline=? WHERE id=?").run(JSON.stringify({ ...saved, tools: 1, minutes: 30 }), Date.now() - 1, root);
+    db.prepare("UPDATE budgets SET profile=?,deadline=? WHERE id=?").run(
+      JSON.stringify({ workers: 1, highWorkers: 0, children: 1, models: 2, tools: 1, minutes: 30 }),
+      Date.now() - 1,
+      root,
+    );
     db.close();
     const again = open(dir);
     again.start(root, "resume", "root");
-    expect(again.budget(root)).toEqual({ ...before, deadline: 0 });
+    expect(again.budget(root)).toEqual({ ...before, deadline: 0, limits: {} });
     expect(before).toMatchObject({ tokens: 15, usage: "partial", models: 2, tools: 1, children: 1 });
-    expect(again.budget(root)?.limits).not.toHaveProperty("tools");
-    expect(again.budget(root)?.limits).not.toHaveProperty("minutes");
     again.consume(root, "tools", 1000);
-    expect(again.budget(root)?.tools).toBe(1001);
-    expect(() => again.consume(root, "models")).toThrow(/exhausted/);
+    again.consume(root, "models", 40);
+    expect(again.budget(root)).toMatchObject({ tools: 1001, models: 42, limits: {} });
     expect(again.available).toBe(true);
   });
 
-  it("leaves a resumed interactive run untimed without resetting calls or reviving a cancelled root", () => {
+  it("leaves a resumed interactive run uncapped without resetting calls or reviving a cancelled root", () => {
     const ledger = new RunLedger(home(), { modelCalls: 2, minutes: 30 });
     ledgers.push(ledger);
     const root = ledger.create(session, "root", "interactive")!, stopped = ledger.create(session, "stopped", "interactive")!;
@@ -509,9 +520,9 @@ describe("durable decisions and budgets", () => {
     clock(5 * 3_600_000);
     expect(() => ledger.start(stopped, "again", "stopped")).toThrow(/cancelled/);
     expect(ledger.start(root, "resume", "root")).toBe(root);
-    expect(ledger.budget(root)?.deadline).toBe(0);
-    ledger.consume(root, "models");
-    expect(() => ledger.consume(root, "models")).toThrow(/exhausted/);
+    expect(ledger.budget(root)).toMatchObject({ deadline: 0, models: 1, limits: {} });
+    ledger.consume(root, "models", 50);
+    expect(ledger.budget(root)?.models).toBe(51);
   });
 
   it("admits local work and dispatches reviewed operations long after an interactive prompt started", () => {
@@ -537,7 +548,7 @@ describe("durable decisions and budgets", () => {
     ledger.cancelTree(root);
     expect(ledger.controls.dispatch(pending, "digest")).toBe(false);
     expect(() => ledger.consume(child, "tools")).toThrow(/stopped/);
-    expect(() => ledger.reservePeerChild(root, "peer/later", "hash")).toThrow(/exhausted/);
+    expect(() => ledger.reservePeerChild(root, "peer/later", "hash")).toThrow(/cancelled/);
   });
 
   it("keeps deadlines for unattended roots, their children and incoming peer work", () => {
@@ -565,21 +576,43 @@ describe("durable decisions and budgets", () => {
     expect(() => ledger.create(session, "late", "delegated", { parentRunId: scheduled }, false)).toThrow(/expired/);
   });
 
-  it("keeps an idle local ACP caller's daily counters but does not time out its worker", () => {
-    const ledger = new RunLedger(home(), { minutes: 1, children: 2 });
+  it("keeps an idle local ACP caller's daily counters without ceilings or timeouts", () => {
+    const dir = home(), ledger = new RunLedger(dir, { minutes: 1, children: 2, modelCalls: 2, workers: 1, highWorkers: 0 });
     ledgers.push(ledger);
-    const delegate = (name: string) => ledger.create(session, name, "delegated", {}, false, "legacy-source")!;
+    const delegate = (name: string) => ledger.create(session, name, "delegated", {}, true, "legacy-source")!;
     const first = delegate("first");
     ledger.start(first, "first");
     ledger.consume(first, "tools", 60);
+    ledger.consume(first, "models", 40);
     ledger.transition(first, "completed");
     const second = delegate("second");
+    const third = delegate("third");
     ledger.start(second, "second");
-    expect(ledger.budget(second)).toMatchObject({ children: 2, tools: 60, deadline: 0 });
-    expect(() => delegate("third")).toThrow(/child budget/);
+    ledger.start(third, "third");
+    expect(ledger.budget(third)).toMatchObject({ children: 3, tools: 60, models: 40, deadline: 0, limits: {} });
     clock(3_600_000);
-    ledger.consume(second, "tools");
-    expect(ledger.budget(second)?.tools).toBe(61);
+    ledger.consume(third, "tools");
+    ledger.consume(third, "models", 5);
+    expect(ledger.budget(third)).toMatchObject({ tools: 61, models: 45 });
+  });
+
+  it("enforces worker, high-effort, child and model caps for incoming peer delegations", () => {
+    const ledger = new RunLedger(home(), { workers: 2, highWorkers: 1, children: 2, modelCalls: 3, minutes: 5 });
+    ledgers.push(ledger);
+    const peer = `b_${"2".repeat(32)}`;
+    const parentRunId = `${peer}/${randomUUID()}`;
+    const links = { parentRunId, peerSourceSessionId: `${peer}/fake:parent` };
+    const first = ledger.create(session, "first", "delegated", links, true)!;
+    ledger.start(first, "first");
+    expect(() => ledger.create(session, "high2", "delegated", links, true)).toThrow(/High reasoning/);
+    const second = ledger.create(session, "second", "delegated", links, false)!;
+    ledger.start(second, "second");
+    expect(() => ledger.create(session, "third", "delegated", links, false)).toThrow(/child budget/);
+    ledger.consume(first, "models", 2);
+    expect(() => ledger.consume(first, "models")).toThrow(/exhausted/);
+    ledger.consume(second, "models");
+    expect(() => ledger.consume(second, "models")).toThrow(/exhausted/);
+    expect(ledger.budget(first)).toMatchObject({ children: 2, models: 3, limits: { workers: 2, highWorkers: 1, children: 2, models: 3, minutes: 5 } });
   });
 
   it("blocks unattended delegation and shares the daily cap across schedules", () => {
@@ -626,28 +659,25 @@ describe("durable decisions and budgets", () => {
     } finally { tablet.close(); }
   });
 
-  it("admits only one of nine high-cost candidates, waits for completion and caps cumulative children", async () => {
+  it("admits concurrent local high-cost workers past legacy ceilings while still blocking nested delegation", async () => {
     const { client, sessionId, manager } = await connect({ mcpHttp: true, mcp: { conversations: true } });
     await client.notify("_codeaw/client/state", { inbox: true });
     const targets: string[] = [];
-    for (let i = 0; i < 9; i++) targets.push((await newFakeSession(client, tb!.home)).sessionId);
+    for (let i = 0; i < 5; i++) targets.push((await newFakeSession(client, tb!.home)).sessionId);
     const root = client.request("session/prompt", promptText(sessionId, "perm"));
     await client.waitFor(() => manager.inbox().pending.length === 1);
-    const results = await Promise.allSettled(targets.map(id => manager.mcpContinueConversation(sessionId, id, "slow 10")));
-    const winners = results.filter(r => r.status === "fulfilled");
-    expect(winners).toHaveLength(1);
-    expect(targets.flatMap(id => manager.listRuns({ sessionId: id }).runs)).toHaveLength(1);
-    const child = winners[0].value;
-    await expect(manager.mcpContinueConversation(child.sessionId, targets[8], "echo no")).rejects.toThrow(/delegated/);
-    expect(await manager.mcpFollowConversation(sessionId, child.sessionId, child.cursor, 3000)).toMatchObject({ state: "idle" });
-    await client.waitFor(() => client.received.some(r => r.method === "_codeaw/runs/child" && r.params.runId === child.runId));
-    for (const id of targets.slice(1, 3)) {
-      await manager.mcpContinueConversation(sessionId, id, "echo ok");
-      await client.waitFor(() => manager.listRuns({ sessionId: id }).runs[0].state === "completed");
+    const results = await Promise.all(targets.slice(0, 4).map(id => manager.mcpContinueConversation(sessionId, id, "slow 10")));
+    expect(results).toHaveLength(4);
+    const child = results[0];
+    await expect(manager.mcpContinueConversation(child.sessionId, targets[4], "echo no")).rejects.toThrow(/delegated/);
+    for (const started of results) {
+      expect(await manager.mcpFollowConversation(sessionId, started.sessionId, started.cursor, 3000)).toMatchObject({ state: "idle" });
     }
-    await expect(manager.mcpContinueConversation(sessionId, targets[4], "echo no")).rejects.toThrow(/child budget/);
+    await client.waitFor(() => client.received.some(r => r.method === "_codeaw/runs/child" && r.params.runId === child.runId));
+    await manager.mcpContinueConversation(sessionId, targets[4], "echo ok");
+    await client.waitFor(() => manager.listRuns({ sessionId: targets[4] }).runs[0]?.state === "completed");
     const [entry] = manager.inbox().pending;
-    expect(manager.runDetails(entry).budget).toMatchObject({ children: 3, models: 4 });
+    expect(manager.runDetails(entry).budget).toMatchObject({ children: 5, models: 6, limits: {} });
     await client.request("_codeaw/inbox/respond", { ...entry, optionId: "reject" });
     await root;
   });

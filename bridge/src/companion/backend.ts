@@ -846,7 +846,8 @@ export class CompanionBackend implements AgentBackend {
       const canDelegate = [...entries.values()].some(e => e.descriptor.id === "bridge:create_conversation");
       const orchestratorTools = !wakeup && !channel && entries.has("board_ticket");
       const orchestratorSummary = orchestratorTools ? this.service.orchestrator.contextSummary() : undefined;
-      const maxSteps = wakeup ? Math.min(8, this.service.config.maxSteps) : channelAssistant ? 6 : this.service.config.maxSteps;
+      const configuredSteps = this.service.config.maxSteps;
+      const maxSteps = wakeup ? Math.min(8, configuredSteps ?? 8) : channelAssistant ? 6 : configuredSteps ?? Infinity;
       const session = wakeup || channel ? "" : extId(this.id, chat.id);
       const window = wakeup || channel ? Math.min(32768, config.contextWindowTokens) : config.contextWindowTokens;
       const scale = () => chat.calibration?.model === chat.model ? chat.calibration.scale : 1;

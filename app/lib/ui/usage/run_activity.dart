@@ -373,8 +373,12 @@ class RunBudget extends StatelessWidget {
             const SizedBox(height: 16),
             Text(
               [
+                if (limits['models'] == null && budget['models'] is num)
+                  '模型呼叫 ${budget['models']} 次',
                 if (limits['tools'] == null && budget['tools'] is num)
                   '工具呼叫 ${budget['tools']} 次',
+                if (limits['children'] == null && budget['children'] is num)
+                  '子任務 ${budget['children']} 個',
                 if (limits['minutes'] != null) '上限 ${limits['minutes']} 分鐘',
                 if (usage == 'reported' || usage == 'partial')
                   '${budget['tokens']} tokens${usage == 'partial' ? '（部分回報）' : ''}'

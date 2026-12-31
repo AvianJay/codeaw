@@ -150,7 +150,7 @@ export const CompanionSchema = z.object({
   mcpServers: z.record(z.string().regex(/^[A-Za-z0-9_-]+$/), McpServerSpecSchema).default({}),
   /** MCP servers (by name) the companion must not use. */
   disabledMcpServers: z.array(z.string()).default([]),
-  maxSteps: z.number().int().min(1).max(1000).default(150),
+  maxSteps: z.number().int().min(1).max(10000).optional(),
 }).transform(config => {
   const { persona } = config;
   if (hasLegacyCompanionIdentity(persona)) {

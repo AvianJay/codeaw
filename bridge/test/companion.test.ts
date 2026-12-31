@@ -650,7 +650,23 @@ describe("companion agent", () => {
     expect((await prompt(c, sessionId, "test")).stopReason).toBe("end_turn");
     expect(c.updates(sessionId).filter(u => u.update.sessionUpdate === "tool_call_update" && u.update.status === "completed")).toHaveLength(items.length);
     const [run] = tb!.bridge.manager.listRuns({ sessionId }).runs;
-    expect(tb!.bridge.manager.runDetails({ ...run })).toMatchObject({ run: { state: "completed" }, budget: { tools: 60, models: 2 } });
+    expect(tb!.bridge.manager.runDetails({ ...run })).toMatchObject({ run: { state: "completed" }, budget: { tools: 60, models: 2, limits: {} } });
+  });
+
+  it("lets an interactive Companion turn run past 30 model calls and 150 steps when maxSteps is omitted", async () => {
+    const gateway = new FakeGateway();
+    const { c, sessionId } = await setup(gateway, {}, "off", { modelCalls: 2 });
+    const steps = 155;
+    for (let i = 0; i < steps; i++) gateway.steps.push(call("now", {}, `step_${i}`));
+    gateway.steps.push(say("finished long run"));
+    expect((await prompt(c, sessionId, "long task")).stopReason).toBe("end_turn");
+    expect(c.text(sessionId)).toContain("finished long run");
+    expect(c.text(sessionId)).not.toContain("步驟上限");
+    const [run] = tb!.bridge.manager.listRuns({ sessionId }).runs;
+    expect(tb!.bridge.manager.runDetails({ ...run })).toMatchObject({
+      run: { state: "completed" },
+      budget: { models: steps + 1, tools: steps, limits: {} },
+    });
   });
 
   it("lets Companion delegate after an hour and follow the worker past 50 tools", async () => {

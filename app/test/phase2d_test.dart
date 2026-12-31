@@ -315,6 +315,30 @@ void main() {
     expect(find.textContaining('工具呼叫 2 次'), findsNothing);
   });
 
+  testWidgets('uncapped interactive runs show usage counts without progress limits', (tester) async {
+    await tester.pumpWidget(
+      const MaterialApp(
+        home: Scaffold(
+          body: RunBudget(
+            budget: {
+              'usage': 'reported',
+              'models': 42,
+              'tools': 120,
+              'children': 5,
+              'tokens': 9000,
+              'limits': <String, dynamic>{},
+            },
+          ),
+        ),
+      ),
+    );
+    expect(find.byType(LinearProgressIndicator), findsNothing);
+    expect(find.textContaining('模型呼叫 42 次'), findsOneWidget);
+    expect(find.textContaining('工具呼叫 120 次'), findsOneWidget);
+    expect(find.textContaining('子任務 5 個'), findsOneWidget);
+    expect(find.textContaining('9000 tokens'), findsOneWidget);
+  });
+
   testWidgets('activity pagination keeps the first page', (tester) async {
     final client = _Client();
     final state = AppState(HostStore(), openSession: (_) {})..client = client;
