@@ -368,13 +368,14 @@ it("drops a message that waits for a worker slot when the stop of the turn befor
   expect(runs.find(b, promptId).state).toBe("cancelled");
 });
 
-it("does not send a message again whose start was cut off, and keeps noticing another app after logging", async () => {
+it("does not send a message again after the start transaction committed, and keeps noticing another app after logging", async () => {
   await start({ keepHome: true });
   let c = await connect();
   const a = (await newFakeSession(c, tb!.home)).sessionId, b = (await newFakeSession(c, tb!.home)).sessionId;
   void ask(c, b, "slow 300").catch(() => undefined);
   await working(c, b);
-  const { promptId } = await call(a, "steer_conversation", { sessionId: b, message: "echo TWICE", delivery: "after_turn" });
+  const { runId, promptId } = await call(a, "steer_conversation", { sessionId: b, message: "echo TWICE", delivery: "after_turn" });
+  expect((tb!.bridge.manager as any).runs.start(runId, promptId)).toBe(runId);
   (tb!.bridge.manager as any).appendEvent((tb!.bridge.manager as any).sessions.get(b), { type: "dequeued", promptId });
   c = await restart({ keepHome: true });
   const manager = tb!.bridge.manager as any;
@@ -385,6 +386,165 @@ it("does not send a message again whose start was cut off, and keeps noticing an
   manager.noteUnread(s);
   s.meta.updatedAt = new Date(Date.parse(at) + 1).toISOString();
   expect(manager.movedElsewhere(s)).toBeTruthy();
+});
+
+it("honours explicit FIFO behind a waiting worker, but lets auto go first", async () => {
+  const { c, b, queue } = await pair({ steering: true });
+  const manager = tb!.bridge.manager as any;
+  const slots = vi.spyOn(manager.runs, "hasSlot").mockReturnValue(false);
+  const first = await queue("echo WORKER");
+  const device = c.request("session/prompt", promptText(b, "echo DEVICE", { delivery: "queue" }));
+  await c.waitFor(() => manager.listRuns({ sessionId: b }).runs.length === 2);
+  expect(manager.listRuns({ sessionId: b }).runs.map((r: any) => r.state)).toEqual(["queued", "queued"]);
+  expect(c.text(b)).toBe("");
+  await c.request("session/prompt", promptText(b, "echo AUTO", { delivery: "auto" }));
+  expect(c.text(b)).toBe("AUTO");
+  slots.mockRestore();
+  manager.startNext(manager.sessions.get(b));
+  expect((await device).stopReason).toBe("end_turn");
+  expect(c.text(b)).toBe("AUTOWORKERDEVICE");
+  expect(c.events(b, "dequeued")[0].event.promptId).toBe(first.promptId);
+});
+
+it("keeps an explicit queue behind a held message until release, without blocking auto", async () => {
+  const { c, b, queue } = await pair();
+  await ask(c, b, "refuse");
+  const first = await queue("echo HELD");
+  const next = c.request("session/prompt", promptText(b, "echo QUEUED", { delivery: "queue" }));
+  await c.waitFor(() => c.events(b, "state").at(-1).event.queued === 1);
+  expect(c.text(b)).toBe("");
+  expect(first.status).toBe("held");
+  await ask(c, b, "echo AUTO");
+  await next;
+  expect(c.text(b)).toBe("AUTOHELDQUEUED");
+});
+
+it("queues an explicit device prompt without opening another app's busy chat and drains it when the head is withdrawn", async () => {
+  const { c, b, queue } = await pair();
+  const manager = tb!.bridge.manager as any;
+  let busy = true;
+  vi.spyOn(manager, "desktopHolder").mockImplementation(() => busy ? { busy } : undefined);
+  const first = await queue("echo NEVER");
+  const device = c.request("session/prompt", promptText(b, "echo DEVICE", { delivery: "queue" }));
+  device.catch(() => undefined);
+  await c.waitFor(() => manager.sessions.get(b).queued === 2);
+  expect(await c.request("_codeaw/session/remove_prompt", { sessionId: b, promptId: first.promptId })).toEqual({ removed: true });
+  manager.startNext(manager.sessions.get(b));
+  expect(manager.sessions.get(b).turn).toBeUndefined();
+  busy = false;
+  manager.startNext(manager.sessions.get(b));
+  expect((await device).stopReason).toBe("end_turn");
+  expect(c.text(b)).toBe("DEVICE");
+});
+
+it("limits a delegator's stop to its own work and preserves other senders, questions and the user's answer", async () => {
+  const { c, a, b, queue } = await pair();
+  const third = (await newFakeSession(c, tb!.home)).sessionId;
+  const { manager } = tb!.bridge;
+  const question = (text: string) => manager.mcpAskLater(b, text, { responseDelivery: "after_turn", expiresInMinutes: 30 }).questionId;
+  const previous = ask(c, b, "slow 10");
+  await working(c, b);
+  const prior = question("Keep this open?");
+  await previous;
+  const active = await call(a, "continue_conversation", { sessionId: b, message: "slow 300" });
+  const own = await queue("echo OWN");
+  const other = await call(third, "steer_conversation", { sessionId: b, message: "echo OTHER", delivery: "after_turn" });
+  const open = question("Should be withdrawn?");
+  const answered = question("Already answered?");
+  manager.answerQuestion({ id: "user", deviceName: "phone" } as any, { questionId: answered, action: "accept", answer: "KEEP" });
+  const [answer] = manager.listRuns({ sessionId: b }).runs;
+  expect(answer.originRunId).toBe(active.runId);
+  await expect(call(a, "cancel_conversation", { sessionId: b, promptId: other.promptId })).rejects.toThrow("No matching");
+  expect(await call(a, "cancel_conversation", { sessionId: b, promptId: active.promptId })).toMatchObject({ droppedQueued: 1 });
+  await idle(c, b);
+  const state = (id: string) => manager.runDetails({ sessionId: b, runId: id }).run.state;
+  expect(state(own.runId)).toBe("cancelled");
+  expect(state(other.runId)).toBe("queued");
+  expect(state(answer.runId)).toBe("queued");
+  expect((await call(third, "follow_conversation", { sessionId: b })).queue).toMatchObject([{ status: "held", promptId: other.promptId }]);
+  expect((await call(b, "user_questions", {})).questions).toEqual(expect.arrayContaining([
+    expect.objectContaining({ questionId: prior, status: "pending" }),
+    expect.objectContaining({ questionId: open, status: "cancelled", reason: "stopped" }),
+    expect.objectContaining({ questionId: answered, status: "answered", answer: "KEEP", delivery: "held" }),
+  ]));
+  expect(c.text(b)).not.toMatch(/OTHER|KEEP|OWN/);
+  const later = await call(third, "steer_conversation", { sessionId: b, message: "echo LATER", delivery: "after_turn" });
+  expect(later.status).toBe("held");
+  await call(third, "cancel_conversation", { sessionId: b, promptId: later.promptId });
+  await ask(c, b, "echo RESUME");
+  await c.waitFor(() => c.text(b).includes("Answer: KEEP"));
+  await idle(c, b);
+  expect(c.text(b)).toMatch(/RESUMEOTHER.*Answer: KEEP/s);
+  expect(c.text(b)).not.toContain("OWN");
+  expect(state(answer.runId)).toBe("completed");
+  await c.notify("session/cancel", { sessionId: b });
+  await c.waitFor(() => manager.inbox().pending.length === 0);
+});
+
+it("does not let the original delegator cancel or steer the turn started by a user's answer", async () => {
+  const { c, a, b, follow } = await pair({ steering: true });
+  const { manager } = tb!.bridge;
+  const active = await manager.startDelegatedConversation(a, b, "slow 8");
+  const { questionId } = manager.mcpAskLater(b, "Continue?", { responseDelivery: "after_turn", expiresInMinutes: 30 });
+  await active.done;
+  const agent = tb!.bridge.registry.get("fake"), request = agent.request.bind(agent);
+  vi.spyOn(agent, "request").mockImplementation(((method: string, params: any) => request(method, method === "session/prompt"
+    ? { ...params, prompt: [{ type: "text", text: "slow 15" }] } : params)) as any);
+  manager.answerQuestion({ id: "x", deviceName: "phone" } as any, { questionId, action: "accept", answer: "go" });
+  await c.waitFor(() => c.text(b).endsWith("0 ") || c.text(b).includes("7 0 "));
+  const page = await follow();
+  expect(page.activePromptId).toBeTruthy();
+  expect(page.canSteer).toBe(false);
+  expect(page.actions).not.toContain("cancel_turn");
+  await expect(call(a, "cancel_conversation", { sessionId: b, promptId: page.activePromptId })).rejects.toThrow("No matching");
+  await idle(c, b);
+  expect(manager.listRuns({ sessionId: b }).runs[0]).toMatchObject({ state: "completed", originRunId: active.runId });
+});
+
+it("a direct user stop of a delegated turn still withdraws all waiting messages, answers and open questions", async () => {
+  const { c, a, b, queue } = await pair();
+  const { manager } = tb!.bridge;
+  const other = (await newFakeSession(c, tb!.home)).sessionId;
+  const active = await manager.startDelegatedConversation(a, b, "slow 300");
+  const ask = (text: string) => manager.mcpAskLater(b, text, { responseDelivery: "after_turn", expiresInMinutes: 30 }).questionId;
+  const pending = ask("Still open?"), answered = ask("Already answered?");
+  await queue("echo OWN");
+  await manager.mcpQueueMessage(other, b, "echo OTHER");
+  manager.answerQuestion({ id: "x", deviceName: "phone" } as any, { questionId: answered, action: "accept", answer: "answer" });
+  await c.request("_codeaw/runs/cancel", { sessionId: b, runId: active.runId });
+  await active.done;
+  expect(manager.listRuns({ sessionId: b }).runs.map(r => r.state)).toEqual(Array(4).fill("cancelled"));
+  expect(manager.mcpListQuestions(b).questions).toMatchObject([
+    { questionId: answered, status: "answered", answer: "answer", delivery: "cancelled" },
+    { questionId: pending, status: "cancelled" },
+  ]);
+});
+
+it("never borrows the previous finalMessageId for a failed, cancelled, empty or filtered turn", async () => {
+  const { c, b, follow } = await pair();
+  const send = (promptId: string, text: string) => c.request("session/prompt", promptText(b, text, { clientPromptId: promptId }));
+  const cursor = (await follow()).nextCursor, first = randomUUID();
+  await send(first, "echo FIRST");
+  const page = await follow({ cursor, promptId: first });
+  const final = page.messages.find((m: any) => m.kind === "final").id;
+  expect(page.finalMessageId).toBe(final);
+  expect(await follow({ cursor, role: "user" })).not.toHaveProperty("finalMessageId");
+  expect(await follow({ cursor: page.nextCursor })).not.toHaveProperty("finalMessageId");
+  for (const text of ["slow 200", "quota-failure", "slow -1"]) {
+    const promptId = randomUUID(), before = (await follow()).nextCursor;
+    const result = send(promptId, text);
+    if (text === "slow 200") {
+      await c.waitFor(() => c.text(b).includes("0 "));
+      await c.notify("session/cancel", { sessionId: b });
+      expect((await result).stopReason).toBe("cancelled");
+    } else if (text === "quota-failure") await expect(result).rejects.toThrow("quota");
+    else expect((await result).stopReason).toBe("end_turn");
+    expect(await follow({ cursor: before, promptId, finalOnly: true })).toMatchObject({ messages: [] });
+    expect(await follow({ cursor: before, promptId })).not.toHaveProperty("finalMessageId");
+    expect(await follow({ cursor })).not.toHaveProperty("finalMessageId");
+    expect(await follow({ cursor, promptId: first })).toHaveProperty("finalMessageId", final);
+  }
+  expect(await follow({ cursor, promptId: randomUUID() })).not.toHaveProperty("finalMessageId");
 });
 
 it("records a stop of work that only waits, and one of a turn paused by its quota", async () => {

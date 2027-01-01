@@ -10,6 +10,8 @@ import type { Run } from "./runs.js";
  * after a crash. Its text is dropped here once the run leaves the queue.
  */
 export type HoldReason = "failed" | "restart";
+/** No scope means the user stopped the whole conversation. */
+export interface DelegatedStop { source: string; runId: string }
 
 export interface DeliveryRow {
   runId: string;
@@ -17,6 +19,7 @@ export interface DeliveryRow {
   sessionId: string;
   source: string;
   hash: string;
+  attempt: number;
   held?: HoldReason;
   /** Empty once the run has left the queue. */
   payload?: Record<string, any>;
@@ -26,7 +29,7 @@ export interface DeliveryRow {
 
 export type QuestionState = "pending" | "answered" | "declined" | "cancelled" | "expired";
 /** `attempting` is stored before an answer is handed to a running turn: without an acknowledgement it may have arrived. */
-export type AnswerState = "waiting" | "attempting" | "sent" | "uncertain" | "failed";
+export type AnswerState = "waiting" | "attempting" | "sent" | "uncertain" | "failed" | "cancelled";
 
 export interface Question {
   id: string;
@@ -72,14 +75,29 @@ const delivery = (row: Record<string, unknown>): DeliveryRow => {
   return {
     runId: run.runId, promptId: run.promptId, sessionId: run.sessionId, source: String(row.source), hash: String(row.hash),
     held: (String(row.held) || undefined) as HoldReason | undefined,
-    payload: row.payload ? JSON.parse(String(row.payload)) : undefined, state: run.state, reason: run.reason,
+    payload: row.payload ? JSON.parse(String(row.payload)) : undefined, state: run.state, reason: run.reason, attempt: run.attempt,
   };
 };
 
-/** Running out of time is not a decision to stop. */
-const stopped = (run: Run) => run.reason !== "timeout" && (run.state === "cancelled" || run.state === "cancelling");
+/** A timeout or a delegator cancelling its own work is not a user stop of the chat. */
+const stopped = (run: Run) => run.reason !== "timeout" && run.reason !== "delegator" && (run.state === "cancelled" || run.state === "cancelling");
 
 const COLUMNS = "d.source,d.hash,d.held,d.payload,r.snapshot FROM deliveries d JOIN runs r ON r.id=d.run";
+
+const OPEN_OR_WAITING = `(q.state='pending' OR (q.state IN ('answered','declined') AND json_extract(q.value,'$.delivery')='waiting'))`;
+
+function stopQuestion(db: Database, q: Question): Question {
+  if (q.state === "pending") {
+    q.state = "cancelled";
+    q.settledAt = Date.now();
+    q.reason = "stopped";
+  } else {
+    // An answer committed just before its delivery was created. Keep what the user said.
+    q.delivery = "cancelled";
+  }
+  db.prepare("UPDATE questions SET state=?,value=? WHERE id=?").run(q.state, JSON.stringify(q), q.id);
+  return q;
+}
 
 export class Deliveries {
   constructor(private readonly atomic: <T>(fn: (db: Database) => T) => T | undefined) {}
@@ -119,12 +137,48 @@ export class Deliveries {
     return this.atomic(db => { const row = this.began(db, session); return row ? JSON.parse(String(row.snapshot)) as Run : undefined; });
   }
 
-  /** Remembers that the work so far was stopped, however the provider then reports its end, and cancels what waits, all at once. */
-  stop(session: string, cancel: (db: Database) => void): void {
+  /** Commit the stop, waiting runs and question withdrawals together, before notifying anyone. */
+  stop(session: string, scope: DelegatedStop | undefined, cancel: (db: Database, run: Run) => void) {
+    return this.atomic(db => {
+      const cancelled = new Set<string>(), withdrawn: Question[] = [];
+      const waiting = db.prepare(`SELECT d.source,r.snapshot FROM deliveries d JOIN runs r ON r.id=d.run
+        WHERE d.session=? AND r.state='queued'`).all(session);
+      for (const row of waiting) {
+        const run: Run = JSON.parse(String(row.snapshot));
+        // Answers have no sender, even when the new turn inherits a worker's limits.
+        if (scope && row.source !== scope.source) {
+          db.prepare("UPDATE deliveries SET held='failed' WHERE run=? AND held=''").run(run.runId);
+        } else {
+          cancel(db, run);
+          cancelled.add(run.runId);
+        }
+      }
+      const questions = db.prepare(`SELECT q.value FROM questions q WHERE q.session=? AND ${OPEN_OR_WAITING}`).all(session);
+      for (const row of questions) {
+        const q: Question = JSON.parse(String(row.value));
+        if (scope && (q.state !== "pending" || q.runId !== scope.runId)) continue;
+        if (stopQuestion(db, q).state === "cancelled") withdrawn.push(q);
+      }
+      if (!scope) {
+        const row = this.began(db, session);
+        if (row) db.prepare("INSERT INTO stops VALUES (?,?) ON CONFLICT(session) DO UPDATE SET turn=excluded.turn").run(session, Number(row.at));
+      }
+      return { cancelled, withdrawn };
+    });
+  }
+
+  /** Older writers could die between committing a chat stop and withdrawing its questions.
+   * Compare the asking turn, not timestamps: a later turn may legitimately ask again. */
+  reconcileStops(): void {
     this.atomic(db => {
-      cancel(db);
-      const row = this.began(db, session);
-      if (row) db.prepare("INSERT INTO stops VALUES (?,?) ON CONFLICT(session) DO UPDATE SET turn=excluded.turn").run(session, Number(row.at));
+      const rows = db.prepare(`SELECT q.value FROM questions q JOIN stops s ON s.session=q.session
+        JOIN inputs i ON i.session=q.session AND i.prompt=json_extract(q.value,'$.promptId')
+        WHERE ${OPEN_OR_WAITING} AND EXISTS (
+          SELECT 1 FROM events e WHERE e.run=i.run AND e.rowid<=s.turn
+          AND json_extract(e.envelope,'$.type') IN ('run.started','run.resumed')
+          AND json_extract(e.envelope,'$.payload.promptId')=i.prompt
+        )`).all();
+      for (const row of rows) stopQuestion(db, JSON.parse(String(row.value)));
     });
   }
 

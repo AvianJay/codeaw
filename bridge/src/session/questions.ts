@@ -52,6 +52,12 @@ export function answerText(q: Question): string {
   return `${head}\nQuestion: ${q.question}\nAnswer: ${answer}\nQuestion ID: ${q.id}`;
 }
 
+/** Also used when a crash separated the SQLite decision from its transcript event. */
+export function resolutionEvent(q: Question): CodeawEvent {
+  const action = q.state === "answered" ? "accept" : q.state === "declined" ? "decline" : "cancel";
+  return { type: "elicitation_resolved", requestId: q.id, action, by: q.by, ...(q.state === "answered" ? { answer: q.answer } : {}), ...(q.state === "expired" ? { expired: true } : {}) };
+}
+
 interface Hooks {
   session(id: string): BridgeSession | undefined;
   event(s: BridgeSession, event: CodeawEvent): void;
@@ -153,7 +159,7 @@ export class Questions {
       answer, by: by?.deviceName, answerPromptId: crypto.randomUUID(), ...(action === "cancel" ? { reason: "user" } : { delivery: "waiting" }),
     });
     if (!q) throw new ToolError("This question was already answered or withdrawn");
-    const s = this.finish(entry, q, action, by?.id);
+    const s = this.finish(entry, q, by?.id);
     if (s) this.hooks.deliver(s, q);
     return q;
   }
@@ -162,12 +168,16 @@ export class Questions {
   close(id: string, state: "cancelled" | "expired", reason?: string): Question | undefined {
     const entry = this.open.get(id);
     const q = entry && this.store.settleQuestion(id, { state, reason });
-    if (entry && q) this.finish(entry, q, "cancel");
+    if (entry && q) this.finish(entry, q);
     return q;
   }
 
-  withdraw(sessionId: string, reason: string): void {
-    for (const q of this.of(sessionId)) this.close(q.id, "cancelled", reason);
+  /** Only publish the rows already settled by the stop transaction. */
+  withdrawn(questions: Question[]): void {
+    for (const q of questions) {
+      const entry = this.open.get(q.id);
+      if (entry) this.finish(entry, q);
+    }
   }
 
   /** The chat is being deleted; its rows go with its runs. */
@@ -183,13 +193,13 @@ export class Questions {
     for (const { q } of [...this.open.values()]) if (q.expiresAt <= now) this.close(q.id, "expired");
   }
 
-  private finish(entry: { q: Question; dispatched: Map<string, AbortController> }, q: Question, action: string, by?: string): BridgeSession | undefined {
+  private finish(entry: { q: Question; dispatched: Map<string, AbortController> }, q: Question, by?: string): BridgeSession | undefined {
     this.open.delete(q.id);
     for (const [client, abort] of entry.dispatched) if (client !== by) abort.abort();
     entry.dispatched.clear();
     const s = this.hooks.session(q.sessionId);
     if (!s) return undefined;
-    this.hooks.event(s, { type: "elicitation_resolved", requestId: q.id, action, by: q.by, ...(q.state === "answered" ? { answer: q.answer } : {}), ...(q.state === "expired" ? { expired: true } : {}) });
+    this.hooks.event(s, resolutionEvent(q));
     this.hooks.changed(s);
     return s;
   }

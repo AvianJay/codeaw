@@ -55,7 +55,7 @@ interface Message {
 /** Something added to the view by the log entry at `at`. `start` is its offset in the message. */
 interface Unit { at: number; message: Message; start: number; text: string; tool?: Tool; attachment?: boolean }
 
-interface Turn { last?: Message; toolAfter: boolean; ended?: string; final?: Message }
+interface Turn { last?: Message; toolAfter: boolean; ended?: string; final?: Message; finalAt?: number }
 
 interface Waiting { parts: string[]; attachments: number; meta: Record<string, any> }
 
@@ -140,6 +140,7 @@ export class MessageIndex {
   private readonly toolsById = new Map<string, Tool>();
   private readonly turns = new Map<string, Turn>();
   private current?: string;
+  private lastEnded?: string;
   /** The assistant message being written now, if the latest activity of the turn is its text. */
   private writing?: Message;
   private next = 0;
@@ -328,18 +329,22 @@ export class MessageIndex {
   private end(stopReason: string | undefined, id: string | undefined, at: number): void {
     this.writing = undefined;
     this.current = undefined;
-    if (!stopReason || !id) return;
+    if (!id) return;
+    this.lastEnded = id;
     const turn = this.turn(id);
     turn.ended = stopReason;
+    turn.final = turn.finalAt = undefined;
     if (stopReason !== "end_turn" || !turn.last || turn.toolAfter) return;
     turn.final = turn.last;
+    turn.finalAt = at;
     this.finals.push({ at, message: turn.last, start: 0, text: turn.last.parts.join("") });
   }
 
-  /** How the turn that ended last went, and which message is its answer where that is known. */
-  lastFinal(): number | undefined {
-    const unit = this.finals.at(-1);
-    return unit && this.turns.get(unit.message.turn ?? "")?.final === unit.message ? unit.message.ordinal : undefined;
+  /** The requested turn (otherwise the latest turn), not the latest turn that happened to have an answer. */
+  lastFinal(promptId = this.current ?? this.lastEnded, since = 0): number | undefined {
+    if (!promptId || promptId === this.current) return;
+    const turn = this.turns.get(promptId);
+    return turn?.finalAt !== undefined && turn.finalAt >= since ? turn.final?.ordinal : undefined;
   }
 
   read(query: MessageQuery, epoch: string) {
@@ -348,15 +353,22 @@ export class MessageIndex {
     const wanted = (m: Message) => {
       if (query.promptId && m.turn !== query.promptId && this.byKey.get(`u:${query.promptId}`) !== m) return false;
       if (m.role === "activity") return summary;
-      if (query.finalOnly) return m.role === "assistant" && this.turns.get(m.turn ?? "")?.final === m;
-      return !query.role || query.role === "all" || query.role === m.role;
+      if (query.role && query.role !== "all" && query.role !== m.role) return false;
+      return !query.finalOnly || (m.role === "assistant" && this.turns.get(m.turn ?? "")?.final === m);
     };
     const cursor = parseCursor(query.cursor, epoch);
-    if (cursor?.kind === "message") return this.rest(cursor.at, cursor.offset, cursor.end, room, epoch);
+    if (cursor?.kind === "message") {
+      if (this.messages[cursor.at] && !wanted(this.messages[cursor.at])) throw new ToolError("Message cursor does not match these filters");
+      return this.rest(cursor.at, cursor.offset, cursor.end, room, epoch);
+    }
     if (cursor?.kind === "before" || (!cursor && query.order !== "oldest")) {
       return this.latest(wanted, limit, room, epoch, cursor?.at ?? this.messages.length, !cursor);
     }
-    return this.forward(wanted, limit, room, epoch, cursor?.at ?? 0, cursor?.offset ?? 0, query.finalOnly ? this.finals : this.units);
+    const page = this.forward(wanted, limit, room, epoch, cursor?.at ?? 0, cursor?.offset ?? 0, query.finalOnly ? this.finals : this.units);
+    // A follower may have already received every character while it was streaming.
+    // Report the final only on reaching the end event, even if no new text came with it.
+    const final = cursor && !page.hasMore && query.role !== "user" ? this.lastFinal(query.promptId, cursor.at) : undefined;
+    return { ...page, ...(final === undefined ? {} : { finalMessageId: final }) };
   }
 
   /** What was added from a log position on, in the order it was added. */

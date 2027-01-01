@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { messagesPage, type MessageQuery } from "../src/session/messages.js";
+import { messageIndex, messagesPage, type MessageQuery } from "../src/session/messages.js";
 import { transcriptPage } from "../src/mcp/conversations.js";
 import type { LogEntry } from "../src/session/types.js";
 
@@ -119,6 +119,32 @@ it("does not guess a final answer", () => {
     .update({ sessionUpdate: "user_message_chunk", content: { type: "text", text: "<environment_context>HIDDEN</environment_context>" }, _meta: { codeaw: { mid: "m2" } } })
     .say(undefined, "m3", "hello");
   expect(imported.read().messages).toEqual([{ id: 0, role: "user", text: "hi" }, { id: 2, role: "assistant", text: "hello" }]);
+});
+
+it("tracks the actual last turn even when it produced no final, including completion without new text", () => {
+  const log = turn(new Log(), "one", "q", "answer");
+  const index = () => messageIndex(log.entries);
+  const first = index().lastFinal();
+  expect(first).toBe(log.read().messages.at(-1).id);
+  for (const reason of ["cancelled", "error", "refusal", "end_turn"]) {
+    log.user(reason, "next").begin(reason);
+    expect(index().lastFinal()).toBeUndefined();
+    if (reason !== "end_turn") log.say(reason, "same", "unfinished");
+    log.end(reason, reason);
+    expect(index().lastFinal()).toBeUndefined();
+    expect(index().lastFinal(reason)).toBeUndefined();
+    expect(index().lastFinal("one")).toBe(first);
+  }
+  log.user("two", "next").begin("two").say("two", "same", "done");
+  const started = log.read();
+  log.end("two");
+  const ended = log.read({ cursor: started.nextCursor, promptId: "two" });
+  expect(ended.messages).toEqual([]);
+  expect(ended.finalMessageId).toBe(started.messages.at(-1).id);
+  expect(log.read({ cursor: ended.nextCursor })).not.toHaveProperty("finalMessageId");
+  expect(log.read({ cursor: started.nextCursor, promptId: "one" })).not.toHaveProperty("finalMessageId");
+  expect(log.read({ cursor: "m:abc:0:0", limit: 1 })).not.toHaveProperty("finalMessageId");
+  expect(log.read({ cursor: started.nextCursor, role: "user" })).not.toHaveProperty("finalMessageId");
 });
 
 it("cuts long messages and lets the rest be read", () => {

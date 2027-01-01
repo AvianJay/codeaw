@@ -1,7 +1,7 @@
 import { RuntimeDenied, reserve, changeEffort, hasSlot, budgetView, startAttempt, charge, recordTools, report, type Policy, type providerFailure } from "./budget.js";
 import { Controls, reconcileLost } from "./controls.js";
 import { Delegations, audit, type Delegation } from "./delegation.js";
-import { Deliveries } from "./deliveries.js";
+import { Deliveries, type DelegatedStop, type HoldReason } from "./deliveries.js";
 import { logger } from "../util/log.js";
 import type { SessionMeta } from "../session/types.js";
 import { migrate, openDatabase, transaction, type Database } from "./sqlite.js";
@@ -11,7 +11,7 @@ const PEER_CHILD_PAGE_SIZE = 64;
 export interface PeerChildCursor { after: number; through: number }
 type Kind = "interactive" | "scheduled" | "background" | "delegated" | "observed";
 type State = "queued" | "running" | "waiting" | "paused" | "cancelling" | "completed" | "failed" | "cancelled" | "interrupted";
-type Reason = ReturnType<typeof providerFailure> | "budget" | "timeout" | "approval" | "input" | "quota" | "blocked" | "superseded" | "shutdown" | "restart" | "disconnected";
+type Reason = ReturnType<typeof providerFailure> | "budget" | "timeout" | "approval" | "input" | "quota" | "blocked" | "superseded" | "shutdown" | "restart" | "disconnected" | "delegator";
 type Session = Pick<SessionMeta, "id" | "agentId" | "backendId">;
 interface Links {
   parentRunId?: string;
@@ -159,7 +159,7 @@ export class RunLedger {
   }
 
   create(session: Session, promptId: string, kind: Kind, links: Links = {}, high?: boolean, source?: string,
-    peer?: { bridgeId: string; key: string }, delivery?: { hash: string; payload: object }): string | undefined {
+    peer?: { bridgeId: string; key: string }, delivery?: { hash: string; payload: object; held?: HoldReason }): string | undefined {
     return this.access(db => transaction(db, () => {
       const existing = this.input(db, session.id, promptId);
       if (existing) return existing.runId;
@@ -178,8 +178,8 @@ export class RunLedger {
       };
       this.write(db, run, "run.created", promptId);
       reserve(db, run, parent, this.policy, high, source, !!delivery);
-      if (delivery) db.prepare("INSERT INTO deliveries(run,session,source,hash,payload) VALUES (?,?,?,?,?)")
-        .run(runId, session.id, source ?? "", delivery.hash, JSON.stringify(delivery.payload));
+      if (delivery) db.prepare("INSERT INTO deliveries(run,session,source,hash,payload,held) VALUES (?,?,?,?,?,?)")
+        .run(runId, session.id, source ?? "", delivery.hash, JSON.stringify(delivery.payload), delivery.held ?? "");
       if (peer) {
         // The admission receipt and the run commit together. A crash before the
         // transcript cursor is written must never lose proof of execution.
@@ -212,11 +212,8 @@ export class RunLedger {
     this.write(db, run, state === "running" ? previous === "queued" ? "run.started" : "run.resumed" : `run.${state}`, retry);
   }
 
-  /** The user stopped the work of a chat; none of these waiting runs may start any more, also after a crash right now. */
-  stop(session: string, waiting: string[]): void {
-    this.deliveries.stop(session, db => {
-      for (const id of waiting) { const run = this.read(db, id); if (run?.state === "queued") this.change(db, run, "cancelled"); }
-    });
+  stop(session: string, scope?: DelegatedStop) {
+    return this.deliveries.stop(session, scope, (db, run) => this.change(db, run, "cancelled"));
   }
 
   /** Whether a waiting message may start now as far as worker slots go. */

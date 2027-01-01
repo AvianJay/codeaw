@@ -83,7 +83,7 @@ const tools: McpTool[] = [
   },
   {
     name: "cancel_conversation", title: "Cancel delegated or queued ACP work", mutates: true, mayRunTools: true,
-    description: "Withdraw one message you queued (its promptId), or stop a turn this chat delegated (its activePromptId, which also drops what is queued behind it).",
+    description: "Withdraw one message you queued (promptId), or stop your delegated turn (activePromptId) and your queued messages. Other senders' messages and user answers are held, not deleted.",
     inputSchema: schema({ sessionId: target, promptId: { type: "string", maxLength: 64 } }, ["sessionId", "promptId"]),
     async run(args, source, host) {
       return JSON.stringify(await host.mcpCancelConversation(source, sessionId(args), text(args.promptId, "promptId", 64, true)!));

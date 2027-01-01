@@ -772,7 +772,9 @@ the pending marker.
 - `auto` (default): idle → start a turn; running → steer into the running turn
   if the agent supports `_session/steering`, otherwise queue. A turn Codex began
   by itself is taken over instead (see the event log).
-- `queue`: always queue behind the running turn.
+- `queue`: wait behind the running turn and earlier queued prompts, even when
+  the chat is idle but the head is held or waiting for a worker or another app.
+  Only `auto` can go ahead of that queue.
 
 Codex commands are never steered, because `codex-acp` would hand the model their
 text. During a prompt's turn, `/goal pause`, `/goal resume`, `/goal clear` and
@@ -1056,7 +1058,7 @@ another chat's private directory. Remote ownership and scope are unchanged.
 | `continue_conversation` | `sessionId`, `message`, `permissions?` | Starts a turn in an idle chat and returns `promptId` and a cursor positioned after the sent prompt; run completion is asynchronous |
 | `steer_conversation` | `sessionId`, `message`, `promptId?`, `delivery?` (`now` or `after_turn`), `requestId?` | `now` (default) inserts text into a running turn. In a Codex chat `/goal …` changes the goal and other commands are refused. Pass `activePromptId` as `promptId` to reject a turn change. Returns `steered: true`, the new input's `promptId`, original `turnPromptId` and `runId`, `state` and `cursor` on acknowledgement. `after_turn` queues the message behind the running turn; see [Queued messages](#queued-messages-between-chats). |
 | `follow_conversation` | `sessionId`, `cursor?`, `waitMs?` (0–25000), `format?`, `order?`, `limit?`, `maxChars?`, `role?`, `finalOnly?`, `promptId?`, `tools?` | Reads whole messages, the latest first, with `state`, `activePromptId?`, `canSteer`, `actions`, `queue?`, `othersQueued?` and `openQuestions?`; see [Reading a conversation](#reading-a-conversation). In `review` mode the source chat can see up to ten pending tool requests (title, kind, locations and available one-time decisions). |
-| `cancel_conversation` | `sessionId`, `promptId` | Withdraws one message this chat queued, or stops the turn it delegated (its `activePromptId`) together with what is queued behind it. |
+| `cancel_conversation` | `sessionId`, `promptId` | Withdraws one message this chat queued, or stops its delegated turn (`activePromptId`), withdraws that turn's unanswered questions and drops the sender's queued messages. It does not stop the entire chat. |
 | `respond_conversation_permission` | `sessionId`, `promptId`, `requestId`, `decision` (`allow` or `reject`) | Resolves the exact still-pending, granted tool permission with an ACP one-time option. |
 | `ask_user` | `question`, `choices?` (2–6 distinct strings), `allowCustom?`, `multiple?`, `allowBackground?`, `responseDelivery?`, `expiresInMinutes?` | Opens a form in the source chat, returning the selected choice or entered text; decline/cancel does not produce an answer. With `allowBackground: true` it returns at once; see [Background questions](#background-questions). |
 | `user_questions` | `action?` (`list` or `cancel`), `questionId?` | Lists this chat's background questions with their status and answers, or withdraws one. |
@@ -1106,13 +1108,20 @@ the message starts at once.
   sends it with `_codeaw/session/release_prompt` `{sessionId, promptId}` →
   `{released}`, or it goes out after the next turn that ends normally. Its user
   message has `_meta.codeaw.held` (`"failed"`, `"restart"` or `null`).
-- Stopping the chat drops all of them. Nothing restarts by itself after a stop,
-  and a message whose `promptId` names a turn from before the stop is refused.
+- A user stop of the chat drops all waiting messages and answers and withdraws
+  all open background questions in the same transaction as the stop marker.
+  Nothing restarts by itself, and a `promptId` from before the stop is refused.
+  In contrast, cancelling a delegated turn from its sender **holds** other
+  senders' messages and the user's queued answers. It cannot cancel a turn
+  started by a user's answer, even if that answer inherits the worker's limits.
 - Before it starts, the sender's access, the policy, the chat's reasoning effort
   and worker slots are checked again. In an idle chat another app is using, it
-  waits for that app's turn and its messages. A prompt a device sends while a
-  message waits for a worker slot or another app goes first.
-- A message whose start was cut off by a crash is marked `interrupted`, not sent again.
+  waits for that app's turn and its messages. A device prompt with `auto`
+  may go first while a message waits; explicit `queue` stays in FIFO order.
+- The ledger commits the start **before** `dequeued`, a running state or a
+  provider call. A legacy `dequeued` with a still-queued run at attempt zero
+  is corrected to `held` on restart; the user may withdraw or release it.
+  A committed start that was interrupted is never automatically retried.
 - Devices see them like any queued prompt, with `sourceSessionId`, and withdraw
   one with `_codeaw/session/remove_prompt`. `follow_conversation` returns the
   caller's own ones and, in `actions`, what it may do now: `steer_now`,
@@ -1147,6 +1156,10 @@ the message starts at once.
 - `role`, `promptId` (one turn) and `finalOnly` filter; `tools: "summary"` adds
   tool names, the files they touched and states, but no command lines, searches
   or addresses.
+- A forward cursor reaching a turn's completion may return `finalMessageId`
+  even if the entire answer had already streamed. It identifies the requested
+  turn (or the latest turn), never an earlier success when that turn failed,
+  was cancelled or had no answer. User-only and historical pages omit it.
 - A cursor is valid until the log is rebuilt; then read again without one.
 
 `format: "chunks"` is the previous output: raw stream fragments from the
