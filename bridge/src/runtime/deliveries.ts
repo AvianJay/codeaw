@@ -10,10 +10,13 @@ import type { Run } from "./runs.js";
  * after a crash. Its text is dropped here once the run leaves the queue.
  */
 export type HoldReason = "failed" | "restart";
-/** No scope means the user stopped the whole conversation. */
-export interface DelegatedStop { source: string; runId: string }
+/** These stop a specific run, not the conversation. */
+export type LimitedStop = "delegator" | "targeted" | "timeout";
+export const isLimitedStop = (reason: Run["reason"]): reason is LimitedStop =>
+  reason === "delegator" || reason === "targeted" || reason === "timeout";
 export interface StopPlan {
-  scope?: DelegatedStop;
+  /** A scoped stop withdraws this run's open questions and only the named sender's messages. */
+  scope?: { runId: string; source?: string };
   pausedRun?: string;
   /** Only these refused insertions belong to an older, already replaced turn. */
   only?: ReadonlySet<string>;
@@ -63,7 +66,7 @@ export interface Question {
   /** The message that carries the answer. */
   answerPromptId?: string;
   delivery?: AnswerState;
-  /** Preserve a scoped stop if the process exits between steering refusal and queue admission. */
+  /** Preserve a limited stop if the process exits between settlement/refusal and queue admission. */
   answerHold?: HoldReason;
   /** The target of a pending or refused insertion, which need not be the turn that asked. */
   steeringRunId?: string;
@@ -94,8 +97,7 @@ const delivery = (row: Record<string, unknown>): DeliveryRow => {
   };
 };
 
-/** A timeout or a delegator cancelling its own work is not a user stop of the chat. */
-const stopped = (run: Run) => run.reason !== "timeout" && run.reason !== "delegator" && (run.state === "cancelled" || run.state === "cancelling");
+const stopped = (run: Run) => !isLimitedStop(run.reason) && (run.state === "cancelled" || run.state === "cancelling");
 
 const COLUMNS = "d.source,d.hash,d.held,d.payload,r.snapshot FROM deliveries d JOIN runs r ON r.id=d.run";
 
@@ -192,7 +194,7 @@ export class Deliveries {
       const run: Run = JSON.parse(String(row.snapshot));
       if (only && !only.has(run.runId)) continue;
       // Answers have no sender, even when the new turn inherits a worker's limits.
-      if (scope && row.source !== scope.source) {
+      if (scope && (!scope.source || row.source !== scope.source)) {
         db.prepare("UPDATE deliveries SET held='failed' WHERE run=? AND held=''").run(run.runId);
         held.add(run.runId);
       } else {
@@ -216,7 +218,8 @@ export class Deliveries {
     }
     if (!scope) {
       const row = this.began(db, session);
-      if (row) db.prepare("INSERT INTO stops VALUES (?,?) ON CONFLICT(session) DO UPDATE SET turn=excluded.turn").run(session, Number(row.at));
+      // Zero fences delayed requests until the first real start (event rowids begin at one).
+      db.prepare("INSERT INTO stops VALUES (?,?) ON CONFLICT(session) DO UPDATE SET turn=excluded.turn").run(session, Number(row?.at ?? 0));
     }
     return { cancelled, held, withdrawn };
   }
@@ -239,6 +242,10 @@ export class Deliveries {
   /** Whether someone stopped this turn, or one that began after it. */
   stoppedSince(run: Run): boolean {
     return stopped(run) || this.chatStoppedSince(run.sessionId, run.runId);
+  }
+
+  stoppedBeforeFirstTurn(session: string): boolean {
+    return this.atomic(db => !!db.prepare("SELECT 1 FROM stops WHERE session=? AND turn=0").get(session)) ?? true;
   }
 
   /** A stop of a later turn also cancels earlier insertions still waiting for an acknowledgement. */

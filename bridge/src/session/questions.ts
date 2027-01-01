@@ -163,7 +163,8 @@ export class Questions {
   answer(id: string, action: "accept" | "decline" | "cancel", content: unknown, by?: { id: string; deviceName: string }): Question {
     const entry = this.open.get(id);
     if (!entry) throw new ToolError("This question is no longer open");
-    if (!this.hooks.session(entry.q.sessionId)) throw new ToolError("The chat is unavailable or being deleted; the answer was not accepted");
+    const session = this.hooks.session(entry.q.sessionId);
+    if (!session) throw new ToolError("The chat is unavailable or being deleted; the answer was not accepted");
     if (entry.q.expiresAt <= Date.now()) {
       this.close(id, "expired");
       throw new ToolError("This question has expired");
@@ -173,6 +174,8 @@ export class Questions {
     const q = this.store.settleQuestion(id, {
       state: action === "accept" ? "answered" : action === "decline" ? "declined" : "cancelled",
       answer, by: by?.deviceName, answerPromptId: crypto.randomUUID(), ...(action === "cancel" ? { reason: "user" } : { delivery: "waiting" }),
+      // Recovery can see this settlement before deliverAnswer creates a queued run.
+      ...(action !== "cancel" && session.turn?.limitedStop ? { answerHold: "failed" } : {}),
     });
     if (!q) throw new ToolError("This question was already answered or withdrawn");
     const s = this.finish(entry, q, by?.id);

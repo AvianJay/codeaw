@@ -471,6 +471,21 @@ it("honours explicit FIFO behind a waiting worker, but lets auto go first", asyn
   expect(c.events(b, "dequeued")[0].event.promptId).toBe(first.promptId);
 });
 
+it("checks the last executed worker, not the last admitted prompt, before allowing idle delegation", async () => {
+  const { c, a, b, queue } = await pair();
+  await ask(c, b, "refuse");
+  expect(await queue("echo WORKER")).toMatchObject({ status: "held" });
+  await ask(c, b, "echo USER");
+  await c.waitFor(() => c.text(b).includes("WORKER"));
+  await idle(c, b);
+  expect(c.text(b)).toBe("USERWORKER");
+  await expect(call(b, "continue_conversation", { sessionId: a, message: "echo SECOND_HOP" })).rejects.toThrow("new source turn");
+  await ask(c, b, "echo FRESH");
+  await call(b, "continue_conversation", { sessionId: a, message: "echo ALLOWED" });
+  await c.waitFor(() => c.text(a).includes("ALLOWED"));
+  expect(c.text(a)).toBe("ALLOWED");
+});
+
 it("keeps an explicit queue behind a held message until release, without blocking auto", async () => {
   const { c, b, queue } = await pair();
   await ask(c, b, "refuse");
@@ -631,10 +646,12 @@ it("a direct user stop of a delegated turn still withdraws all waiting messages,
 });
 
 it.each([
-  { wholeChat: false, outcome: "promptRequired" },
-  { wholeChat: true, outcome: "promptRequired" },
-  { wholeChat: false, outcome: "cancelled" }, // Companion aborted before consuming the insertion.
-])("late steering $outcome respects the scope of the last stop (whole chat: $wholeChat)", async ({ wholeChat, outcome }) => {
+  { wholeChat: false, outcome: "promptRequired", stop: "delegator" },
+  { wholeChat: true, outcome: "promptRequired", stop: "delegator" },
+  { wholeChat: false, outcome: "cancelled", stop: "delegator" }, // Companion aborted before consuming the insertion.
+  { wholeChat: false, outcome: "promptRequired", stop: "timeout" },
+  { wholeChat: true, outcome: "promptRequired", stop: "timeout" },
+])("late steering $outcome respects a $stop and a subsequent user stop (whole chat: $wholeChat)", async ({ wholeChat, outcome, stop }) => {
   const { c, a, b } = await pair({ steering: true });
   const { manager, registry } = tb!.bridge;
   const active = await manager.startDelegatedConversation(a, b, "slow 200");
@@ -648,7 +665,10 @@ it.each([
   manager.answerQuestion({ id: "x", deviceName: "test" } as any, { questionId, action: "accept", answer: "LATE" });
   const delivery = () => manager.mcpListQuestions(b).questions[0].delivery;
   expect(delivery()).toBe("attempting");
-  await manager.mcpCancelConversation(a, b, active.promptId);
+  if (stop === "timeout") {
+    const control = (manager as any).sessions.get(b).turn.control;
+    control.arm(Date.now() + 10, () => void manager.cancelRun({ sessionId: b, runId: active.runId }, "timeout"));
+  } else await manager.mcpCancelConversation(a, b, active.promptId);
   await active.done;
   if (wholeChat) await manager.cancel({} as any, { sessionId: b });
   refuse();
@@ -774,6 +794,68 @@ it("withdraws the original turn's refused answer from behind an independent repl
   expect(await next).toMatchObject({ stopReason: "end_turn" });
   await c.waitFor(() => c.text(b).includes("OTHER"));
   expect(c.text(b)).not.toContain("LATE");
+});
+
+it("stops a running refused insertion without withdrawing the replacement's queue or questions", async () => {
+  const { c, b, queue, follow } = await pair({ steering: true });
+  const { manager, registry } = tb!.bridge, m = manager as any;
+  const first = ask(c, b, "slow 8");
+  await working(c, b);
+  const [target] = manager.listRuns({ sessionId: b }).runs;
+  const agent = registry.get("fake"), request = agent.request.bind(agent);
+  let refuse!: () => void;
+  vi.spyOn(agent, "request").mockImplementation(((method: string, params: any) => {
+    if (method === "_session/steering") return new Promise(resolve => { refuse = () => resolve({ outcome: "promptRequired" }); });
+    if (method === "session/prompt" && params.prompt[0].text.includes("LATE")) params = { ...params, prompt: [{ type: "text", text: "slow 200" }] };
+    return request(method, params);
+  }) as any);
+  const { questionId } = manager.mcpAskLater(b, "From A?", { responseDelivery: "auto", expiresInMinutes: 30 });
+  manager.answerQuestion({ id: "x", deviceName: "test" } as any, { questionId, action: "accept", answer: "LATE" });
+  await first;
+  const length = c.text(b).length;
+  const next = ask(c, b, "slow 30");
+  await working(c, b, length);
+  refuse();
+  await c.waitFor(() => manager.mcpListQuestions(b).questions[0].delivery === "queued");
+  const [answer] = manager.listRuns({ sessionId: b }).runs;
+  const pending = manager.mcpAskLater(b, "From B?", { responseDelivery: "after_turn", expiresInMinutes: 30 }).questionId;
+  const independent = await queue("echo OTHER");
+  expect(await next).toMatchObject({ stopReason: "end_turn" });
+  await c.waitFor(() => m.sessions.get(b).turn?.runId === answer.runId && m.sessions.get(b).turn.dispatched);
+  await c.request("_codeaw/runs/cancel", { sessionId: b, runId: target.runId });
+  await c.waitFor(() => m.runs.get(answer.runId).state === "cancelled");
+  expect(manager.mcpListQuestions(b).questions).toEqual(expect.arrayContaining([
+    expect.objectContaining({ questionId, delivery: "cancelled", answer: "LATE" }),
+    expect.objectContaining({ questionId: pending, status: "pending" }),
+  ]));
+  expect((await follow()).queue).toMatchObject([{ promptId: independent.promptId, status: "held" }]);
+  expect(m.runs.deliveries.chatStoppedSince(b, answer.runId)).toBe(false);
+  expect(manager.releasePrompt(independent)).toEqual({ released: true });
+  await c.waitFor(() => c.text(b).includes("OTHER"));
+});
+
+it("defers native replay until a late insertion has handed off its original answer bubble", async () => {
+  const { c, b, follow } = await pair({ steering: true });
+  const { manager, registry } = tb!.bridge, s = (manager as any).sessions.get(b);
+  const first = ask(c, b, "slow 8");
+  await working(c, b);
+  const agent = registry.get("fake"), request = agent.request.bind(agent);
+  let refuse!: () => void;
+  vi.spyOn(agent, "request").mockImplementation(((method: string, params: any) => method === "_session/steering"
+    ? new Promise(resolve => { refuse = () => resolve({ outcome: "promptRequired" }); }) : request(method, params)) as any);
+  const { questionId } = manager.mcpAskLater(b, "Choice?", { responseDelivery: "auto", expiresInMinutes: 30 });
+  manager.answerQuestion({ id: "x", deviceName: "test" } as any, { questionId, action: "accept", answer: "VISIBLE" });
+  await first;
+  const epoch = s.meta.epoch;
+  await expect(manager.reimport(b)).rejects.toThrow("busy");
+  expect(s.meta.epoch).toBe(epoch);
+  refuse();
+  await c.waitFor(() => c.text(b).includes("Answer: VISIBLE"));
+  await idle(c, b);
+  const answers = (await follow({ role: "user" })).messages.filter((item: any) => item.answerTo === questionId);
+  expect(answers).toMatchObject([{ text: expect.stringContaining("Answer: VISIBLE") }]);
+  expect(rawLog(tb!, b).filter(e => e.params.update?._meta?.codeaw?.answer?.questionId === questionId)).toHaveLength(1);
+  expect((await manager.reimport(b)).epoch).not.toBe(epoch);
 });
 
 it("an explicit user stop during provider timeout cancellation still withdraws every applicable delivery and question", async () => {

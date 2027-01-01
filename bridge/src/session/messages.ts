@@ -163,6 +163,7 @@ export class MessageIndex {
   private readonly childTools = new Set<string>();
   private readonly turns = new Map<string, Turn>();
   private current?: string;
+  private currentRun?: string;
   private lastEnded?: string;
   /** The assistant message being written now, if the latest activity of the turn is its text. */
   private writing?: Message;
@@ -234,11 +235,17 @@ export class MessageIndex {
       } else if (event.type === "prompt_receipt" && event.status === "read") {
         this.start(event.promptId, this.waiting.get(event.promptId)?.target ?? this.current ?? event.promptId, at);
       } else if (event.type === "state") {
+        // A managed desktop turn starts under the Bridge prompt ID. The owner
+        // subsequently publishes its native ID for the same run, including a
+        // native completion just before the managed prompt itself completes.
+        const sameDesktopRun = event.connection === "desktop" && event.runId && event.runId === this.currentRun;
+        const turnId = sameDesktopRun ? this.current : event.turnPromptId;
         // Native async forms can outlive the turn, leaving the chat at requires_action.
-        if (event.completedTurn || event.state === "idle") this.end(event.stopReason, event.completedTurn?.promptId ?? this.current, at);
-        if (event.state !== "idle" && event.turnPromptId && event.turnPromptId !== event.completedTurn?.promptId && event.turnPromptId !== this.current) {
-          this.start(event.turnPromptId, event.turnPromptId, at);
-          this.current = event.turnPromptId;
+        if (event.state === "idle" || (event.completedTurn && !sameDesktopRun)) this.end(event.stopReason, event.completedTurn?.promptId ?? this.current, at);
+        if (event.state !== "idle" && turnId && turnId !== event.completedTurn?.promptId && turnId !== this.current) {
+          this.start(turnId, turnId, at);
+          this.current = turnId;
+          this.currentRun = event.runId;
           this.writing = undefined;
           this.turn(this.current);
         }
@@ -375,7 +382,7 @@ export class MessageIndex {
 
   private end(stopReason: string | undefined, id: string | undefined, at: number): void {
     this.writing = undefined;
-    this.current = undefined;
+    this.current = this.currentRun = undefined;
     if (!id) return;
     this.lastEnded = id;
     const turn = this.turn(id);

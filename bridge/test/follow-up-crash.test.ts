@@ -199,6 +199,39 @@ it("stops a quota-paused chat together with its queue and form even before clear
   expect((manager as any).store.readMeta(b).quotaBlocked).toBeUndefined();
 });
 
+it("fences delayed messages when a chat is stopped before its first run ever starts", async () => {
+  const { a, b, first } = crash("first-stop", (db, { b }) => {
+    expect(db.prepare("SELECT state,json_extract(snapshot,'$.attempt') AS attempt FROM runs WHERE session=?").all(b))
+      .toEqual([{ state: "cancelled", attempt: 0 }]);
+    expect(db.prepare("SELECT 1 FROM stops WHERE session=?").get(b)).toBeTruthy();
+  });
+  const { manager, c, load } = await restart();
+  await load(b);
+  await expect(manager.mcpQueueMessage(a, b, "echo DELAYED")).rejects.toThrow("stopped");
+  await c.request("session/prompt", promptText(b, "echo NEW"));
+  await expect(manager.mcpQueueMessage(a, b, "echo STALE", { promptId: first.promptId })).rejects.toThrow("stopped");
+  await manager.mcpQueueMessage(a, b, "echo ALLOWED");
+  await c.waitFor(() => c.text(b).includes("ALLOWED"));
+  expect(c.text(b)).toBe("NEWALLOWED");
+});
+
+it("commits the hold with an older question's answer while scoped cancellation is in flight", async () => {
+  const { b, pending } = crash("settle-while-stopping", (db, { pending }) => {
+    expect(db.prepare("SELECT json_extract(value,'$.delivery') AS delivery,json_extract(value,'$.answerHold') AS hold FROM questions WHERE id=?").get(pending))
+      .toEqual({ delivery: "waiting", hold: "failed" });
+    expect(db.prepare("SELECT 1 FROM deliveries").all()).toEqual([]);
+  });
+  const { manager, c, load } = await restart();
+  await load(b);
+  expect(manager.mcpListQuestions(b).questions).toMatchObject([{ questionId: pending, status: "answered", answer: "KEEP", delivery: "held" }]);
+  const [answer] = manager.listRuns({ sessionId: b }).runs;
+  expect(answer).toMatchObject({ state: "queued", attempt: 0 });
+  expect(c.text(b)).not.toContain("KEEP");
+  expect(manager.releasePrompt({ sessionId: b, promptId: answer.promptId })).toEqual({ released: true });
+  await c.waitFor(() => c.events(b, "state").some(e => e.event.completedTurn?.promptId === answer.promptId));
+  expect(c.text(b).match(/Answer: KEEP/g)).toHaveLength(1);
+});
+
 it("persists a scoped stop and holds a user answer and another sender's work across process death", async () => {
   const { b, own, theirs, answered, pending } = crash("delegator-stop", (db, { b }) => {
     expect(db.prepare("SELECT held FROM deliveries WHERE session=? AND payload<>''").all(b)).toEqual([{ held: "failed" }, { held: "failed" }]);

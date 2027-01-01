@@ -30,6 +30,30 @@ function crashAtCommit(when: () => boolean, checkpoint: object, before = false) 
   };
 }
 
+if (point === "first-stop") {
+  runs.hasSlot = () => false;
+  const first = await queue("NEVER");
+  crashAtCommit(() => runs.db.prepare("SELECT state FROM runs WHERE id=?").get(first.runId)?.state === "cancelled", { first });
+  await manager.cancel({} as any, { sessionId: b });
+  throw new Error("First stop crash point not reached");
+}
+
+if (point === "settle-while-stopping") {
+  const earlier = await manager.startDelegatedConversation(a, b, "slow 4");
+  const pending = manager.mcpAskLater(b, "Earlier?", { responseDelivery: "after_turn", expiresInMinutes: 30 }).questionId;
+  await earlier.done;
+  const active = await manager.startDelegatedConversation(a, b, "slow 300");
+  while (!s.turn?.dispatched) await new Promise(resolve => setTimeout(resolve, 10));
+  // Keep the provider cancellation in flight while the phone answers the older question.
+  const agent = bridge.registry.get("fake"), notify = agent.notify.bind(agent);
+  agent.notify = ((method: string, params: any) => method === "session/cancel" ? Promise.resolve() : notify(method, params)) as typeof agent.notify;
+  await manager.mcpCancelConversation(a, b, active.promptId);
+  assert.equal(s.turn.cancelled, true);
+  crashAtCommit(() => runs.db.prepare("SELECT state FROM questions WHERE id=?").get(pending)?.state === "answered", { pending });
+  manager.answerQuestion({ id: "user", deviceName: "phone" } as any, { questionId: pending, action: "accept", answer: "KEEP" });
+  throw new Error("Answer settlement crash point not reached");
+}
+
 if (point === "root-budget" || point === "root-rollback") {
   const c = await TestClient.connect(tb.url, tb.tokenFor("phone"));
   void c.request("session/prompt", promptText(b, "slow 300"));
