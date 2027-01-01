@@ -119,9 +119,10 @@ export class Deliveries {
     return this.atomic(db => { const row = this.began(db, session); return row ? JSON.parse(String(row.snapshot)) as Run : undefined; });
   }
 
-  /** Remembers that the work so far was stopped, however the provider then reports its end. */
-  stop(session: string): void {
+  /** Remembers that the work so far was stopped, however the provider then reports its end, and cancels what waits, all at once. */
+  stop(session: string, cancel: (db: Database) => void): void {
     this.atomic(db => {
+      cancel(db);
       const row = this.began(db, session);
       if (row) db.prepare("INSERT INTO stops VALUES (?,?) ON CONFLICT(session) DO UPDATE SET turn=excluded.turn").run(session, Number(row.at));
     });

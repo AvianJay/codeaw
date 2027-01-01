@@ -129,6 +129,8 @@ interface QueuedPrompt {
   held?: HoldReason;
   /** The run it took the place of, while it waits for something else before it starts. */
   after?: string;
+  /** The user wants it sent even if the chat cannot be brought up to date. */
+  released?: boolean;
   runId: string;
   promptId: string;
   blocks: acp.ContentBlock[];
@@ -1117,12 +1119,12 @@ export class SessionManager implements AgentHandlers, McpHost {
     const agent = this.registry.get(s.meta.agentId);
     const turn = this.native.lastTurn(agent.id, agent.config, s.meta.backendId, s.meta.cwd);
     if (!turn || turn.at === this.caughtUp.get(s.id)) return undefined;
-    return s.unread || Date.parse(turn.at) > Date.parse(s.meta.updatedAt) + MOVED_SLACK_MS ? turn : undefined;
+    return s.unread || s.meta.unread || Date.parse(turn.at) > Date.parse(s.meta.updatedAt) + MOVED_SLACK_MS ? turn : undefined;
   }
 
   /** To be called before something is logged in an idle chat: the log's time then no longer tells that another app wrote later. */
   private noteUnread(s: BridgeSession): void {
-    if (!s.unread && !s.turn && !s.activating && this.passive(s) && this.movedElsewhere(s)) s.unread = true;
+    if (!s.unread && !s.turn && !s.activating && this.passive(s) && this.movedElsewhere(s)) { s.unread = s.meta.unread = true; this.saveMeta(s, true); }
   }
 
   /**
@@ -1175,27 +1177,26 @@ export class SessionManager implements AgentHandlers, McpHost {
    * Before codeaw reopens a chat to send into it: take in the turns another app added. Reopening
    * leaves the agent's replay out, so those turns would otherwise never reach codeaw's history.
    */
-  private async catchUpForSend(s: BridgeSession, forQueue = false): Promise<void> {
+  private async catchUpForSend(s: BridgeSession, forQueue = false): Promise<boolean> {
     const running = this.rebuilding.get(s.id);
     if (running) {
-      await running.catch(() => undefined);
-      return;
+      return running.then(() => true, () => false);
     }
     const inUse = () => !!s.turn || !!s.activating || (!forQueue && s.queued > 0) || s.pending.size > 0;
-    if (inUse()) return;
+    if (inUse()) return true;
     if (!this.passive(s)) {
       // Codeaw's own process is still open on the chat, from before the desktop app's last turn.
-      if (!this.desktopWroteSince(s)) return;
+      if (!this.desktopWroteSince(s)) return true;
       log.info(`Claude Desktop continued ${s.id}; closing codeaw's Claude Code process for it, which has not seen that`);
       await this.releaseBackend(s);
-      if (inUse() || !this.passive(s)) return;
+      if (inUse() || !this.passive(s)) return true;
     }
     const moved = this.movedElsewhere(s);
-    if (!moved) return;
+    if (!moved) return true;
     if (!moved.settled && Date.now() - Date.parse(moved.at) <= ABANDONED_TURN_MS) {
       throw acp.RequestError.invalidRequest(undefined, "Another app is in the middle of a turn in this chat. Send this after that turn ends.");
     }
-    await this.catchUp(s);
+    return this.catchUp(s);
   }
 
   /** Re-reads a chat another app continued. False when the agent could not open it. */
@@ -3188,6 +3189,7 @@ export class SessionManager implements AgentHandlers, McpHost {
     s.backendGen = agent.generation;
     s.loadedAt = asked;
     s.unread = false;
+    s.meta.unread = undefined;
     s.stale = false;
     this.applySetup(s, resp);
     if (chosen) {
@@ -3839,15 +3841,15 @@ export class SessionManager implements AgentHandlers, McpHost {
   private takesIn(s: BridgeSession): boolean {
     if (!this.registry.has(s.meta.agentId)) return false; // Starting it says what is wrong.
     if (this.desktopHolder(s)?.busy) { this.startLater(s); return true; }
-    if (!this.rebuilding.has(s.id) && !(this.passive(s) ? this.movedElsewhere(s) : this.desktopWroteSince(s))) return false;
-    s.catchingUp = this.catchUpForSend(s, true).then(() => true, () => {
-      for (const q of s.queue) if (q.followUp && !q.held) this.setHeld(s, q, "failed");
-      this.emitState(s);
-      return false;
-    }).then(ready => {
+    const moved = this.passive(s) ? this.movedElsewhere(s) : undefined;
+    if (moved && !this.turnOver(s, moved)) { this.startLater(s); return true; }
+    if (!this.rebuilding.has(s.id) && !moved && (this.passive(s) || !this.desktopWroteSince(s))) return false;
+    s.catchingUp = this.catchUpForSend(s, true).catch(() => false).then(ready => {
       s.catchingUp = undefined;
-      // As for a device's prompt, this is tried once: a chat that cannot be opened fails the turn, visibly.
-      if (ready) this.startNext(s, undefined, true);
+      // What the chat holds by now is unknown, so the user decides. Sent by them, it goes out as a device's prompt would.
+      for (const q of s.queue) if (!ready && q.followUp && !q.held && !q.released) this.setHeld(s, q, "failed");
+      this.emitState(s);
+      this.startNext(s, undefined, true);
     });
     return true;
   }
@@ -3922,16 +3924,16 @@ export class SessionManager implements AgentHandlers, McpHost {
   /** Messages meant for after finished work go on only when it did finish. The next turn that does releases them. */
   private afterTurn(s: BridgeSession, finished: boolean): void {
     for (const q of s.queue) {
-      if (q.followUp?.kind === "message" && !!q.held === finished) this.setHeld(s, q, finished ? undefined : "failed");
+      if (finished ? q.held : q.followUp?.kind === "message" && !q.held) this.setHeld(s, q, finished ? undefined : "failed");
     }
   }
 
   /** Also keeps an agent that did not hear of the stop from sending more. */
   private dropFollowUps(s: BridgeSession): void {
-    this.runs.deliveries.stop(s.id);
-    for (const q of s.queue.filter(q => q.followUp)) {
+    const waiting = s.queue.filter(q => q.followUp);
+    this.runs.stop(s.id, waiting.map(q => q.runId));
+    for (const q of waiting) {
       s.queue.splice(s.queue.indexOf(q), 1);
-      this.runs.transition(q.runId, "cancelled");
       this.appendEvent(s, { type: "dequeued", promptId: q.promptId, cancelled: true });
       q.resolve({ stopReason: "cancelled" });
     }
@@ -3944,6 +3946,7 @@ export class SessionManager implements AgentHandlers, McpHost {
     const q = s.queue.find(q => q.promptId === params.promptId);
     if (!q) return { released: false };
     this.noteUnread(s);
+    q.released = true;
     if (q.held) this.setHeld(s, q, undefined);
     this.emitState(s);
     this.startNext(s);
@@ -4321,7 +4324,7 @@ export class SessionManager implements AgentHandlers, McpHost {
       const queued = s.queue.find(q => q.runId === item.runId);
       if (queued) this.removePrompt({ sessionId: s.id, promptId: queued.promptId });
       if (item.state === "paused") {
-        this.runs.deliveries.stop(s.id);
+        if (!s.turn) this.dropFollowUps(s);
         this.runs.transition(item.runId, "cancelled");
         if (s.meta.quotaBlocked?.promptId === item.promptId) {
           s.meta.quotaBlocked = undefined;
@@ -4342,6 +4345,7 @@ export class SessionManager implements AgentHandlers, McpHost {
     const s = this.sessions.get(params.sessionId);
     if (!s) return;
     this.syncThread(s); // Codex may have begun a turn a moment ago.
+    if (s.queue.length) this.dropFollowUps(s);
     for (const q of s.queue.splice(0)) {
       this.runs.transition(q.runId, "cancelled");
       this.appendEvent(s, { type: "dequeued", promptId: q.promptId, cancelled: true });

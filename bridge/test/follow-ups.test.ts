@@ -386,3 +386,44 @@ it("does not send a message again whose start was cut off, and keeps noticing an
   s.meta.updatedAt = new Date(Date.parse(at) + 1).toISOString();
   expect(manager.movedElsewhere(s)).toBeTruthy();
 });
+
+it("records a stop of work that only waits, and one of a turn paused by its quota", async () => {
+  const { c, b, queue } = await pair();
+  const manager = tb!.bridge.manager as any;
+  const slots = vi.spyOn(manager.runs, "hasSlot").mockReturnValue(false);
+  const first = ask(c, b, "slow 10");
+  await working(c, b);
+  const [known] = manager.listRuns({ sessionId: b }).runs;
+  await queue("echo NEVER");
+  await first;
+  await c.notify("session/cancel", { sessionId: b });
+  await c.waitFor(() => c.events(b, "dequeued").some(e => e.event.cancelled));
+  await expect(queue("echo NEVER", { promptId: known.promptId })).rejects.toThrow("stopped");
+  slots.mockRestore();
+
+  await ask(c, b, "crash").catch(() => undefined);
+  const { promptId, runId } = await queue("echo NEVER");
+  const [paused] = manager.listRuns({ sessionId: b }).runs.filter((r: any) => r.promptId !== promptId);
+  vi.spyOn(manager.runs, "cancelTree").mockReturnValue([{ ...paused, state: "paused" }]);
+  await c.request("_codeaw/runs/cancel", { sessionId: b, runId: paused.runId });
+  expect(manager.runs.get(runId).state).toBe("cancelled");
+});
+
+it("waits for another app's unfinished turn, and holds messages when the chat cannot be read again", async () => {
+  const { c, b, queue } = await pair();
+  const manager = tb!.bridge.manager as any;
+  await ask(c, b, "echo START");
+  let settled = false;
+  vi.spyOn(manager, "passive").mockReturnValue(true);
+  vi.spyOn(manager, "movedElsewhere").mockImplementation(() => ({ settled, at: new Date().toISOString() }));
+  const rebuild = vi.spyOn(manager, "rebuild").mockRejectedValue(new Error("unreadable"));
+  const { promptId } = await queue("echo SENT");
+  await new Promise(r => setTimeout(r, 300));
+  expect(rebuild).not.toHaveBeenCalled();
+  expect(c.updates(b).some(u => u.update._meta?.codeaw?.held)).toBe(false);
+  settled = true;
+  await c.waitFor(() => c.updates(b).some(u => u.update._meta?.codeaw?.held === "failed"));
+  expect(c.text(b)).not.toContain("SENT");
+  await c.request("_codeaw/session/release_prompt", { sessionId: b, promptId });
+  await c.waitFor(() => c.text(b).includes("SENT"));
+});

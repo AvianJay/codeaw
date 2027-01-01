@@ -1110,7 +1110,9 @@ the message starts at once.
   and a message whose `promptId` names a turn from before the stop is refused.
 - Before it starts, the sender's access, the policy, the chat's reasoning effort
   and worker slots are checked again. In an idle chat another app is using, it
-  waits for that app's turn and its messages.
+  waits for that app's turn and its messages. A prompt a device sends while a
+  message waits for a worker slot or another app goes first.
+- A message whose start was cut off by a crash is marked `interrupted`, not sent again.
 - Devices see them like any queued prompt, with `sourceSessionId`, and withdraw
   one with `_codeaw/session/remove_prompt`. `follow_conversation` returns the
   caller's own ones and, in `actions`, what it may do now: `steer_now`,

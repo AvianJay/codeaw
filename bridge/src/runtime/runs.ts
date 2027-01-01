@@ -212,6 +212,13 @@ export class RunLedger {
     this.write(db, run, state === "running" ? previous === "queued" ? "run.started" : "run.resumed" : `run.${state}`, retry);
   }
 
+  /** The user stopped the work of a chat; none of these waiting runs may start any more, also after a crash right now. */
+  stop(session: string, waiting: string[]): void {
+    this.deliveries.stop(session, db => {
+      for (const id of waiting) { const run = this.read(db, id); if (run?.state === "queued") this.change(db, run, "cancelled"); }
+    });
+  }
+
   /** Whether a waiting message may start now as far as worker slots go. */
   hasSlot(id: string, high: boolean): boolean {
     return this.access(db => { const run = this.read(db, id); return !run || hasSlot(db, run, this.policy, high); }) ?? true;

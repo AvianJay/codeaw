@@ -195,7 +195,8 @@ export class MessageIndex {
   }
 
   private entry(e: LogEntry, at: number): void {
-    if (this.importing && (e.kind === "event" || e.update.sessionUpdate !== "user_message_chunk")) this.finish(at);
+    // Notices such as usage can come in the middle of a message; these cannot.
+    if (this.importing && (e.kind === "event" ? e.event.type === "state" : /^(agent_(message|thought)_chunk|tool_call(_update)?)$/.test(e.update.sessionUpdate))) this.finish(at);
     if (e.kind === "event") {
       const event = e.event;
       if (event.type === "dequeued") {
@@ -363,15 +364,17 @@ export class MessageIndex {
     if (at > this.next) throw new ToolError("Invalid transcript cursor");
     const found = new Map<Message, { start: number; text: string; tools: Tool[] }>();
     let texts = 0, room = budget, i = lowerBound(units, at), end: [number, number] = [this.next, 0];
-    for (; i < units.length; i++) {
+    // One log entry can add several units. An offset counts through the text of all of them.
+    for (let base = 0; i < units.length; i++) {
       const unit = units[i];
-      const skip = unit.at === at ? offset : 0;
-      if (skip > unit.text.length) throw new ToolError("Invalid transcript cursor");
+      base = units[i - 1]?.at === unit.at ? base + units[i - 1].text.length : 0;
+      const skip = unit.at === at ? Math.min(Math.max(offset - base, 0), unit.text.length) : 0;
+      if (unit.at === at && units[i + 1]?.at !== at && offset > base + unit.text.length) throw new ToolError("Invalid transcript cursor");
       if (!wanted(unit.message)) continue;
       let part = found.get(unit.message);
       if (!part) {
         if (!unit.tool && !unit.attachment && !unit.text.slice(skip)) continue;
-        if (room <= 0 || (!unit.tool && texts >= limit)) { end = [unit.at, skip]; break; }
+        if (room <= 0 || (!unit.tool && texts >= limit)) { end = [unit.at, base + skip]; break; }
         if (!unit.tool) texts++;
         found.set(unit.message, part = { start: unit.start + skip, text: "", tools: [] });
       }
@@ -380,7 +383,7 @@ export class MessageIndex {
       if (stop < unit.text.length && stop > skip && high(unit.text, stop)) stop--;
       part.text += unit.text.slice(skip, stop);
       room -= stop - skip;
-      if (stop < unit.text.length) { end = [unit.at, stop]; break; }
+      if (stop < unit.text.length) { end = [unit.at, base + stop]; break; }
     }
     const items = [...found].filter(([m, p]) => p.text || p.tools.length || (!m.length && m.attachments)).map(([message, part]) => ({ message, ...part }));
     return {

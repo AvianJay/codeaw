@@ -167,6 +167,19 @@ it("hides injected context however it was cut into chunks, and says when text is
   expect(text("<system-reminder>a <system-reminder>b</system-reminder> PRIVATE</system-reminder>", "hi")).toBe("user: hi");
   expect(text("is 1 ", "<")).toBe("user: is 1 <");
   expect(text("visible\r# AGENTS.md instructions for D:/x", "\nactual question")).toContain("actual question");
+  const noticed = chunk(new Log(), "<system-rem", { mid: "m" }).update({ sessionUpdate: "usage_update" });
+  expect(chunk(noticed, "inder>PRIVATE</system-reminder>OK", { mid: "m" }).text()).toEqual(["user: OK"]);
+  // Two messages that begin to show at the same log entry, page by page.
+  for (const query of [{ limit: 1 }, { maxChars: 3 }]) {
+    const log = chunk(new Log(), "is 1 <", { mid: "m" }).say(undefined, "a", "answer");
+    let all = "", cursor: string | undefined, pages = 0;
+    for (let page = log.read({ order: "oldest", ...query }); ; page = log.read({ ...query, cursor })) {
+      for (const m of page.messages) all += m.text;
+      if (!page.hasMore || ++pages > 20) break;
+      cursor = page.nextCursor;
+    }
+    expect([all, pages < 20]).toEqual(["is 1 <answer", true]);
+  }
   // What someone typed in Codeaw is theirs.
   expect(new Log().user("1", "why <system-reminder>x</system-reminder>?").begin("1").text()).toEqual(["user: why <system-reminder>x</system-reminder>?"]);
 });

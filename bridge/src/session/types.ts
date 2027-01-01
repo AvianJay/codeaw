@@ -64,6 +64,8 @@ export type LogEntry = UpdateEntry | EventEntry;
 
 /** Persisted per-session metadata (`meta.json`). */
 export interface SessionMeta {
+  /** Another app wrote to the chat and that was not read yet; `updatedAt` no longer tells. */
+  unread?: boolean;
   id: string;
   agentId: string;
   backendId: string;
