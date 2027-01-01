@@ -1,22 +1,43 @@
-name: Codeaw v0.1.0 release validation
+name: Create v0.1.0 release tag
 on:
   push:
     branches: [release-validation/v0.1.0]
+
 permissions:
-  contents: read
+  contents: write
+  actions: write
+  pull-requests: read
+
 jobs:
-  debug:
+  tag-and-dispatch:
+    name: Create verified tag and start existing release build
     runs-on: ubuntu-latest
-    timeout-minutes: 10
-    defaults:
-      run:
-        working-directory: bridge
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: v0.1.0
+      RELEASE_SHA: 02057b4302ce7fab75a7495b173e8b71adfa0ec8
+      REVIEWED_SHA: e3cb9287d7eb13299bbf3a9d398999ea3cf17a5a
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-node@v6
-        with:
-          node-version: '24'
-          cache: npm
-          cache-dependency-path: bridge/package-lock.json
-      - run: npm ci
-      - run: npm test -- test/codex-desktop.test.ts -t 'replays saved desktop history|loads saved desktop history' --maxWorkers=1 --reporter=verbose
+      - name: Verify merged and tested candidate, create only the immutable tag, dispatch build
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GH_REPO" == "AvianJay/codeaw" ]]
+          [[ "$(gh api "repos/$GH_REPO/branches/master" --jq .commit.sha)" == "$RELEASE_SHA" ]]
+          [[ "$(gh api "repos/$GH_REPO/pulls/25" --jq .merged)" == true ]]
+          [[ "$(gh api "repos/$GH_REPO/pulls/25" --jq .merge_commit_sha)" == "$RELEASE_SHA" ]]
+          [[ "$(gh api "repos/$GH_REPO/actions/runs/53156808283" --jq .head_sha)" == "$REVIEWED_SHA" ]]
+          [[ "$(gh api "repos/$GH_REPO/actions/runs/53156808283" --jq .conclusion)" == success ]]
+          [[ "$(gh api "repos/$GH_REPO/git/commits/$RELEASE_SHA" --jq .tree.sha)" == "$(gh api "repos/$GH_REPO/git/commits/$REVIEWED_SHA" --jq .tree.sha)" ]]
+          if existing="$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq .object.sha 2>/dev/null)"; then
+            [[ "$existing" == "$RELEASE_SHA" ]]
+          else
+            gh api --method POST "repos/$GH_REPO/git/refs" -f ref="refs/tags/$TAG" -f sha="$RELEASE_SHA" --jq .ref
+          fi
+          [[ "$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq .object.sha)" == "$RELEASE_SHA" ]]
+          # GITHUB_TOKEN-created refs do not trigger ordinary push workflows.
+          # Dispatch the existing tag-aware release build explicitly, not a release
+          # record: the build publishes the stable release only after packaging.
+          gh api --method POST "repos/$GH_REPO/actions/workflows/build.yml/dispatches" -f ref="$TAG"
