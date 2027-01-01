@@ -1,6 +1,6 @@
 import { RuntimeDenied, reserve, changeEffort, hasSlot, budgetView, startAttempt, charge, recordTools, report, type Policy, type providerFailure } from "./budget.js";
 import { Controls, reconcileLost } from "./controls.js";
-import { Delegations, audit, type Delegation } from "./delegation.js";
+import { Delegations, PEER_SLOT, audit, type Delegation } from "./delegation.js";
 import { Deliveries, type DelegatedStop, type HoldReason } from "./deliveries.js";
 import { logger } from "../util/log.js";
 import type { SessionMeta } from "../session/types.js";
@@ -11,7 +11,7 @@ const PEER_CHILD_PAGE_SIZE = 64;
 export interface PeerChildCursor { after: number; through: number }
 type Kind = "interactive" | "scheduled" | "background" | "delegated" | "observed";
 type State = "queued" | "running" | "waiting" | "paused" | "cancelling" | "completed" | "failed" | "cancelled" | "interrupted";
-type Reason = ReturnType<typeof providerFailure> | "budget" | "timeout" | "approval" | "input" | "quota" | "blocked" | "superseded" | "shutdown" | "restart" | "disconnected" | "delegator";
+type Reason = ReturnType<typeof providerFailure> | "budget" | "timeout" | "approval" | "input" | "quota" | "blocked" | "superseded" | "shutdown" | "restart" | "disconnected" | "delegator" | "incomplete";
 type Session = Pick<SessionMeta, "id" | "agentId" | "backendId">;
 interface Links {
   parentRunId?: string;
@@ -355,9 +355,12 @@ export class RunLedger {
         throw new RuntimeDenied("Expected an active interactive root");
       }
       if (policy) {
-        // What waits behind a turn in the same chat never runs beside it.
-        const counts = db.prepare(`SELECT COUNT(*) AS used, SUM(status IN ('uncertain','admitted') AND (session IS NULL OR session<>?)) AS active
-          FROM peer_children WHERE policy=? AND status!='rejected'`).get(behind ?? "", policy.id)!;
+        // All work in one known chat is serialized. Each unconfirmed admission still
+        // occupies a separate slot until its destination is known.
+        const counts = db.prepare(`SELECT COUNT(*) AS used, COUNT(DISTINCT CASE
+          WHEN status IN ('uncertain','admitted') AND (session IS NULL OR session<>?)
+          THEN ${PEER_SLOT} END) AS active
+          FROM peer_children c WHERE policy=? AND status!='rejected'`).get(behind ?? "", policy.id)!;
         if (Number(counts.used) >= policy.maxTasks) throw new RuntimeDenied("Delegation policy task limit reached");
         if (Number(counts.active) >= policy.maxConcurrency) throw new RuntimeDenied("Delegation policy concurrency limit reached");
       }

@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { openDatabase, type Database } from "../src/runtime/sqlite.js";
+import { RunLedger } from "../src/runtime/runs.js";
 import { SessionStore } from "../src/session/store.js";
 import { BRIDGE_DIR, promptText, startTestBridge, TestClient, type TestBridge } from "./helpers.js";
 
@@ -55,7 +56,9 @@ it("recovers premature dequeues as held, retracts the false starts on replay, an
     if (!pass) continue;
     expect(manager.removePrompt({ sessionId: b, promptId: first.promptId })).toEqual({ removed: true });
     expect(manager.releasePrompt({ sessionId: b, promptId: second.promptId })).toEqual({ released: true });
-    await c.waitFor(() => manager.runDetails({ sessionId: b, runId: second.runId }).run.state === "completed");
+    // The ledger commits before the last chunks and end event reach the WebSocket.
+    await c.waitFor(() => c.events(b, "state").some(e => e.event.completedTurn?.promptId === second.promptId));
+    expect(manager.runDetails({ sessionId: b, runId: second.runId }).run.state).toBe("completed");
     expect(c.text(b)).toBe("RELEASE");
   }
   const { c, manager, load } = await restart();
@@ -153,8 +156,66 @@ it("never retries a background answer whose steering acknowledgement was lost", 
   expect(manager.listRuns({ sessionId: b }).runs.filter(r => r.attempt > 0)).toHaveLength(2);
 });
 
-it("remembers unread external history across close, further logging and process exit, and clears it after import", async () => {
-  const { b, at } = crash("unread", (_, { b, at }, store) => {
+it("recovers a refused insertion as one answer, not a cancelled card and a duplicate", async () => {
+  const { b, answered } = crash("steering-refused", (db, { answered }) => {
+    expect(db.prepare("SELECT json_extract(value,'$.delivery') AS state FROM questions WHERE id=?").get(answered)?.state).toBe("waiting");
+  });
+  for (let pass = 0; pass < 2; pass++) {
+    const { manager, c, load } = await restart();
+    await load(b);
+    await c.waitFor(() => c.text(b).includes("Answer: MAYBE"));
+    await c.waitFor(() => manager.listRuns({ sessionId: b }).runs[0].state === "completed");
+    expect(manager.mcpListQuestions(b).questions.find(q => q.questionId === answered)).toMatchObject({ delivery: "sent" });
+    expect(c.text(b, "user_message_chunk").match(/Answer: MAYBE/g)).toHaveLength(1);
+    expect(c.text(b).match(/Answer: MAYBE/g)).toHaveLength(1);
+    expect(c.events(b, "dequeued").map(e => !!e.event.cancelled)).toEqual([false]);
+    expect(manager.listRuns({ sessionId: b }).runs).toHaveLength(2);
+  }
+});
+
+it("a locked ledger cannot turn a durable delivery into a withdrawal during replay", async () => {
+  const { b, runId, promptId } = crash("before-start");
+  const writer = new RunLedger(path.join(home, "data"));
+  expect(writer.available).toBe(true);
+  try {
+    const reader = await startTestBridge({ home, mcpHttp: true, mcp: { conversations: true } });
+    try {
+      const c = await TestClient.connect(reader.url, reader.tokenFor("read-only"));
+      try {
+        expect(c.init._meta.codeaw.runActivity).toBe(false);
+        await c.request("session/load", { sessionId: b, cwd: home, mcpServers: [] });
+        expect(c.events(b, "dequeued")).toHaveLength(0);
+      } finally { c.close(); }
+    } finally { await reader.stop(); }
+  } finally { writer.close(); }
+  const { manager, c, load } = await restart();
+  await load(b);
+  expect(manager.runDetails({ sessionId: b, runId }).run).toMatchObject({ state: "queued", attempt: 0 });
+  expect(manager.releasePrompt({ sessionId: b, promptId })).toEqual({ released: true });
+  await c.waitFor(() => c.text(b) === "BOUNDARY");
+});
+
+it("new agent messages cannot jump a restart hold even if no turn had ever started", async () => {
+  const { a, b, promptId } = crash("before-start");
+  const { manager, c, load } = await restart();
+  await load(b);
+  expect(await manager.mcpQueueMessage(a, b, "echo SECOND")).toMatchObject({ status: "held" });
+  expect(manager.listRuns({ sessionId: b }).runs.map(r => r.attempt)).toEqual([0, 0]);
+  expect(manager.releasePrompt({ sessionId: b, promptId })).toEqual({ released: true });
+  await c.waitFor(() => c.text(b) === "BOUNDARYSECOND");
+});
+
+it("keeps a refusal durable even before the transcript records it", async () => {
+  const { a, b, id } = crash("incomplete", (db, { id }) => {
+    expect(db.prepare("SELECT json_extract(snapshot,'$.reason') AS reason FROM runs WHERE id=?").get(id)?.reason).toBe("incomplete");
+  });
+  const { manager } = await restart();
+  expect(manager.runDetails({ sessionId: b, runId: id }).run.reason).toBe("incomplete");
+  expect(await manager.mcpQueueMessage(a, b, "echo LATER")).toMatchObject({ status: "held" });
+});
+
+it.each(["unread", "unread-live"])("remembers external history across logging and exit, and clears it after import: %s", async point => {
+  const { b, at } = crash(point, (_, { b, at }, store) => {
     const meta = store.readMeta(b)!;
     expect(meta.updatedAt > at).toBe(true);
     expect(meta.unread).toBe(true);

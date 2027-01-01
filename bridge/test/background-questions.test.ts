@@ -1,11 +1,13 @@
 import fs from "node:fs";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
+import { openDatabase } from "../src/runtime/sqlite.js";
 import { newFakeSession, promptText, startTestBridge, TestClient, type TestBridge, type TestBridgeOptions } from "./helpers.js";
 
 let tb: TestBridge | undefined;
 const clients: TestClient[] = [];
 const homes: string[] = [];
 afterEach(async () => {
+  vi.restoreAllMocks();
   for (const client of clients.splice(0)) client.close();
   await tb?.stop(); tb = undefined;
   for (const home of homes.splice(0)) fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
@@ -55,6 +57,114 @@ it("returns at once, lets the agent work on, and inserts the answer into the run
   const bubble = c.updates(s).find(u => u.update._meta?.codeaw?.answer)!.update;
   expect(bubble._meta.codeaw.answer).toEqual({ questionId: reply.questionId, question: question.question, action: "accept", answer: "PostgreSQL" });
   expect((await call(s, "user_questions", {})).questions).toMatchObject([{ status: "answered", answer: "PostgreSQL", delivery: "sent" }]);
+});
+
+it("never hands an answer to steering if SQLite could not commit its attempt marker", async () => {
+  await start({ keepHome: true, steering: true });
+  const { home, bridge } = tb!;
+  homes.push(home);
+  let c = await connect();
+  const s = (await newFakeSession(c, home)).sessionId;
+  const running = prompt(c, s, "slow 200").catch(() => undefined);
+  await c.waitFor(() => c.text(s).length > 0);
+  const { manager } = bridge, { runs } = manager as any;
+  const { questionId } = manager.mcpAskLater(s, "Database?", { responseDelivery: "auto", expiresInMinutes: 30 });
+  const requests = vi.spyOn(bridge.registry.get("fake"), "request");
+  runs.db.exec(`CREATE TEMP TRIGGER refuse_attempt BEFORE UPDATE ON questions
+    WHEN json_extract(NEW.value,'$.delivery')='attempting' BEGIN SELECT RAISE(ABORT,'simulated failure'); END`);
+  manager.answerQuestion({ id: "test", deviceName: "phone" } as any, { questionId, action: "accept", answer: "ONCE" });
+  expect(runs.available).toBe(false);
+  expect(requests.mock.calls.filter(([method]) => method === "_session/steering")).toHaveLength(0);
+  const db = openDatabase(tb!.loaded.dataDir);
+  try {
+    expect(db.prepare("SELECT json_extract(value,'$.delivery') AS delivery FROM questions WHERE id=?").get(questionId)?.delivery).toBe("waiting");
+  } finally { db.close(); }
+  c.close(); clients.length = 0;
+  await tb!.stop();
+  await running;
+  await start({ home });
+  c = await connect();
+  await c.request("session/load", { sessionId: s, cwd: home, mcpServers: [] });
+  await c.waitFor(() => c.text(s).includes("Answer: ONCE"));
+  await idle(c, s);
+  expect(c.text(s).match(/Answer: ONCE/g)).toHaveLength(1);
+});
+
+it("rejects a stop whose transaction rolled back but still cancels the live provider", async () => {
+  await start();
+  const c = await connect(), s = (await newFakeSession(c, tb!.home)).sessionId;
+  const { manager } = tb!.bridge, { runs } = manager as any;
+  const first = prompt(c, s, "slow 200");
+  await c.waitFor(() => c.text(s).length > 0);
+  const [{ runId }] = manager.listRuns({ sessionId: s }).runs;
+  const { questionId } = manager.mcpAskLater(s, "Should I go on?", { responseDelivery: "auto", expiresInMinutes: 30 });
+  runs.db.exec(`CREATE TEMP TRIGGER refuse_stop BEFORE UPDATE ON questions
+    WHEN NEW.state='cancelled' BEGIN SELECT RAISE(ABORT,'simulated failure'); END`);
+  await expect(c.request("_codeaw/runs/cancel", { sessionId: s, runId })).rejects.toThrow("Stop could not be recorded");
+  expect((await first).stopReason).toBe("cancelled");
+  expect(runs.available).toBe(false);
+  const db = openDatabase(tb!.loaded.dataDir);
+  try {
+    expect(db.prepare("SELECT state FROM questions WHERE id=?").get(questionId)?.state).toBe("pending");
+    expect(db.prepare("SELECT 1 FROM stops WHERE session=?").all(s)).toEqual([]);
+  } finally { db.close(); }
+});
+
+it("withdraws only this client's form on detach and redispatches it on the same connection", async () => {
+  await start();
+  const c = await connect(), s = (await newFakeSession(c, tb!.home)).sessionId;
+  const signals: AbortSignal[] = [];
+  c.elicitationAnswer = (_params, signal) => { signals.push(signal); return new Promise(() => undefined); };
+  await prompt(c, s, `mcp ask_user ${JSON.stringify(question)}`);
+  await c.waitFor(() => signals.length === 1);
+  const { questionId } = forms(c)[0]._meta.codeaw;
+  await c.notify("_codeaw/session/detach", { sessionId: s });
+  await c.waitFor(() => signals[0].aborted);
+  await c.request("session/load", { sessionId: s, cwd: tb!.home, mcpServers: [] });
+  await c.waitFor(() => signals.length === 2);
+  expect(forms(c)[1]._meta.codeaw.questionId).toBe(questionId);
+  expect(signals[1].aborted).toBe(false);
+  const { manager } = tb!.bridge;
+  c.close();
+  await c.waitFor(() => manager.clientCount === 0);
+  expect((manager as any).questions.open.get(questionId).dispatched.size).toBe(0);
+  expect(manager.inbox().pending).toMatchObject([{ requestId: questionId }]);
+});
+
+it("an explicit after-turn answer never takes over an autonomous Codex goal or prematurely starts its queue", async () => {
+  await start({ steering: true });
+  const c = await connect(), { manager } = tb!.bridge;
+  const s = (await newFakeSession(c, tb!.home)).sessionId, source = (await newFakeSession(c, tb!.home)).sessionId;
+  const status = (type: string) => manager.onUpdate("fake", { sessionId: s.slice(5),
+    update: { sessionUpdate: "session_info_update", _meta: { codex: { threadStatus: { type } } } } as any });
+  status("active");
+  await c.waitFor(() => manager.activitySnapshot(s)?.state === "running");
+  const [observed] = manager.listRuns({ sessionId: s }).runs;
+  const { questionId } = manager.mcpAskLater(s, "Next?", { responseDelivery: "after_turn", expiresInMinutes: 30 });
+  await manager.mcpQueueMessage(source, s, "echo FIRST");
+  manager.answerQuestion({ id: "x", deviceName: "phone" } as any, { questionId, action: "accept", answer: "SECOND" });
+  expect(manager.listRuns({ sessionId: s }).runs.map(r => r.state)).toEqual(["queued", "queued", "running"]);
+  expect(manager.activitySnapshot(s)?.turnPromptId).toBe(observed.promptId);
+  status("idle");
+  await c.waitFor(() => c.text(s).includes("Answer: SECOND"));
+  await idle(c, s);
+  expect(c.text(s)).toMatch(/^FIRST.*Answer: SECOND/s);
+});
+
+it("drains a user's answer when a Claude autonomous cycle dies without a managed prompt", async () => {
+  await start();
+  const c = await connect(), { manager, registry } = tb!.bridge, agent = registry.get("fake");
+  const s = (await newFakeSession(c, tb!.home)).sessionId;
+  const describe = agent.describe.bind(agent);
+  vi.spyOn(agent, "describe").mockImplementation(() => ({ ...describe(), agentInfo: { name: "@agentclientprotocol/claude-agent-acp", version: "0.85.0" } }));
+  manager.onUpdate("fake", { sessionId: s.slice(5), update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "observed" } } });
+  const { questionId } = manager.mcpAskLater(s, "Next?", { responseDelivery: "after_turn", expiresInMinutes: 30 });
+  manager.answerQuestion({ id: "x", deviceName: "phone" } as any, { questionId, action: "accept", answer: "RESUME" });
+  expect(manager.listRuns({ sessionId: s }).runs.map(r => r.state)).toEqual(["queued", "running"]);
+  await agent.stop("test autonomous exit");
+  await c.waitFor(() => c.text(s).includes("Answer: RESUME"));
+  await idle(c, s);
+  expect(manager.listRuns({ sessionId: s }).runs.map(r => r.state)).toEqual(["completed", "failed"]);
 });
 
 it("queues the answer behind a turn that cannot be steered, and starts a new turn when the agent had finished", async () => {

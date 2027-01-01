@@ -147,6 +147,45 @@ it("tracks the actual last turn even when it produced no final, including comple
   expect(log.read({ cursor: started.nextCursor, role: "user" })).not.toHaveProperty("finalMessageId");
 });
 
+it("indexes optimistic device steering only on acknowledgement, never after a refusal and withdrawal", () => {
+  const log = new Log().user("p", "start").begin("p");
+  const before = log.read().nextCursor;
+  log.user("s", "not sent", { queued: true, steered: true });
+  expect(log.text({ cursor: before })).toEqual([]);
+  log.user("s", "", { queued: true, steered: false }).event({ type: "dequeued", promptId: "s", cancelled: true, removed: true });
+  log.user("other", "sent", { queued: true, steered: true }).user("other", "", { queued: false, steered: true });
+  expect(log.text({ cursor: before, promptId: "p" })).toEqual(["user: sent"]);
+  expect(log.text({ promptId: "s" })).toEqual([]);
+});
+
+it("returns attachment-only answers through forward and final-only cursors, without bytes", () => {
+  const log = new Log().user("p", "picture").begin("p");
+  const cursor = log.read().nextCursor;
+  log.update({ sessionUpdate: "agent_message_chunk", content: { type: "image", mimeType: "image/png", data: "NEVER_SHOW" },
+    _meta: { codeaw: { mid: "image", turnPromptId: "p" } } }).end("p");
+  for (const finalOnly of [false, true]) {
+    const page = log.read({ cursor, finalOnly });
+    expect(page.messages).toEqual([{ id: 1, role: "assistant", promptId: "p", kind: "final", text: "", attachments: 1 }]);
+    expect(page.finalMessageId).toBe(1);
+    expect(log.read({ cursor: page.nextCursor, finalOnly }).messages).toHaveLength(0);
+  }
+});
+
+it("reports tool status changes once to a follower without counting updates as additional calls", () => {
+  const log = new Log().user("t", "task").begin("t").tool("first", "hidden args", { status: "pending" })
+    .tool("second", "hidden args", { status: "in_progress", kind: "read" });
+  const summary = { tools: "summary" as const };
+  const before = log.read(summary);
+  log.update({ sessionUpdate: "tool_call_update", toolCallId: "first", status: "failed", rawOutput: "HIDDEN" })
+    .update({ sessionUpdate: "tool_call_update", toolCallId: "second", status: "completed" });
+  const page = log.read({ ...summary, cursor: before.nextCursor });
+  expect(page.messages).toMatchObject([{ role: "tools", count: 2, tools: ["Tool [failed]", "Read [completed]"] }]);
+  expect(JSON.stringify(page)).not.toContain("HIDDEN");
+  expect(log.read({ ...summary, order: "oldest" }).messages.at(-1).count).toBe(2);
+  log.update({ sessionUpdate: "tool_call_update", toolCallId: "first", status: "failed" });
+  expect(log.read({ ...summary, cursor: page.nextCursor }).messages).toEqual([]);
+});
+
 it("cuts long messages and lets the rest be read", () => {
   const long = "字🎉".repeat(9000);
   const log = new Log().user("1", "x".repeat(20000)).begin("1").say("1", "a", ...(long.match(/[\s\S]{1,3}/g)!)).end("1");

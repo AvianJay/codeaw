@@ -59,6 +59,33 @@ afterEach(async () => {
 });
 
 describe("runtime storage", () => {
+  it("counts distinct remote chats toward concurrency, unknown requests separately, and every task toward the total", () => {
+    const ledger = open(home()), id = ledger.create(session, "root", "interactive")!;
+    ledger.start(id, "root");
+    const policy = {
+      id: randomUUID(), bridgeId: `b_${"f".repeat(32)}`, sourceSessionId: session.id, createdAt: Date.now(), scope: "persistent" as const,
+      agents: ["fake"], workspaces: ["@projectless"], models: ["@default"], reasoning: ["@default"],
+      operations: ["continue_conversation" as const], permissions: ["user" as const], maxTasks: 5, maxConcurrency: 2, maxMinutes: 1,
+    };
+    ledger.delegations.grant(policy, "generation", "device");
+    const reserve = (key: string, behind?: string) => ledger.reservePeerChild(id, key, key, key, policy, "generation", behind);
+    reserve("one");
+    ledger.acceptPeerChild("one", "run1", "peer/A");
+    reserve("two", "peer/A");
+    ledger.acceptPeerChild("two", "run2", "peer/A");
+    expect(ledger.delegations.history()?.policies[0]).toMatchObject({ active: 1, used: 2 });
+    expect(reserve("three")).toBe(id);
+    expect(ledger.delegations.history()?.policies[0]).toMatchObject({ active: 2, used: 3 });
+    expect(() => reserve("four")).toThrow("concurrency");
+    ledger.acceptPeerChild("three", "run3", "peer/B");
+    expect(() => reserve("four")).toThrow("concurrency");
+    expect(reserve("four", "peer/A")).toBe(id);
+    expect(() => reserve("five", "peer/B")).toThrow("concurrency");
+    ledger.acceptPeerChild("four", "run4", "peer/A");
+    expect(reserve("five", "peer/B")).toBe(id);
+    expect(() => reserve("six", "peer/A")).toThrow("task limit");
+  });
+
   it("persists scoped policy authority, revocation and negative receipts, not original payloads", () => {
     const dir = home(), ledger = open(dir);
     const bridgeId = `b_${"f".repeat(32)}`, id = randomUUID();

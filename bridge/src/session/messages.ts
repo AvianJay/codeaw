@@ -29,7 +29,7 @@ const OLDER_SHARE = 4;
 const MIN_PART = 400;
 const MAX_TOOLS = 8;
 
-interface Tool { label: string; kind?: string; status?: string }
+interface Tool { label: string; kind?: string; status?: string; changed?: boolean }
 
 interface Message {
   ordinal: number;
@@ -137,7 +137,7 @@ export class MessageIndex {
   private readonly finals: Unit[] = [];
   private readonly byKey = new Map<string, Message>();
   private readonly waiting = new Map<string, Waiting>();
-  private readonly toolsById = new Map<string, Tool>();
+  private readonly toolsById = new Map<string, { tool: Tool; group: Message }>();
   private readonly turns = new Map<string, Turn>();
   private current?: string;
   private lastEnded?: string;
@@ -176,6 +176,11 @@ export class MessageIndex {
     message.length += text.length;
   }
 
+  private attachment(message: Message, at: number): void {
+    message.attachments++;
+    this.units.push({ at, message, start: message.length, text: "", attachment: true });
+  }
+
   /** Nothing more of a message comes, so the beginning of a tag in it was none. */
   private finish(at: number, next?: Message): void {
     const message = this.importing;
@@ -206,8 +211,9 @@ export class MessageIndex {
       } else if (event.type === "prompt_receipt" && event.status === "read") {
         this.start(event.promptId, this.current ?? event.promptId, at);
       } else if (event.type === "state") {
-        if (event.state === "idle") this.end(event.stopReason, event.completedTurn?.promptId ?? this.current, at);
-        else if (event.turnPromptId && event.turnPromptId !== this.current) {
+        // Native async forms can outlive the turn, leaving the chat at requires_action.
+        if (event.completedTurn || event.state === "idle") this.end(event.stopReason, event.completedTurn?.promptId ?? this.current, at);
+        if (event.state !== "idle" && event.turnPromptId && event.turnPromptId !== event.completedTurn?.promptId && event.turnPromptId !== this.current) {
           this.start(event.turnPromptId, event.turnPromptId, at);
           this.current = event.turnPromptId;
           this.writing = undefined;
@@ -229,7 +235,7 @@ export class MessageIndex {
         let message = this.byKey.get(key);
         if (!message && (text === undefined || text)) this.byKey.set(key, message = this.push("assistant", turnId));
         if (!message) return;
-        if (text === undefined) message.attachments++;
+        if (text === undefined) this.attachment(message, at);
         else this.add(message, at, text);
         this.writing = this.current ? message : undefined;
         if (turnId) {
@@ -242,16 +248,20 @@ export class MessageIndex {
       case "tool_call":
       case "tool_call_update": {
         const known = this.toolsById.get(u.toolCallId);
-        const label = toolLabel(known ? { kind: known.kind, ...u } : u);
+        const label = toolLabel(known ? { kind: known.tool.kind, ...u } : u);
         if (known) {
+          const { tool, group } = known;
           // An update may hold less than the call itself did.
-          if (label && !known.label.startsWith(label) && (u.rawInput || u.locations?.length || u.kind)) known.label = label;
-          if (typeof u.kind === "string") known.kind = u.kind;
-          if (u.status) known.status = u.status;
+          if (label && !tool.label.startsWith(label) && (u.rawInput || u.locations?.length || u.kind)) tool.label = label;
+          if (typeof u.kind === "string") tool.kind = u.kind;
+          if (u.status && u.status !== tool.status) {
+            tool.status = u.status;
+            tool.changed = true;
+            this.units.push({ at, message: group, start: 0, text: "", tool });
+          }
           return;
         }
         const tool: Tool = { label: label ?? "Tool", kind: u.kind ?? undefined, status: u.status ?? undefined };
-        this.toolsById.set(u.toolCallId, tool);
         this.writing = undefined;
         const input = u.rawInput;
         const name = [u._meta?.claudeCode?.toolName, u.title, input?.server === "codeaw" ? `codeaw.${input.tool}` : ""].join(" ");
@@ -259,6 +269,7 @@ export class MessageIndex {
         let group = this.messages.at(-1);
         if (group?.role !== "activity" || group.turn !== this.current) group = this.push("activity", this.current);
         group.tools.push(tool);
+        this.toolsById.set(u.toolCallId, { tool, group });
         this.units.push({ at, message: group, start: 0, text: "", tool });
       }
     }
@@ -279,7 +290,7 @@ export class MessageIndex {
         message.raw = "";
       }
       this.finish(at, message);
-      message.attachments += attachment;
+      if (attachment) this.attachment(message, at);
       this.add(message, at, text);
       this.writing = undefined;
       return;
@@ -293,7 +304,7 @@ export class MessageIndex {
         shown.tail = undefined; shown.raw = ""; // The agent's own copy of it.
       }
       if (meta.steered === true) shown.uncertain = undefined;
-      shown.attachments += attachment;
+      if (attachment) this.attachment(shown, at);
       this.add(shown, at, text);
       return;
     }
@@ -303,7 +314,8 @@ export class MessageIndex {
     waiting.attachments += attachment;
     waiting.meta = { ...waiting.meta, ...meta };
     this.waiting.set(promptId, waiting);
-    if (meta.queued === true && meta.steered !== true) return;
+    // Some device clients optimistically say steered while the agent can still refuse.
+    if (meta.queued === true) return;
     this.start(promptId, meta.steered === true ? this.current ?? promptId : promptId, at);
     // An insertion whose acknowledgement was lost ends with neither flag set.
     if (meta.queued === false && meta.steered !== true && waiting.parts.length && !text) this.byKey.get(`u:${promptId}`)!.uncertain = true;
@@ -337,7 +349,7 @@ export class MessageIndex {
     if (stopReason !== "end_turn" || !turn.last || turn.toolAfter) return;
     turn.final = turn.last;
     turn.finalAt = at;
-    this.finals.push({ at, message: turn.last, start: 0, text: turn.last.parts.join("") });
+    this.finals.push({ at, message: turn.last, start: 0, text: turn.last.parts.join(""), attachment: !turn.last.length && !!turn.last.attachments });
   }
 
   /** The requested turn (otherwise the latest turn), not the latest turn that happened to have an answer. */
@@ -374,7 +386,7 @@ export class MessageIndex {
   /** What was added from a log position on, in the order it was added. */
   private forward(wanted: (m: Message) => boolean, limit: number, budget: number, epoch: string, at: number, offset: number, units: Unit[]) {
     if (at > this.next) throw new ToolError("Invalid transcript cursor");
-    const found = new Map<Message, { start: number; text: string; tools: Tool[] }>();
+    const found = new Map<Message, { start: number; text: string; tools: Set<Tool>; attachment?: boolean }>();
     let texts = 0, room = budget, i = lowerBound(units, at), end: [number, number] = [this.next, 0];
     // One log entry can add several units. An offset counts through the text of all of them.
     for (let base = 0; i < units.length; i++) {
@@ -388,16 +400,18 @@ export class MessageIndex {
         if (!unit.tool && !unit.attachment && !unit.text.slice(skip)) continue;
         if (room <= 0 || (!unit.tool && texts >= limit)) { end = [unit.at, base + skip]; break; }
         if (!unit.tool) texts++;
-        found.set(unit.message, part = { start: unit.start + skip, text: "", tools: [] });
+        found.set(unit.message, part = { start: unit.start + skip, text: "", tools: new Set() });
       }
-      if (unit.tool) { part.tools.push(unit.tool); continue; }
+      if (unit.tool) { part.tools.add(unit.tool); continue; }
+      if (unit.attachment) part.attachment = true;
       let stop = Math.min(unit.text.length, skip + Math.max(room, 0));
       if (stop < unit.text.length && stop > skip && high(unit.text, stop)) stop--;
       part.text += unit.text.slice(skip, stop);
       room -= stop - skip;
       if (stop < unit.text.length) { end = [unit.at, base + stop]; break; }
     }
-    const items = [...found].filter(([m, p]) => p.text || p.tools.length || (!m.length && m.attachments)).map(([message, part]) => ({ message, ...part }));
+    const items = [...found].filter(([, p]) => p.text || p.tools.size || p.attachment)
+      .map(([message, part]) => ({ message, ...part, tools: [...part.tools] }));
     return {
       messages: this.render(items),
       hasMore: i < units.length, nextCursor: `m:${epoch}:${end[0]}:${end[1]}`,
@@ -462,7 +476,7 @@ export class MessageIndex {
       const named = m.turn && m.turn !== turn ? { promptId: m.turn } : {};
       turn = m.turn;
       if (m.role === "activity") {
-        const shown = tools.slice(-MAX_TOOLS).map(t => t.status && /^(pending|in_progress|failed)$/.test(t.status) ? `${t.label} [${t.status}]` : t.label);
+        const shown = tools.slice(-MAX_TOOLS).map(t => t.status && (/^(pending|in_progress|failed)$/.test(t.status) || (t.changed && t.status === "completed")) ? `${t.label} [${t.status}]` : t.label);
         return { role: "tools" as const, ...named, count: tools.length, tools: shown };
       }
       const info = m.role === "assistant" && m.turn ? this.turns.get(m.turn) : undefined;

@@ -1155,7 +1155,8 @@ the message starts at once.
   running turn to end.
 - `role`, `promptId` (one turn) and `finalOnly` filter; `tools: "summary"` adds
   tool names, the files they touched and states, but no command lines, searches
-  or addresses.
+  or addresses. A forward read reports status changes to calls already seen.
+  Attachment-only messages include a count, not the attachment bytes.
 - A forward cursor reaching a turn's completion may return `finalMessageId`
   even if the entire answer had already streamed. It identifies the requested
   turn (or the latest turn), never an earlier success when that turn failed,
@@ -1188,7 +1189,11 @@ Question ID: 3f0c…
 
 With `responseDelivery: "auto"` it is inserted into the running turn if the
 agent can take it, otherwise queued, or starts a turn in an idle chat.
-`after_turn` always makes it a turn of its own. Declining is delivered too;
+`after_turn` always makes it a turn of its own, including while a Codex goal
+is running. A steering attempt is recorded before the agent sees the answer:
+only a confirmed refusal can fall back to a queued delivery. A queued answer
+paused by a delegator's stop is reported as `delivery: "held"`.
+Declining is delivered too;
 dismissing the form tells a running agent only, and never starts a turn.
 Stopping the chat withdraws its open questions, and an expired one is logged as
 `elicitation_resolved` with `expired: true`. An answer whose delivery was cut off

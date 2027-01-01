@@ -97,8 +97,8 @@ export interface Turn {
   cancelled?: boolean;
   /** A delegated stop does not withdraw the user's own answer. */
   scopedStop?: boolean;
-  /** `waited`: a message sent ahead, whose sender's access has to be looked at again. */
-  delegation?: { source: string; permissions: DelegatedPermissions; policy?: Delegation; waited?: boolean; answer?: boolean };
+  /** User answers inherit the worker's limits, not the original sender's right to control them. */
+  delegation?: { source: string; permissions: DelegatedPermissions; policy?: Delegation; followUp?: FollowUp["kind"] };
   /** The run a follow-up waited for. */
   after?: string;
   promptId: string;
@@ -159,6 +159,8 @@ export class BridgeSession {
   desktop?: DesktopState;
   observedDesktopRun?: string;
   queue: QueuedPrompt[] = [];
+  /** Invalidates fallback sends that were still waiting on the agent when the entire chat was stopped. */
+  sessionStops = 0;
   readonly steering = new Set<string>();
   dequeues?: Map<string, Extract<CodeawEvent, { type: "dequeued" }>>;
   readonly pending = new Map<string, PendingRequest>();
@@ -181,7 +183,7 @@ export class BridgeSession {
   midRun?: { type: string; mid: string; parent?: string };
   lastActivity = Date.now();
   stale = false;
-  emitted?: { state: TurnState; queued: number; desktopConnected?: boolean; nativeTurnId?: string };
+  emitted?: { state: TurnState; queued: number; desktopConnected?: boolean; nativeTurnId?: string; promptId?: string };
   metaTimer?: NodeJS.Timeout;
   /** The thread status codex-acp last reported; undefined when the thread is not open there. */
   threadStatus?: string;
@@ -243,6 +245,13 @@ function uuidFrom(value: unknown): string {
 }
 
 const followUpStatus = (row: DeliveryRow | undefined) => row?.state === "queued" && row.held ? "held" : row?.state ?? "running";
+
+function answerPayload(q: Question) {
+  const action = q.state === "answered" ? "accept" : q.state === "declined" ? "decline" : "cancel";
+  const meta = { answer: { questionId: q.id, question: q.question, action, ...(q.answer !== undefined ? { answer: q.answer } : {}) } };
+  const followUp: FollowUp = { kind: "answer", ...q.delegation };
+  return { text: answerText(q), meta, followUp };
+}
 
 /** Commands whose acceptance reserves and creates a run on the other Bridge. */
 const startsTurn = (cmd: PeerCommand): cmd is Extract<PeerCommand, { name: "continue_conversation" | "steer_conversation" }> =>
@@ -329,7 +338,7 @@ function modeOf(meta: SessionMeta): string | undefined {
 export class SessionManager implements AgentHandlers, McpHost {
   private readonly sessions = new Map<string, BridgeSession>();
   private readonly deleting = new Set<string>();
-  private readonly clients = new ClientRegistry();
+  private readonly clients = new ClientRegistry((s, c) => this.questions.detach(s.id, c.id));
   private readonly importing = new Map<string, Promise<BridgeSession>>();
   private readonly rebuilding = new Map<string, Promise<BridgeSession>>();
   /** The transcript line each chat was last brought up to date with. */
@@ -1133,7 +1142,8 @@ export class SessionManager implements AgentHandlers, McpHost {
 
   /** To be called before something is logged in an idle chat: the log's time then no longer tells that another app wrote later. */
   private noteUnread(s: BridgeSession): void {
-    if (!s.meta.unread && !s.turn && !s.activating && this.passive(s) && this.movedElsewhere(s)) this.setUnread(s, true);
+    if (s.meta.unread || s.turn || s.activating || s.meta.connection === "desktop") return;
+    if (this.passive(s) ? this.movedElsewhere(s) : this.desktopWroteSince(s)) this.setUnread(s, true);
   }
 
   /**
@@ -1250,7 +1260,7 @@ export class SessionManager implements AgentHandlers, McpHost {
       return fresh;
     } finally {
       for (const c of subscribers) {
-        if (!this.clients.attachedTo.has(c)) continue; // disconnected meanwhile
+        if (!this.clients.attachedTo.get(c)?.has(s)) continue; // detached or disconnected meanwhile
         // After a failed import they keep what they show; their next open imports again.
         if (fresh) await this.attach(c, fresh, { mode: "full", complete: true });
         else s.subscribers.add(c);
@@ -1674,7 +1684,7 @@ export class SessionManager implements AgentHandlers, McpHost {
   /** Whether a chat may still receive work from the one that sent it. */
   private checkDelegated(delegation: NonNullable<Turn["delegation"]>, meta: SessionMeta, execution: boolean) {
     if (delegation.policy) return this.checkPeerTarget(delegation.policy, meta, execution);
-    if (!delegation.waited) return;
+    if (delegation.followUp !== "message") return;
     if (meta.peerOwner) {
       if (meta.peerOwner !== delegation.source) throw new ToolError("This chat belongs to another source");
       return;
@@ -1939,7 +1949,7 @@ export class SessionManager implements AgentHandlers, McpHost {
     if (!turn?.runId || turn.cancelled || !turn.dispatched || chat.state !== "running" || chat.stale || chat.mcpSettingInProgress) {
       return "The target must have a running turn that is not waiting for user action";
     }
-    if (turn.delegation?.answer || ((turn.delegation || !(source instanceof BridgeSession)) && turn.delegation?.source !== source.id)) {
+    if (turn.delegation?.followUp === "answer" || ((turn.delegation || !(source instanceof BridgeSession)) && turn.delegation?.source !== source.id)) {
       return "Only the delegating chat can steer this turn";
     }
     const run = this.runs.get(turn.runId);
@@ -2000,7 +2010,7 @@ export class SessionManager implements AgentHandlers, McpHost {
       return { promptId, ...this.removePrompt({ sessionId: chat.id, promptId }) };
     }
     const turn = chat.turn;
-    if (!turn?.runId || turn.promptId !== promptId || turn.delegation?.source !== source || turn.delegation.answer) {
+    if (!turn?.runId || turn.cancelled || turn.promptId !== promptId || turn.delegation?.source !== source || turn.delegation.followUp === "answer") {
       throw new ToolError("No matching turn or queued message from this chat");
     }
     const dropped = chat.queue.filter(q => q.followUp?.kind === "message" && q.followUp.source === source).length;
@@ -2061,7 +2071,7 @@ export class SessionManager implements AgentHandlers, McpHost {
     const busy = chat.state !== "idle" || chat.queued > 0;
     return [
       ...(canSteer ? ["steer_now"] : []), ...(busy && !stopping ? ["queue_after_turn"] : []), ...(busy ? [] : ["continue"]),
-      ...(turn && !stopping && turn.delegation?.source === source.id && !turn.delegation.answer ? ["cancel_turn"] : []),
+      ...(turn && !stopping && turn.delegation?.source === source.id && turn.delegation.followUp !== "answer" ? ["cancel_turn"] : []),
       ...(chat.queue.some(q => q.followUp?.kind === "message" && q.followUp.source === source.id) ? ["cancel_queued"] : []),
     ];
   }
@@ -2234,6 +2244,7 @@ export class SessionManager implements AgentHandlers, McpHost {
       this.saveMeta(chat, true);
     } finally {
       chat.mcpSettingInProgress = false;
+      this.startNext(chat);
     }
     return this.mcpGetSettings(source, target, peer);
   }
@@ -2675,7 +2686,11 @@ export class SessionManager implements AgentHandlers, McpHost {
         q.reject(acp.RequestError.internalError(undefined, `Agent ${detail}`));
       }
       if (s.turn) this.appendEvent(s, { type: "error", message: `Agent process ${detail}` });
-      this.finishAutonomousTurn(s, "error");
+      if (s.turn?.autonomous) {
+        this.finishAutonomousTurn(s, "error");
+        // An observed cycle has no runTurn promise to drain waiting answers on exit.
+        setImmediate(() => this.startNext(s));
+      }
     }
   }
 
@@ -2728,8 +2743,11 @@ export class SessionManager implements AgentHandlers, McpHost {
       const receipts = this.receiptStates(s), dequeues = this.dequeueStates(s);
       for (const [promptId, queued] of waiting) {
         if (queued && !dequeues.has(promptId) && !s.queue.some(q => q.promptId === promptId) && receipts.get(promptId) !== "read") {
-          this.noteUnread(s);
           const run = this.runs.find(s.id, promptId);
+          // A locked ledger is not an empty ledger. A synthetic cancellation would
+          // become a permanent withdrawal on the next healthy restart.
+          if (!this.runs.available || run?.state === "queued") continue;
+          this.noteUnread(s);
           // A start committed just before the process died might have reached the agent.
           const started = run && run.attempt > 0;
           this.appendEvent(s, { type: "dequeued", promptId, ...(!started ? { cancelled: true } : {}) });
@@ -2762,9 +2780,9 @@ export class SessionManager implements AgentHandlers, McpHost {
     return entry;
   }
 
-  private appendEvent(s: BridgeSession, event: CodeawEvent): void {
+  private appendEvent(s: BridgeSession, event: CodeawEvent, preserveMessage = false): void {
     if (event.type === "elicitation_resolved" && !s.entries) this.ensureEntries(s, event.requestId);
-    if (event.type !== "dequeued" && event.type !== "prompt_receipt") s.midRun = undefined;
+    if (!preserveMessage && event.type !== "dequeued" && event.type !== "prompt_receipt") s.midRun = undefined;
     if (event.type === "dequeued") this.dequeueStates(s).set(event.promptId, event);
     this.append(s, { kind: "event", event });
   }
@@ -2869,19 +2887,21 @@ export class SessionManager implements AgentHandlers, McpHost {
     }
     const queued = s.queued;
     const desktopConnected = s.desktop?.connected;
-    const nativeTurnId = s.desktop?.turnId;
-    if (!stopReason && s.emitted && s.emitted.state === state && s.emitted.queued === queued && s.emitted.desktopConnected === desktopConnected && s.emitted.nativeTurnId === nativeTurnId) return;
-    s.emitted = { state, queued, desktopConnected, nativeTurnId };
+    const nativeTurnId = s.desktop?.turnId, promptId = s.turn?.promptId;
+    const sameTurn = !stopReason && !completedTurn && s.emitted?.state === state && s.emitted.promptId === promptId &&
+      s.emitted.desktopConnected === desktopConnected && s.emitted.nativeTurnId === nativeTurnId;
+    if (sameTurn && s.emitted?.queued === queued) return;
+    s.emitted = { state, queued, desktopConnected, nativeTurnId, promptId };
     if (completedTurn) s.completedTurn = completedTurn;
-    if (state === "idle") s.stopReason = stopReason;
+    if (completedTurn || stopReason || state === "running") s.stopReason = stopReason;
     this.appendEvent(s, {
       type: "state", state, queued,
       ...(!s.turn?.autonomous && s.turn?.runId ? { runId: s.turn.runId } : {}),
       ...(s.desktop?.connected && s.desktop.turnId ? { turnStartedAt: s.desktop.startedAt, turnPromptId: s.desktop.turnId } : s.turn ? { turnStartedAt: s.turn.startedAt, turnPromptId: s.turn.promptId } : {}),
       ...(s.meta.connection === "desktop" ? { connection: "desktop", desktopConnected: desktopConnected === true } : {}),
       ...(completedTurn ? { completedTurn } : {}),
-      ...(stopReason && state === "idle" ? { stopReason } : {}),
-    });
+      ...(stopReason && (state === "idle" || completedTurn) ? { stopReason } : {}),
+    }, sameTurn); // A queue count alone does not interrupt an agent's stream.
     this.activity(s, silent);
     if (state === "idle" && this.quotaAvailable.size) {
       for (const provider of this.quotaAvailable) setImmediate(() => void this.continueQuotaBlocked(provider));
@@ -3247,7 +3267,7 @@ export class SessionManager implements AgentHandlers, McpHost {
     const s = this.sessions.get(id) ?? this.fromDisk(id);
     // Another app's turn still running: reopening now could write into it (see turnOver).
     let otherTurn = false;
-    if (s && !s.stale && !s.turn && !s.pending.size && !s.queued && !this.rebuilding.has(s.id) && this.passive(s)) {
+    if (s && !s.stale && !s.turn && !s.pending.size && !this.rebuilding.has(s.id) && this.passive(s)) {
       const moved = this.movedElsewhere(s);
       if (moved && this.turnOver(s, moved)) s.stale = true;
       else if (moved) otherTurn = true;
@@ -3256,7 +3276,7 @@ export class SessionManager implements AgentHandlers, McpHost {
       if (s.meta.connection === "desktop") {
         s.stale = false; // The authoritative desktop snapshot rebuilds history when it arrives.
         await this.ensureActive(s, true);
-      } else if (s.meta.origin === "native" && s.backendGen === 0 && !otherTurn && !this.desktopHolder(s)) await this.ensureActive(s);
+      } else if (s.meta.origin === "native" && s.backendGen === 0 && !s.queued && !otherTurn && !this.desktopHolder(s)) await this.ensureActive(s);
       return s;
     }
     if (s?.stale && (s.turn || s.pending.size > 0)) return s;
@@ -3599,7 +3619,7 @@ export class SessionManager implements AgentHandlers, McpHost {
   }
 
   /** Share the ACP acknowledgement and run bookkeeping. Only device prompts may fall back to a queue. */
-  private async steerPrompt(s: BridgeSession, agent: AgentBackend, runId: string, promptId: string, blocks: acp.ContentBlock[]) {
+  private async steerPrompt(s: BridgeSession, agent: AgentBackend, runId: string, promptId: string, blocks: acp.ContentBlock[], answerTurn?: Turn) {
     const goal = this.commandOf(s, agent, blocks)?.goal;
     s.steering.add(promptId);
     try {
@@ -3609,6 +3629,9 @@ export class SessionManager implements AgentHandlers, McpHost {
         _meta: { steering: { idleBehavior: "promptRequired" }, codeaw: { promptId } },
       });
       if (r?.outcome === "cancelled" && agent.cancelSteering) {
+        // Companion returns this when an abort discarded an unconsumed insertion.
+        // A delegator cannot withdraw the user's answer. A real withdrawal has a tombstone.
+        if (answerTurn?.scopedStop && !this.dequeueStates(s).get(promptId)?.cancelled) return "promptRequired";
         if (!this.dequeueStates(s).get(promptId)?.cancelled) this.appendEvent(s, { type: "dequeued", promptId, cancelled: true });
         return "cancelled";
       }
@@ -3643,6 +3666,7 @@ export class SessionManager implements AgentHandlers, McpHost {
 
   async prompt(c: ClientHandle, params: acp.PromptRequest, externalAccepted?: () => void): Promise<acp.PromptResponse> {
     const s = this.requireLoaded(params.sessionId);
+    const stops = s.sessionStops;
     if (!externalAccepted && !s.subscribers.has(c)) await this.attach(c, s);
     const delivery: string = codeawMeta(params as any).delivery ?? "auto";
     if (delivery !== "auto" && delivery !== "queue") throw acp.RequestError.invalidParams(undefined, "Invalid delivery");
@@ -3670,6 +3694,10 @@ export class SessionManager implements AgentHandlers, McpHost {
     // A removal request can race the asynchronous owner/agent connection.
     const raced = this.duplicatePrompt(s, promptId, !!externalAccepted);
     if (raced) { externalAccepted?.(); return raced; }
+    if (stops !== s.sessionStops) {
+      this.appendEvent(s, { type: "dequeued", promptId, cancelled: true });
+      return { stopReason: "cancelled" };
+    }
     if (s.mcpSettingInProgress) throw acp.RequestError.invalidRequest(undefined, "A chat setting is being applied; try sending again in a moment");
     const blocks = params.prompt;
     // A deliberate user prompt replaces a pending automatic continuation.
@@ -3702,6 +3730,10 @@ export class SessionManager implements AgentHandlers, McpHost {
       if (outcome === "cancelled") return { stopReason: "cancelled" };
       if (outcome === "injected") return targetTurn ? targetTurn.done : { stopReason: "end_turn" };
       this.logUserMessage(s, [{ type: "text", text: "" }], promptId, { queued: true, steered: false });
+      if (stops !== s.sessionStops || targetTurn?.cancelled) {
+        this.appendEvent(s, { type: "dequeued", promptId, cancelled: true });
+        return { stopReason: "cancelled" };
+      }
     }
     const runId = initialRun ?? create();
     if (busy) {
@@ -3796,7 +3828,9 @@ export class SessionManager implements AgentHandlers, McpHost {
         const blocked = codeawMeta(result as any).blocked === true || (!!task && !["end_turn", "cancelled"].includes(result.stopReason));
         const muted = silent || (!!task?.silent && !blocked && result.stopReason === "end_turn");
         const state = result.stopReason === "cancelled" ? "cancelled" : blocked ? "failed" : "completed";
-        this.runs.transition(runId, state, control.timedOut ? "timeout" : blocked ? "blocked" : turn.scopedStop ? "delegator" : undefined, muted && state === "completed");
+        const reason = control.timedOut ? "timeout" : blocked ? "blocked" : turn.scopedStop ? "delegator"
+          : state === "completed" && (turn.cancelled || result.stopReason !== "end_turn") ? "incomplete" : undefined;
+        this.runs.transition(runId, state, reason, muted && state === "completed");
         if (silent) this.appendEvent(s, { type: "wakeup_silent", promptId });
         this.emitState(s, turn.cancelled ? "cancelled" : blocked ? "error" : result.stopReason, completedTurn, muted);
         if (!muted && !s.idleTimer) this.push(s, "turn_end", undefined, () => !s.turn);
@@ -3853,14 +3887,13 @@ export class SessionManager implements AgentHandlers, McpHost {
 
   /** `ready`: what another app did in the chat has been looked at. */
   private startNext(s: BridgeSession, after?: string, ready = false): void {
-    if (this.shuttingDown || s.turn || (s.desktop?.connected && s.desktop.state !== "idle") || (s.meta.connection === "desktop" && !s.desktop?.connected)) return;
+    if (this.shuttingDown || s.turn || s.mcpSettingInProgress || (s.desktop?.connected && s.desktop.state !== "idle") || (s.meta.connection === "desktop" && !s.desktop?.connected)) return;
     const index = s.queue.findIndex(q => !q.held);
     if (index < 0) return;
     const next = s.queue[index], { followUp } = next;
-    if (next.fifo && index > 0) return;
+    if (index > 0 && (next.fifo || (followUp?.kind === "message" && !next.released))) return;
     // Never the permissions of the turn before it: a message sent ahead always uses normal approvals.
-    const delegation = followUp?.source ? { source: followUp.source, permissions: "user" as const, policy: followUp.policy,
-      waited: followUp.kind === "message", answer: followUp.kind === "answer" } : undefined;
+    const delegation = followUp?.source ? { source: followUp.source, permissions: "user" as const, policy: followUp.policy, followUp: followUp.kind } : undefined;
     if (followUp || next.fifo) {
       if (after && followUp) next.after = after;
       let allowed = true;
@@ -3909,6 +3942,24 @@ export class SessionManager implements AgentHandlers, McpHost {
   /** Brings back what was accepted before the bridge stopped. */
   private restoreFollowUps(): void {
     this.runs.deliveries.reconcileStops();
+    // A refused insertion may already have a queued bubble, but no delivery row yet.
+    // Admit it before touching any logs, so orphan cleanup cannot cancel it or echo it twice.
+    const errors: { s: BridgeSession; message: string }[] = [];
+    for (const q of this.runs.deliveries.undelivered()) {
+      const s = this.sessions.get(q.sessionId) ?? this.fromDisk(q.sessionId);
+      if (s && q.answerPromptId && this.runs.find(s.id, q.answerPromptId)) {
+        this.runs.deliveries.answerDelivery(q.id, "sent");
+      } else if (q.delivery === "attempting" || !s || !q.answerPromptId) {
+        this.runs.deliveries.answerDelivery(q.id, "uncertain");
+      } else {
+        try { this.admitAnswer(s, q, answerPayload(q), q.answerHold); }
+        catch (error) {
+          if (!(error instanceof RuntimeDenied)) throw error;
+          this.runs.deliveries.answerDelivery(q.id, "failed");
+          errors.push({ s, message: `回答無法送達 Agent：${error.message}` });
+        }
+      }
+    }
     const waiting: { s: BridgeSession; row: DeliveryRow; q: QueuedPrompt }[] = [];
     // All of them first: reading a log cancels what it shows as queued and is not in the queue.
     for (const row of this.runs.deliveries.pending()) {
@@ -3951,17 +4002,8 @@ export class SessionManager implements AgentHandlers, McpHost {
       }
     }
     this.questions.restore();
-    const restored = new Set(waiting.map(w => w.s));
-    for (const q of this.runs.deliveries.undelivered()) {
-      const s = this.sessions.get(q.sessionId) ?? this.fromDisk(q.sessionId);
-      if (q.delivery === "attempting" || !s) this.runs.deliveries.answerDelivery(q.id, "uncertain");
-      else {
-        // Rebuild the queue synchronously. A stop before setImmediate must see these answers too.
-        restored.add(s);
-        void this.deliverAnswer(s, q, true).catch(error => log.warn(`answer to ${q.id}: ${errorMessage(error)}`));
-      }
-    }
-    for (const s of restored) {
+    for (const { s, message } of errors) this.appendEvent(s, { type: "error", message });
+    for (const s of new Set(waiting.map(w => w.s))) {
       this.noteUnread(s);
       this.emitState(s);
       setImmediate(() => this.startNext(s));
@@ -3970,11 +4012,19 @@ export class SessionManager implements AgentHandlers, McpHost {
 
   /** A rebuilt log holds only what the agent knows; these it has not seen yet. */
   private relogFollowUps(s: BridgeSession): void {
+    // A device can enqueue while the replacement log is already receiving its replay.
+    const logged = new Set<string>(), announced = new Set<string>();
+    for (const e of this.ensureEntries(s)) {
+      if (e.kind === "event" && e.event.type === "elicitation_request") announced.add(e.event.requestId);
+      if (e.kind === "update" && e.update.sessionUpdate === "user_message_chunk" &&
+          (e.update.content.type !== "text" || e.update.content.text)) logged.add(codeawMeta(e.update).promptId);
+    }
     for (const q of s.queue) if (q.followUp || q.fifo) {
+      if (logged.has(q.promptId)) continue;
       const meta = q.followUp && this.runs.deliveries.get(q.runId)?.payload?.meta;
       this.logUserMessage(s, q.blocks, q.promptId, { ...meta, queued: true, ...(q.held ? { held: q.held } : {}) });
     }
-    for (const q of this.questions.of(s.id)) this.questions.announce(s, q);
+    for (const q of this.questions.of(s.id)) if (!announced.has(q.id)) this.questions.announce(s, q);
   }
 
   private setHeld(s: BridgeSession, q: QueuedPrompt, held: HoldReason | undefined, requeued = false): void {
@@ -3999,7 +4049,7 @@ export class SessionManager implements AgentHandlers, McpHost {
     this.noteUnread(s);
     this.ensureEntries(s);
     const stopped = this.runs.stop(s.id, scope);
-    if (!stopped) return;
+    if (!stopped) throw acp.RequestError.internalError(undefined, "Stop could not be recorded; queued work and questions may still be pending");
     for (const q of s.queue.filter(q => q.followUp)) {
       if (!stopped.cancelled.has(q.runId)) {
         if (!q.held) this.publishHold(s, q, "failed");
@@ -4048,7 +4098,8 @@ export class SessionManager implements AgentHandlers, McpHost {
     }
     if (chat.queue.filter(q => q.followUp).length >= MAX_FOLLOW_UPS) throw new ToolError("Too many messages already wait in that chat; cancel some first");
     // Nothing is running and the last turn broke off: wait like the messages that were already queued then.
-    const held: HoldReason | undefined = !chat.turn && last && (["failed", "interrupted", "paused", "cancelled"].includes(last.state) || this.endedEarly(chat, last)) ? "failed" : undefined;
+    const held: HoldReason | undefined = chat.turn ? undefined : chat.queue.find(q => q.held)?.held ??
+      (last && (["failed", "interrupted", "paused", "cancelled"].includes(last.state) || this.endedEarly(chat, last)) ? "failed" : undefined);
     this.noteUnread(chat);
     const followUp: FollowUp = { kind: "message", source, policy: peer?.policy };
     const meta = { sourceSessionId: source, delegatedPermissions: "user" };
@@ -4074,11 +4125,12 @@ export class SessionManager implements AgentHandlers, McpHost {
     const waiting = chat.queue.filter(q => !q.held).findIndex(q => q.promptId === promptId);
     return { sessionId: chat.id, runId, promptId, delivery: "after_turn", cursor, state: chat.state,
       status: held ? "held" : waiting < 0 ? "running" : "queued", ...(waiting >= 0 ? { position: waiting + 1 } : {}),
-      ...(held ? { note: "The chat's last turn did not finish normally. This starts after the next turn that does, or when the user sends it from the app." } : {}) };
+      ...(held ? { note: "The queue is on hold. This starts after the next turn that finishes normally, or when the user sends it from the app." } : {}) };
   }
 
   /** Whether a turn that counts as completed ended without finishing, as with a refusal or a token limit. */
   private endedEarly(s: BridgeSession, run: Run): boolean {
+    if (run.reason === "incomplete" || run.reason === "delegator" || run.reason === "timeout") return true;
     const ended = this.ensureEntries(s).findLast(e => e.kind === "event" && e.event.type === "state" && e.event.completedTurn?.promptId === run.promptId);
     return ended?.kind === "event" && ended.event.type === "state" && !!ended.event.stopReason && ended.event.stopReason !== "end_turn";
   }
@@ -4098,26 +4150,37 @@ export class SessionManager implements AgentHandlers, McpHost {
     };
   }
 
+  /** A worker's answer inherits the worker's limits but has its own clock and count. */
+  private admitAnswer(s: BridgeSession, q: Question, payload: ReturnType<typeof answerPayload>, held?: HoldReason): string {
+    const asked = q.runId ? this.runs.get(q.runId) : undefined;
+    const runId = this.recorded(this.runs.create(s.meta, q.answerPromptId!, q.delegation ? "delegated" : "interactive", q.delegation ? {
+      originRunId: q.runId,
+      ...(asked?.peerSourceSessionId ? { parentRunId: asked.parentRunId, peerSourceSessionId: asked.peerSourceSessionId, delegationPolicyId: asked.delegationPolicyId } : {}),
+    } : {}, highEffort(s.meta), undefined, undefined, { hash: digest(payload.text), payload, held }));
+    this.runs.deliveries.answerDelivery(q.id, "sent");
+    return runId;
+  }
+
   /** Brings the user's answer to the agent that asked: into its running turn, behind it, or as a new turn. */
-  private async deliverAnswer(s: BridgeSession, q: Question, restoring = false): Promise<void> {
+  private async deliverAnswer(s: BridgeSession, q: Question): Promise<void> {
     const store = this.runs.deliveries, promptId = q.answerPromptId!;
     if (this.runs.find(s.id, promptId)) { store.answerDelivery(q.id, "sent"); return; }
     this.noteUnread(s);
-    const text = answerText(q), blocks: acp.ContentBlock[] = [{ type: "text", text }];
-    const action = q.state === "answered" ? "accept" : q.state === "declined" ? "decline" : "cancel";
-    const meta = { answer: { questionId: q.id, question: q.question, action, ...(q.answer !== undefined ? { answer: q.answer } : {}) } };
+    const payload = answerPayload(q), { text, meta, followUp } = payload;
+    const blocks: acp.ContentBlock[] = [{ type: "text", text }];
     const turn = s.turn, agent = this.registry.has(s.meta.agentId) ? this.registry.get(s.meta.agentId) : undefined;
     let logged = false;
     // An answer may go into the delegated turn that asked for it, never into someone else's.
-    const open = !restoring && turn?.runId && !turn.cancelled && turn.dispatched && !turn.autonomous?.thread &&
+    const open = turn?.runId && !turn.cancelled && turn.dispatched && !turn.autonomous?.thread &&
       (turn.promptId === q.promptId || (!q.delegation && !turn.task && !turn.delegation));
     if (open && q.responseDelivery === "auto" && agent?.running && agent.supportsSteering && s.backendGen === agent.generation) {
-      store.answerDelivery(q.id, "attempting");
+      const stops = s.sessionStops;
+      if (!store.answerDelivery(q.id, "attempting")) throw new Error("Could not record answer delivery; not steering");
       this.logUserMessage(s, blocks, promptId, { ...meta, queued: true, steered: false });
       this.receipt(s, promptId, "received");
       logged = true;
       let outcome: string;
-      try { outcome = await this.steerPrompt(s, agent, turn.runId!, promptId, blocks); }
+      try { outcome = await this.steerPrompt(s, agent, turn.runId!, promptId, blocks, turn); }
       catch {
         // Sending it again could make the agent act on it twice.
         this.logUserMessage(s, [{ type: "text", text: "" }], promptId, { queued: false });
@@ -4126,24 +4189,21 @@ export class SessionManager implements AgentHandlers, McpHost {
       }
       if (outcome === "injected") { store.answerDelivery(q.id, "sent"); return; }
       const removed = this.dequeueStates(s).get(promptId)?.cancelled === true;
-      if (outcome === "cancelled" || (turn.cancelled && !turn.scopedStop) || removed || q.state === "cancelled") {
+      if (outcome === "cancelled" || stops !== s.sessionStops || (turn.cancelled && !turn.scopedStop) ||
+          removed || q.state === "cancelled" || store.chatStoppedSince(s.id, turn.runId!)) {
         if (!removed) this.appendEvent(s, { type: "dequeued", promptId, cancelled: true });
-        store.answerDelivery(q.id, "uncertain");
+        store.answerDelivery(q.id, "cancelled");
         return;
       }
-      store.answerDelivery(q.id, "waiting");
+      store.answerDelivery(q.id, "waiting", turn.scopedStop ? "failed" : undefined);
     }
     // A dismissed form tells a running agent, but is no reason to start work.
     if (q.state === "cancelled") return;
     if (this.shuttingDown || this.store.isDeleted(s.id)) return;
-    const followUp: FollowUp = { kind: "answer", ...q.delegation }, asked = q.runId ? this.runs.get(q.runId) : undefined;
     const held = turn?.scopedStop ? "failed" : undefined;
     let runId: string;
     try {
-      // A worker's answer starts work of the same kind, with the limits such work gets, but a clock and count of its own.
-      runId = this.recorded(this.runs.create(s.meta, promptId, q.delegation ? "delegated" : "interactive", q.delegation ? { originRunId: q.runId,
-        ...(asked?.peerSourceSessionId ? { parentRunId: asked.parentRunId, peerSourceSessionId: asked.peerSourceSessionId, delegationPolicyId: asked.delegationPolicyId } : {}),
-      } : {}, highEffort(s.meta), undefined, undefined, { hash: digest(text), payload: { text, meta, followUp }, held }));
+      runId = this.admitAnswer(s, q, payload, held);
     } catch (error) {
       if (!(error instanceof RuntimeDenied)) throw error;
       store.answerDelivery(q.id, "failed");
@@ -4151,16 +4211,14 @@ export class SessionManager implements AgentHandlers, McpHost {
       this.appendEvent(s, { type: "error", message: `回答無法送達 Agent：${error.message}` });
       return;
     }
-    store.answerDelivery(q.id, "sent");
     if (!logged) {
       this.logUserMessage(s, blocks, promptId, { ...meta, queued: true });
       this.receipt(s, promptId, "received");
     }
     this.queueFollowUp(s, { runId, promptId, blocks, followUp, held });
     if (held) this.publishHold(s, s.queue.at(-1)!, held);
-    if (restoring) return;
     const own = s.turn;
-    if (own?.autonomous?.thread && !own.cancelled) {
+    if (own?.autonomous?.thread && !own.cancelled && q.responseDelivery === "auto" && !q.delegation && !held && s.queue[0]?.promptId === promptId) {
       // Codex can go on with a goal for hours; a prompt joins that turn (see prompt()).
       this.finishAutonomousTurn(s, "end_turn");
       s.emitted = undefined;
@@ -4396,20 +4454,26 @@ export class SessionManager implements AgentHandlers, McpHost {
     await Promise.all(tree.map(async item => {
       const s = this.sessions.get(item.sessionId) ?? this.fromDisk(item.sessionId);
       if (!s) return;
+      // Stopping a child from its parent is not a user stop of the child's entire chat.
+      // A quota-paused child no longer has an in-memory Turn to identify that parent.
+      const child = item.runId !== run.runId;
+      const scoped = item.kind === "delegated" && (!byUser || child);
+      const source = scoped ? child ? run.sessionId : s.turn?.delegation?.source ?? item.peerSourceSessionId
+        ?? (item.parentRunId && this.runs.get(item.parentRunId)?.sessionId) : undefined;
+      const scope = source ? { source, runId: item.runId } : undefined;
       if (s.turn?.runId === item.runId) {
-        // Stopping a child from its parent is not a user stop of the child's entire chat.
-        const source = (!byUser || item.runId !== run.runId) && s.turn.delegation?.source;
-        return this.stopTurn(s, s.turn, source ? { source, runId: item.runId } : undefined);
+        return this.stopTurn(s, s.turn, scope);
       }
       const queued = s.queue.find(q => q.runId === item.runId);
       if (queued) this.removePrompt({ sessionId: s.id, promptId: queued.promptId });
       if (item.state === "paused") {
-        if (!s.turn) this.dropFollowUps(s);
-        this.runs.transition(item.runId, "cancelled");
+        if (!s.turn && (!scoped || scope)) this.dropFollowUps(s, scope);
+        this.runs.transition(item.runId, "cancelled", scoped ? "delegator" : undefined);
         if (s.meta.quotaBlocked?.promptId === item.promptId) {
           s.meta.quotaBlocked = undefined;
           this.saveMeta(s, true);
         }
+        this.emitState(s);
       }
     }));
     if (follower) return this.cancelRun({ sessionId, runId: follower }, true);
@@ -4424,9 +4488,11 @@ export class SessionManager implements AgentHandlers, McpHost {
   async cancel(_c: ClientHandle, params: acp.CancelNotification): Promise<void> {
     const s = this.sessions.get(params.sessionId) ?? (this.questions.count(params.sessionId) ? this.fromDisk(params.sessionId) : undefined);
     if (!s) return;
+    s.sessionStops++;
     this.syncThread(s); // Codex may have begun a turn a moment ago.
-    if (s.queue.length) this.dropFollowUps(s);
-    for (const q of s.queue.splice(0)) {
+    // Durable deliveries and questions are handled together by stopTurn.
+    for (const q of s.queue.filter(q => !q.followUp)) {
+      s.queue.splice(s.queue.indexOf(q), 1);
       this.runs.transition(q.runId, "cancelled");
       this.appendEvent(s, { type: "dequeued", promptId: q.promptId, cancelled: true });
       q.resolve({ stopReason: "cancelled" });
@@ -4439,10 +4505,19 @@ export class SessionManager implements AgentHandlers, McpHost {
   private async stopTurn(s: BridgeSession, turn?: Turn, scope?: DelegatedStop): Promise<void> {
     if (turn) { turn.cancelled = true; turn.scopedStop = !!scope; }
     // Running out of time is not a decision to withdraw queued work.
-    if (!turn?.control?.timedOut && (turn || s.observedDesktopRun || s.queue.length || this.questions.count(s.id))) this.dropFollowUps(s, scope);
+    let failure: unknown;
+    if (!turn?.control?.timedOut && (turn || s.observedDesktopRun || s.queue.length || this.questions.count(s.id))) {
+      try { this.dropFollowUps(s, scope); } catch (error) { failure = error; }
+    }
     this.runs.transition(turn?.runId ?? s.observedDesktopRun, "cancelling", scope ? "delegator" : undefined);
     for (const pr of [...s.pending.values()]) if (!turn || pr.turn === turn) this.permissions.settle(s, pr, pr.cancelValue, undefined);
     this.emitState(s);
+    // Still stop the live provider if storage failed, but never acknowledge a durable stop.
+    await this.stopBackend(s, turn);
+    if (failure) throw failure;
+  }
+
+  private async stopBackend(s: BridgeSession, turn?: Turn): Promise<void> {
     const own = turn?.autonomous;
     if (turn && own?.thread && s.meta.connection !== "desktop") {
       own.stopping ??= this.stopThread(s, turn).catch((error) => log.warn(`could not stop ${s.id}: ${errorMessage(error)}`))

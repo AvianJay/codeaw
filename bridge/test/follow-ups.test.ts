@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { afterEach, expect, it, vi } from "vitest";
-import { newFakeSession, promptText, startTestBridge, TestClient, type TestBridge, type TestBridgeOptions } from "./helpers.js";
+import { newFakeSession, promptText, rawLog, startTestBridge, TestClient, type TestBridge, type TestBridgeOptions } from "./helpers.js";
 
 let tb: TestBridge | undefined;
 const clients: TestClient[] = [];
@@ -518,6 +518,213 @@ it("a direct user stop of a delegated turn still withdraws all waiting messages,
     { questionId: answered, status: "answered", answer: "answer", delivery: "cancelled" },
     { questionId: pending, status: "cancelled" },
   ]);
+});
+
+it.each([
+  { wholeChat: false, outcome: "promptRequired" },
+  { wholeChat: true, outcome: "promptRequired" },
+  { wholeChat: false, outcome: "cancelled" }, // Companion aborted before consuming the insertion.
+])("late steering $outcome respects the scope of the last stop (whole chat: $wholeChat)", async ({ wholeChat, outcome }) => {
+  const { c, a, b } = await pair({ steering: true });
+  const { manager, registry } = tb!.bridge;
+  const active = await manager.startDelegatedConversation(a, b, "slow 200");
+  await working(c, b);
+  const agent = registry.get("fake"), request = agent.request.bind(agent);
+  if (outcome === "cancelled") agent.cancelSteering = () => false;
+  let refuse!: () => void;
+  vi.spyOn(agent, "request").mockImplementation(((method: string, params: any) => method === "_session/steering"
+    ? new Promise(resolve => { refuse = () => resolve({ outcome }); }) : request(method, params)) as any);
+  const { questionId } = manager.mcpAskLater(b, "Which?", { responseDelivery: "auto", expiresInMinutes: 30 });
+  manager.answerQuestion({ id: "x", deviceName: "test" } as any, { questionId, action: "accept", answer: "LATE" });
+  const delivery = () => manager.mcpListQuestions(b).questions[0].delivery;
+  expect(delivery()).toBe("attempting");
+  await manager.mcpCancelConversation(a, b, active.promptId);
+  await active.done;
+  if (wholeChat) await manager.cancel({} as any, { sessionId: b });
+  refuse();
+  await c.waitFor(() => delivery() !== "attempting");
+  expect(delivery()).toBe(wholeChat ? "cancelled" : "held");
+  await ask(c, b, "echo RESUME");
+  if (!wholeChat) await c.waitFor(() => c.text(b).includes("Answer: LATE"));
+  await idle(c, b);
+  expect(c.text(b).match(/Answer: LATE/g) ?? []).toHaveLength(wholeChat ? 0 : 1);
+  expect(manager.mcpListQuestions(b).questions[0].answer).toBe("LATE");
+});
+
+it("checks a newer turn's durable stop before an older rejected answer can start its fallback", async () => {
+  const { c, b } = await pair({ steering: true });
+  const { manager, registry } = tb!.bridge;
+  const first = ask(c, b, "slow 10");
+  await working(c, b);
+  const agent = registry.get("fake"), request = agent.request.bind(agent);
+  let refuse!: () => void;
+  vi.spyOn(agent, "request").mockImplementation(((method: string, params: any) => method === "_session/steering"
+    ? new Promise(resolve => { refuse = () => resolve({ outcome: "promptRequired" }); }) : request(method, params)) as any);
+  const { questionId } = manager.mcpAskLater(b, "Which?", { responseDelivery: "auto", expiresInMinutes: 30 });
+  manager.answerQuestion({ id: "x", deviceName: "test" } as any, { questionId, action: "accept", answer: "LATE" });
+  await first;
+  const length = c.text(b).length;
+  const second = ask(c, b, "slow 200");
+  await working(c, b, length);
+  const [run] = manager.listRuns({ sessionId: b }).runs;
+  await c.request("_codeaw/runs/cancel", { sessionId: b, runId: run.runId });
+  await second;
+  refuse();
+  await c.waitFor(() => manager.mcpListQuestions(b).questions[0].delivery !== "attempting");
+  expect(manager.mcpListQuestions(b).questions[0]).toMatchObject({ delivery: "cancelled", answer: "LATE" });
+  expect(manager.listRuns({ sessionId: b }).runs).toHaveLength(2);
+});
+
+it("does not expand a parent stop to the chat of its real quota-paused child", async () => {
+  const { c, a, b } = await pair();
+  const { manager } = tb!.bridge, m = manager as any;
+  const other = (await newFakeSession(c, tb!.home)).sessionId;
+  const question = (text: string) => manager.mcpAskLater(b, text, { responseDelivery: "after_turn", expiresInMinutes: 30 }).questionId;
+  const previous = ask(c, b, "slow 8");
+  await working(c, b);
+  const pending = question("Previous question?"), answered = question("Previous answer?");
+  await previous;
+  const parent = ask(c, a, "slow 200");
+  await working(c, a);
+  const [root] = manager.listRuns({ sessionId: a }).runs;
+  m.sessions.get(b).meta.configOptions.push({ id: "model", category: "model", currentValue: "gpt-fixture" });
+  const child = await manager.startDelegatedConversation(a, b, "quota-failure");
+  await expect(child.done).rejects.toThrow("quota");
+  expect(manager.runDetails(child).run.state).toBe("paused");
+  const slots = vi.spyOn(m.runs, "hasSlot").mockReturnValue(false);
+  const unrelated = await manager.mcpQueueMessage(other, b, "echo OTHER");
+  manager.answerQuestion({ id: "x", deviceName: "phone" } as any, { questionId: answered, action: "accept", answer: "PRESERVE" });
+  await c.request("_codeaw/runs/cancel", { sessionId: a, runId: root.runId });
+  await parent;
+  expect(manager.runDetails(child).run).toMatchObject({ state: "cancelled", reason: "delegator" });
+  expect(manager.runDetails(unrelated).run.state).toBe("queued");
+  expect(manager.mcpListQuestions(b).questions).toEqual(expect.arrayContaining([
+    expect.objectContaining({ questionId: pending, status: "pending" }),
+    expect.objectContaining({ questionId: answered, answer: "PRESERVE", delivery: "held" }),
+  ]));
+  expect(m.runs.deliveries.chatStoppedSince(b, child.runId)).toBe(false);
+  slots.mockRestore();
+});
+
+it("does not activate a native chat when a device opens it while its queue waits for an external turn", async () => {
+  const { c, b, queue } = await pair();
+  const m = tb!.bridge.manager as any, s = m.sessions.get(b);
+  await m.releaseBackend(s);
+  s.meta.origin = "native";
+  s.meta.updatedAt = new Date(Date.now() - 20_000).toISOString();
+  const at = new Date().toISOString();
+  let settled = false;
+  vi.spyOn(m.native, "lastTurn").mockImplementation(() => ({ at, settled }));
+  const load = vi.spyOn(m, "ensureActive");
+  await queue("echo AFTER");
+  const tablet = await connect("tablet");
+  await tablet.request("session/load", { sessionId: b, cwd: tb!.home, mcpServers: [] });
+  m.startNext(s);
+  expect(load).not.toHaveBeenCalled();
+  expect(s.backendGen).toBe(0);
+  expect(s.queued).toBe(1);
+  const catchUp = vi.spyOn(m, "catchUp");
+  settled = true;
+  m.startNext(s);
+  await c.waitFor(() => c.text(b).includes("AFTER"));
+  expect(catchUp).toHaveBeenCalledOnce();
+});
+
+it("waits for the target's queued settings change to finish before dispatch", async () => {
+  const { a, b, c, queue } = await pair({ modelSettings: true });
+  const { manager, registry } = tb!.bridge;
+  const source = ask(c, a, "slow 200");
+  await working(c, a);
+  const agent = registry.get("fake"), original = agent.request.bind(agent);
+  let release: (() => void) | undefined;
+  const dispatched: unknown[] = [];
+  vi.spyOn(agent, "request").mockImplementation((async (method: string, params: any) => {
+    if (method === "session/set_config_option") await new Promise<void>(resolve => { release = resolve; });
+    if (method === "session/prompt") dispatched.push((manager as any).sessions.get(b).meta.configOptions.find((o: any) => o.id === "model").currentValue);
+    return original(method, params);
+  }) as any);
+  const setting = manager.mcpSetSetting(a, "model", "deep", b);
+  await c.waitFor(() => !!release);
+  expect(await queue("echo DEEP")).toMatchObject({ status: "queued" });
+  expect(dispatched).toEqual([]);
+  release!();
+  await setting;
+  await c.waitFor(() => c.text(b).includes("DEEP"));
+  expect(dispatched).toEqual(["deep"]);
+  await c.notify("session/cancel", { sessionId: a });
+  await source;
+});
+
+it("logs an explicit queue request exactly once when it arrives inside native replay", async () => {
+  const { a, b, c, queue } = await pair();
+  const m = tb!.bridge.manager as any, s = m.sessions.get(b);
+  await m.releaseBackend(s);
+  s.meta.updatedAt = new Date(Date.now() - 20_000).toISOString();
+  vi.spyOn(m.native, "lastTurn").mockReturnValue({ at: new Date().toISOString(), settled: true });
+  const agent = tb!.bridge.registry.get("fake"), original = agent.request.bind(agent);
+  let resume: (() => void) | undefined;
+  vi.spyOn(agent, "request").mockImplementation((async (method: string, params: any) => {
+    if (method === "session/load") await new Promise<void>(resolve => { resume = resolve; });
+    return original(method, params);
+  }) as any);
+  await queue("echo HEAD");
+  await c.waitFor(() => !!resume);
+  const promptId = randomUUID();
+  const pending = c.request("session/prompt", promptText(b, "echo DURING", { clientPromptId: promptId, delivery: "queue" }));
+  await c.waitFor(() => s.queue.some((q: any) => q.promptId === promptId));
+  resume!();
+  await pending;
+  const rows = rawLog(tb!, b).filter(e => e.params.update?._meta?.codeaw?.promptId === promptId);
+  expect(rows.map(r => r.params.update.content.text)).toEqual(["echo DURING"]);
+  expect((await m.mcpFollowConversation(a, b, { promptId })).messages.map((item: any) => item.text)).toEqual(["echo DURING", "DURING"]);
+});
+
+it("preserves an unlabelled answer across queue-count events and ends it despite an open async form", async () => {
+  const { a, b, c, queue, follow } = await pair();
+  const { manager, registry } = tb!.bridge;
+  const agent = registry.get("fake"), request = agent.request.bind(agent);
+  let finish: (() => void) | undefined;
+  vi.spyOn(agent, "request").mockImplementation(((method: string, params: any) => method === "session/prompt"
+    ? new Promise(resolve => { finish = () => resolve({ stopReason: "end_turn" }); }) : request(method, params)) as any);
+  const active = await manager.startDelegatedConversation(a, b, "work");
+  await c.waitFor(() => !!finish);
+  const say = (text: string) => manager.onUpdate("fake", { sessionId: b.slice(5),
+    update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } });
+  say("whole ");
+  const queued = await queue("echo NEVER");
+  await manager.mcpCancelConversation(a, b, queued.promptId);
+  say("answer");
+  const abort = new AbortController();
+  const form = manager.onElicitation("fake", { sessionId: b.slice(5), mode: "form", message: "Later?",
+    requestedSchema: { type: "object", properties: {} }, _meta: { codeaw: { async: true } } } as any, abort.signal);
+  await c.waitFor(() => c.events(b, "elicitation_request").length > 0);
+  finish!();
+  await active.done;
+  const end = await follow({ cursor: active.cursor, promptId: active.promptId, finalOnly: true });
+  expect(end.state).toBe("requires_action");
+  expect(end.messages).toMatchObject([{ kind: "final", text: "whole answer" }]);
+  expect(end.finalMessageId).toBe(end.messages[0].id);
+  abort.abort();
+  await form;
+  expect((await follow({ promptId: active.promptId, finalOnly: true })).messages).toMatchObject([{ text: "whole answer" }]);
+});
+
+it("does not start an in-flight device prompt as a fallback after the user stopped the entire chat", async () => {
+  const { c, b } = await pair({ steering: true });
+  const first = ask(c, b, "slow 200");
+  await working(c, b);
+  const agent = tb!.bridge.registry.get("fake"), request = agent.request.bind(agent);
+  let refuse: undefined | (() => void);
+  vi.spyOn(agent, "request").mockImplementation(((method: string, params: any) => method === "_session/steering"
+    ? new Promise(resolve => { refuse = () => resolve({ outcome: "promptRequired" }); }) : request(method, params)) as any);
+  const pending = ask(c, b, "echo NEVER");
+  await c.waitFor(() => !!refuse);
+  await c.notify("session/cancel", { sessionId: b });
+  await first;
+  refuse!();
+  expect(await pending).toMatchObject({ stopReason: "cancelled" });
+  expect(c.text(b)).not.toContain("NEVER");
+  expect(tb!.bridge.manager.listRuns({ sessionId: b }).runs).toHaveLength(1);
 });
 
 it("never borrows the previous finalMessageId for a failed, cancelled, empty or filtered turn", async () => {

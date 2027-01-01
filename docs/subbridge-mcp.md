@@ -166,8 +166,10 @@ configuration, workspace checks, or the executor's own worker limits.
   request is ambiguous, leave it to the user on the executing Bridge.
 - There is one delegation hop. Workers cannot redelegate. Each remote send
   records a child on the interactive root on the initiating Bridge (and counts
-  against any delegation policy's `maxTasks` and `maxConcurrency`), including
-  uncertain deliveries. The executor applies its own limits on concurrent
+  against any delegation policy's `maxTasks`), including uncertain deliveries.
+  `maxConcurrency` counts distinct active destination chats, since a chat runs
+  one turn at a time. Each unresolved admission with no known destination
+  reserves a separate slot. The executor applies its own limits on concurrent
   workers, high-effort workers, time and model calls. Tool calls are counted
   but uncapped. These limits apply per Bridge, not across the network. The
   caller's `_codeaw/runs/get` records `peerChildren` references. The executor's

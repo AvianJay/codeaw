@@ -52,6 +52,8 @@ export interface Question {
   /** The message that carries the answer. */
   answerPromptId?: string;
   delivery?: AnswerState;
+  /** Preserve a scoped stop if the process exits between steering refusal and queue admission. */
+  answerHold?: HoldReason;
 }
 
 export function createDeliveryTables(db: Database): void {
@@ -184,8 +186,13 @@ export class Deliveries {
 
   /** Whether someone stopped this turn, or one that began after it. */
   stoppedSince(run: Run): boolean {
-    return stopped(run) || (this.atomic(db => !!db.prepare(`SELECT 1 FROM stops WHERE session=? AND turn>=
-      (SELECT MIN(rowid) FROM events WHERE run=? AND json_extract(envelope,'$.type')='run.started')`).get(run.sessionId, run.runId)) ?? false);
+    return stopped(run) || this.chatStoppedSince(run.sessionId, run.runId);
+  }
+
+  /** A stop of a later turn also cancels earlier insertions still waiting for an acknowledgement. */
+  chatStoppedSince(session: string, runId: string): boolean {
+    return this.atomic(db => !!db.prepare(`SELECT 1 FROM stops WHERE session=? AND turn>=
+      (SELECT MIN(rowid) FROM events WHERE run=? AND json_extract(envelope,'$.type')='run.started')`).get(session, runId)) ?? true;
   }
 
   addQuestion(q: Question): boolean {
@@ -206,11 +213,15 @@ export class Deliveries {
     });
   }
 
-  answerDelivery(id: string, state: AnswerState): void {
-    this.atomic(db => {
+  answerDelivery(id: string, state: AnswerState, answerHold?: HoldReason): boolean {
+    return this.atomic(db => {
       const row = db.prepare("SELECT value FROM questions WHERE id=?").get(id);
-      if (row) db.prepare("UPDATE questions SET value=? WHERE id=?").run(JSON.stringify({ ...JSON.parse(String(row.value)), delivery: state }), id);
-    });
+      if (!row) return false;
+      const q: Question = JSON.parse(String(row.value));
+      if (state === "attempting" && q.delivery !== "waiting" && q.reason !== "user") return false;
+      db.prepare("UPDATE questions SET value=? WHERE id=?").run(JSON.stringify({ ...q, delivery: state, answerHold }), id);
+      return true;
+    }) ?? false;
   }
 
   question(id: string): Question | undefined {

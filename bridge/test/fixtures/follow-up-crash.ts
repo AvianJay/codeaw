@@ -5,7 +5,7 @@ import path from "node:path";
 import { startTestBridge } from "../helpers.js";
 
 const [home, point] = process.argv.slice(2);
-const { bridge } = await startTestBridge({ home, steering: point === "steering", mcpHttp: true, mcp: { conversations: true } });
+const { bridge } = await startTestBridge({ home, steering: point.startsWith("steering"), mcpHttp: true, mcp: { conversations: true } });
 const { manager } = bridge;
 const internal = manager as any, { runs } = internal;
 assert.equal(runs.available, true);
@@ -48,27 +48,47 @@ if (point === "dispatched") {
     return result;
   }) as typeof agent.request;
   await queue("DELIVERED");
-} else if (point === "unread") {
+} else if (point === "incomplete") {
+  const transition = runs.transition.bind(runs);
+  runs.transition = (id: string, state: string, ...args: unknown[]) => {
+    transition(id, state, ...args);
+    if (state === "completed") crash({ id });
+  };
+  await (await manager.startDelegatedConversation(a, b, "refuse")).done;
+  throw new Error("Completion crash point not reached");
+} else if (point === "unread" || point === "unread-live") {
   const at = new Date(Date.now() - 10_000).toISOString();
   s.meta.updatedAt = new Date(Date.now() - 20_000).toISOString();
   internal.native.lastTurn = () => ({ at, settled: true });
-  await internal.releaseBackend(s);
+  if (point === "unread") await internal.releaseBackend(s);
+  else {
+    internal.desktopWroteSince = () => true;
+    internal.desktopHolder = () => ({ busy: true });
+  }
   // Closing and logging advance updatedAt past the external turn; only the unread flag can remember it.
   runs.hasSlot = () => false;
   await queue("AFTER_APP");
   internal.saveMeta(s, true);
   crash({ at });
-} else if (["stop", "rollback-stop", "legacy-stop", "delegator-stop", "steering"].includes(point)) {
+} else if (["stop", "rollback-stop", "legacy-stop", "delegator-stop", "steering", "steering-refused"].includes(point)) {
   const other = await chat();
   const turn = await manager.startDelegatedConversation(a, b, "slow 300");
   const user = { id: "user", deviceName: "phone" } as any;
-  if (point === "steering") {
-    // Exit after the agent accepted the answer but before the Bridge got its acknowledgement.
+  if (point.startsWith("steering")) {
     const answered = manager.mcpAskLater(b, "In flight?", { responseDelivery: "auto", expiresInMinutes: 60 }).questionId;
     const agent = bridge.registry.get("fake"), request = agent.request.bind(agent);
+    const mark = runs.deliveries.answerDelivery.bind(runs.deliveries);
+    runs.deliveries.answerDelivery = (id: string, state: string, held?: string) => {
+      const ok = mark(id, state, held);
+      // A definite refusal was saved, but the fallback run was not created yet.
+      if (point === "steering-refused" && state === "waiting") crash({ answered });
+      return ok;
+    };
     agent.request = (async (method: string, params: any) => {
+      if (point === "steering-refused" && method === "_session/steering") return { outcome: "promptRequired" };
       const result = await request(method, params);
       if (method === "_session/steering") {
+        // The agent accepted the answer but the Bridge never got the acknowledgement.
         assert.equal((result as any).outcome, "injected");
         crash({ answered });
       }
