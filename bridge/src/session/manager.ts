@@ -15,6 +15,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import * as acp from "@agentclientprotocol/sdk";
+import type { Actor } from "../memory/policy.js";
+import type { Recall } from "../memory/recall.js";
+import type { MemoryService } from "../memory/service.js";
+import { runMemoryTool } from "../memory/tools.js";
+import { RECALL_TAG, stripInjected } from "../memory/text.js";
 import type { AgentHandlers } from "../backend/agent-process.js";
 import type { AgentBackend } from "../backend/backend.js";
 import { codexDefaults, saveCodexDefaults } from "../backend/codex-defaults.js";
@@ -76,6 +81,8 @@ export interface ClientHandle {
   /** The app reports the chat on screen reliably and can show `_codeaw/notify`. */
   notices?: boolean;
   inbox?: boolean;
+  /** Shows memories and wants to hear when they change. */
+  memory?: boolean;
   /** Sends a notification; calls are delivered in order. */
   notify(method: string, params: unknown): Promise<void>;
   /** Sends a request after everything queued before it; resolves with the client's answer. */
@@ -211,6 +218,9 @@ export class BridgeSession {
   commands?: Set<string>;
   /** The state devices last got in `_codeaw/activity`, and the report of a goal's pause held back from them. */
   reported?: TurnState;
+  /** Tokens in the agent's context as last reported, and whether it dropped sharply since the last prompt. */
+  contextUsed?: number;
+  compacted?: boolean;
   idleTimer?: NodeJS.Timeout;
 
   constructor(public meta: SessionMeta) {}
@@ -370,6 +380,17 @@ function modeOf(meta: SessionMeta): string | undefined {
   return meta.modes?.currentModeId ?? undefined;
 }
 
+/** The turn was stopped before the agent was asked anything. */
+class TurnStopped extends Error {}
+
+/** Memories the user attached to a message in the app. */
+function memoryRefsOf(params: acp.PromptRequest): { memoryRefs?: string[] } {
+  const refs = codeawMeta(params as any).memoryRefs;
+  if (!Array.isArray(refs)) return {};
+  const memoryRefs = refs.filter((r): r is string => typeof r === "string" && r.length > 0 && r.length <= 800).slice(0, 10);
+  return memoryRefs.length ? { memoryRefs } : {};
+}
+
 export class SessionManager implements AgentHandlers, McpHost {
   private readonly sessions = new Map<string, BridgeSession>();
   private readonly deleting = new Set<string>();
@@ -413,6 +434,10 @@ export class SessionManager implements AgentHandlers, McpHost {
   /** The bridge's own tools for agents; absent when disabled in the config. */
   mcp?: McpServer;
   peers?: ConversationPeers;
+  /** Memories and past conversations of all agents; absent when turned off or without SQLite. */
+  memory?: MemoryService;
+  recall?: Recall;
+  get memoryEnabled(): boolean { return this.memory?.enabled === true; }
   get activeSessionCount(): number {
     return [...this.sessions.values()].filter(s => s.turn || s.queued || s.pending.size).length;
   }
@@ -833,6 +858,10 @@ export class SessionManager implements AgentHandlers, McpHost {
     this.clients.setClientState(c, params);
   }
 
+  broadcastMemoryChanged(what: string): void {
+    for (const client of this.clients) if (client.memory) void client.notify("_codeaw/memory/changed", { what });
+  }
+
   broadcastAgentsChanged(): void {
     const agents = this.registry.describe();
     for (const client of this.clients) {
@@ -969,7 +998,7 @@ export class SessionManager implements AgentHandlers, McpHost {
       _meta: { codeaw: { version: 1, host: this.opts.hostName, agents: this.registry.describe(), projectless: true, editPrompts: true, fileArchives: true,
         ...(termux ? { terminal: !!termuxPty(), remoteDesktop: false } : {}),
         runActivity: this.runs.available, runEvents: this.runs.available ? 1 : false, inbox: this.runs.available, managedQuota: true,
-        autoAccept: this.autoAcceptState(), bridgeId: this.peers?.bridgeId,
+        autoAccept: this.autoAcceptState(), memory: !!this.memory, bridgeId: this.peers?.bridgeId,
         ...(this.mcp ? { agentTools: this.mcp.toolNames } : {}) } },
     };
   }
@@ -1390,6 +1419,47 @@ export class SessionManager implements AgentHandlers, McpHost {
     if (card.kind === "files" && s.turn) card = { ...card, turnPromptId: s.turn.promptId };
     this.appendEvent(s, { type: "card", cardId, card });
     return cardId;
+  }
+
+  /** Who a chat is for the memory policy. A chat opened by another bridge's agent sees what that bridge may see, not what its local agent may. */
+  private memoryActor(s: BridgeSession): Actor {
+    const own = this.memory!.agentActor(s.meta, s.turn?.promptId);
+    const owner = s.meta.peerOwner && /^(b_[0-9a-f]{32})\//.exec(s.meta.peerOwner)?.[1];
+    return s.meta.peerOwner ? { kind: "peer", bridgeId: owner ?? "", agentId: s.meta.agentId, project: own.project, sessionId: s.id } : own;
+  }
+
+  async mcpMemory(source: string, name: string, args: Record<string, unknown>): Promise<string> {
+    const s = this.mcpSession(source) && this.requireLoaded(source);
+    if (!s) throw new ToolError("This chat no longer exists in codeaw");
+    if (!this.memory) throw new ToolError("Memory is not available on this bridge");
+    const result = await runMemoryTool(name, args, this.memoryActor(s), this.memory);
+    if (result.saved || result.removed) this.showCard(source, { kind: "memory", saved: result.saved ? [result.saved] : [], removed: result.removed ? [result.removed] : [] });
+    return result.text;
+  }
+
+  /** Context from memory for one message, as an extra block after the user's own. Never holds up or fails the turn. */
+  private async recallBlock(s: BridgeSession, blocks: acp.ContentBlock[], turn: Turn, picked: string[] | undefined): Promise<acp.ContentBlock[]> {
+    const native = s.meta.agentId === "companion";
+    if (!this.memoryEnabled || !this.recall || s.meta.connection === "desktop" || s.meta.peerOwner || (native && !picked?.length)) return blocks;
+    const compacted = s.compacted === true;
+    s.compacted = false;
+    try {
+      const prompt = blocks.map(b => b.type === "text" ? b.text : "").join("\n");
+      const first = !native && !this.ensureEntries(s).some(e => e.kind === "update" && (e.update.sessionUpdate === "agent_message_chunk" || e.update.sessionUpdate === "tool_call"));
+      const recalled = await this.recall.forPrompt(s.meta, prompt, { first, compacted, picked, promptId: turn.promptId });
+      return recalled ? [...blocks, { type: "text", text: recalled.text }] : blocks;
+    } catch (error) {
+      log.warn(`recall for ${s.id}: ${errorMessage(error)}`);
+      return blocks;
+    }
+  }
+
+  /** The chat shows what a turn drew on; then its state is kept for whoever continues the work. */
+  private memoryAfterTurn(s: BridgeSession, turn: Turn): void {
+    if (!this.memoryEnabled || this.shuttingDown) return;
+    const items = this.memory!.takeUses(s.id);
+    if (items.length) this.appendEvent(s, { type: "card", cardId: "k_" + crypto.randomBytes(6).toString("hex"), card: { kind: "memory_use", turnPromptId: turn.promptId, items } });
+    if (s.meta.connection !== "desktop") void this.memory!.afterTurn(s.meta, turn).catch(error => log.debug(`checkpoint of ${s.id}: ${errorMessage(error)}`));
   }
 
   private conversationSource(id: string, writing = false): BridgeSession {
@@ -2500,6 +2570,7 @@ export class SessionManager implements AgentHandlers, McpHost {
     if (!turn?.autonomous) return;
     turn.control?.close();
     this.runs.transition(turn.runId, stopReason === "error" ? "failed" : stopReason === "cancelled" ? "cancelled" : "completed", undefined, false, stopReason);
+    this.memoryAfterTurn(s, turn);
     s.turn = undefined;
     this.afterTurn(s, turn, stopReason === "end_turn");
     const completedTurn = { promptId: turn.promptId, startedAt: turn.startedAt, endedAt: Date.now() };
@@ -2606,6 +2677,16 @@ export class SessionManager implements AgentHandlers, McpHost {
 
   private ingest(s: BridgeSession, raw: acp.SessionUpdate): void {
     let update = raw as any;
+    if (update.sessionUpdate === "user_message_chunk" && update.content?.type === "text" && String(update.content.text).includes(`<${RECALL_TAG}>`)) {
+      // An agent replaying its history also returns what Codeaw added to a message.
+      const text = stripInjected(update.content.text).trimEnd();
+      if (!text.trim()) return;
+      update = { ...update, content: { ...update.content, text } };
+    }
+    if (update.sessionUpdate === "usage_update" && typeof update.used === "number" && !s.replaying && !parentToolCallId(update)) {
+      if ((s.contextUsed ?? 0) > 20_000 && update.used < s.contextUsed! * 0.5) s.compacted = true;
+      s.contextUsed = update.used;
+    }
     if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
       update = normalizeToolCallPaths(update);
     }
@@ -2904,6 +2985,7 @@ export class SessionManager implements AgentHandlers, McpHost {
     entries.push(entry);
     if (s.staging) return entry;
     this.store.append(s.id, entry);
+    this.memory?.touch(s.id);
     s.meta.updatedAt = new Date(entry.t).toISOString();
     if (!s.replaying && isActivity(entry)) s.meta.activityAt = s.meta.updatedAt;
     s.lastActivity = entry.t;
@@ -3915,13 +3997,14 @@ export class SessionManager implements AgentHandlers, McpHost {
       }
     }
     const runId = initialRun ?? create();
+    const memoryRefs = memoryRefsOf(params);
     if (busy) {
       return this.enqueuePrompt(s, runId, promptId, blocks,
-        !externalAccepted ? { queuedDevicePrompt: true } : undefined, delivery === "queue");
+        !externalAccepted ? { queuedDevicePrompt: true, ...memoryRefs } : undefined, delivery === "queue");
     }
     // Only a live, device-authored prompt can authorize an immediate image
     // command. A queue, retry or fork must not inherit this authority.
-    const done = this.runTurn(s, runId, promptId, blocks, { promptMeta: !externalAccepted ? { pairedPrompt: true } : undefined });
+    const done = this.runTurn(s, runId, promptId, blocks, { promptMeta: !externalAccepted ? { pairedPrompt: true, ...memoryRefs } : undefined });
     if (joined) for (const pr of s.pending.values()) if (pr.turn === joined) pr.turn = s.turn;
     return done;
   }
@@ -3983,9 +4066,12 @@ export class SessionManager implements AgentHandlers, McpHost {
             turn.freshPairedTurn = blocks.every(b => b.type !== "image" || !!b.data);
           }
           if (!native) this.runs.consume(runId, "models");
+          const { memoryRefs, ...sentMeta } = promptMeta ?? {};
+          const told = await this.recallBlock(s, blocks, turn, memoryRefs as string[] | undefined);
+          if (turn.cancelled) throw new TurnStopped();
           turn.dispatched = true;
-          result = await agent.request<acp.PromptResponse>("session/prompt", { sessionId: s.meta.backendId, prompt: this.withImageData(blocks),
-            _meta: { codeaw: { ...(turn.devicePrompt && !native ? undefined : promptMeta), promptId, ...(native ? { runId } : {}) } } });
+          result = await agent.request<acp.PromptResponse>("session/prompt", { sessionId: s.meta.backendId, prompt: this.withImageData(told),
+            _meta: { codeaw: { ...(turn.devicePrompt && !native ? undefined : sentMeta), promptId, ...(native ? { runId } : {}) } } });
           if (!native) this.runs.report(runId, result.usage?.totalTokens);
           // Nobody stopped it: a goal's next turn began just before this command replaced it, and codex-acp
           // took that turn for the command's own. The command goes on.
@@ -3993,12 +4079,14 @@ export class SessionManager implements AgentHandlers, McpHost {
           if (replaced && !replaced.goal) result = { ...result, stopReason: "end_turn" };
         }
       } catch (err) {
-        error = err;
+        if (err instanceof TurnStopped) result = { stopReason: "cancelled" };
+        else error = err;
       }
       if (error && turn.dispatched && s.meta.agentId !== "companion") this.runs.report(runId);
       control.close();
       const completedTurn = { promptId: turn.promptId, startedAt: turn.startedAt, endedAt: Date.now() };
       for (const pr of [...s.pending.values()]) if (pr.turn === turn && codeawMeta(pr.params).async !== true) this.permissions.settle(s, pr, pr.cancelValue, undefined);
+      if (result) this.memoryAfterTurn(s, turn);
       s.turn = undefined;
       if (this.shuttingDown) { rejectDone(toRequestError(error ?? new Error("Bridge stopped"))); return; }
       this.afterTurn(s, turn, !turn.cancelled && result?.stopReason === "end_turn" && codeawMeta(result as any).blocked !== true);
@@ -5008,6 +5096,7 @@ export class SessionManager implements AgentHandlers, McpHost {
       this.nativeInfo.delete(id);
       this.orphans.delete(id);
       this.mcp?.revoke(id);
+      this.memory?.forgetSession(id);
       this.indexShares(id, undefined);
       for (const client of this.clients) void client.notify("_codeaw/activity", { sessionId: id, agentId, deleted: true });
     } finally {
@@ -5040,6 +5129,9 @@ export class SessionManager implements AgentHandlers, McpHost {
     for (const info of this.nativeInfo.values()) if (info.cwd) set.add(info.cwd);
     return [...set];
   }
+
+  /** The current record of an open chat, newer than what is on disk. */
+  liveMeta(id: string): SessionMeta | undefined { return this.sessions.get(id)?.meta; }
 
   sessionCwd(id: string): string | undefined {
     return (this.sessions.get(id) ?? this.fromDisk(id))?.meta.cwd;

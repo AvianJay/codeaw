@@ -13,6 +13,8 @@ import { bridgeUpdateClientStatus, type BridgeUpdater } from "../updater.js";
 import type { CompanionService } from "../companion/service.js";
 import { PortraitJobs } from "../companion/portraits.js";
 import type { AgentAdmin } from "../agents/manage.js";
+import { memoryErrorData, memoryRpc } from "../memory/rpc.js";
+import { MemoryError } from "../memory/store.js";
 import type { TermuxCapabilities } from "../termux/capabilities.js";
 
 const log = logger("client");
@@ -365,6 +367,15 @@ export class FrontendConnection implements ClientHandle {
       .onRequest("_codeaw/notify/test", passthrough, async () => ({
         sent: await deps.notifier.send({ kind: "turn_end", sessionId: "test:test", agentName: "codeaw 測試通知" }),
       }));
+    const memory = memoryRpc(() => manager.memory);
+    for (const method of memory.methods) this.app.onRequest(`_codeaw/memory/${method}`, passthrough, async (ctx) => {
+      try { return await memory.call(method, ctx.params, { id: deviceId, name: deviceName, local: this.isLocalDevice }); }
+      catch (error) {
+        if (error instanceof MemoryError) throw acp.RequestError.invalidParams(memoryErrorData(error), error.message);
+        log.error(`memory ${method} failed`, error);
+        throw acp.RequestError.internalError(undefined, "Memory request failed");
+      }
+    });
   }
 
   notify(method: string, params: unknown): Promise<void> {

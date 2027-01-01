@@ -44,6 +44,8 @@ const native = new Map<string, [string, string, ToolDescriptor["risk"], ToolDesc
   ["memory_search", ["memory.search", "read", "low", "none"]],
   ["memory_write", ["memory.propose", "persist", "medium", "none"]],
   ["memory_delete", ["memory.propose", "persist", "medium", "none"]],
+  ["memory_share", ["memory.share", "persist", "medium", "none"]],
+  ["memory_handoff", ["memory.handoff", "read", "low", "none"]],
   ["profile_update", ["profile.propose", "persist", "medium", "none"]],
   ["persona_update", ["companion.persona.update", "persist", "high", "always"]],
   ["schedule_create", ["schedules.propose", "persist", "medium", "none"]],

@@ -33,6 +33,8 @@ import { desktopHelper } from "./remote-desktop/native.js";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { listenPrivateHttp, type PrivateHttpListener } from "./remote-desktop/private-http.js";
+import { MemoryService } from "./memory/service.js";
+import { Recall } from "./memory/recall.js";
 import type { BridgeUpdater } from "./updater.js";
 import { McpServer } from "./mcp/server.js";
 import { credentialDirectory } from "./companion/providers.js";
@@ -73,6 +75,8 @@ export interface BridgeOptions {
   claudeProcessAlive?: (pid: number) => boolean;
   /** Tests stand in for ending the desktop app's process for a chat. */
   endClaudeProcess?: ManagerOptions["endClaudeProcess"];
+  /** Overrides for the memory service; tests point it away from the real homes. */
+  memory?: Partial<ConstructorParameters<typeof MemoryService>[0]>;
   /** How often open chats are checked for turns taken in another app; 0 turns the check off. */
   followMs?: number;
 }
@@ -86,6 +90,7 @@ export interface Bridge {
   agentAdmin: AgentAdmin;
   termuxCapabilities?: TermuxCapabilities;
   companion: CompanionService;
+  memory?: MemoryService;
   devices: DeviceStore;
   notifier: PushNotifier;
   /** Addresses actually listening, e.g. ["127.0.0.1:7860", "100.64.0.10:7860"]. */
@@ -108,6 +113,7 @@ export async function startBridge(loaded: LoadedConfig, opts: BridgeOptions = {}
   // The registry and the manager reference each other through the handler interface.
   let manager!: SessionManager;
   let agentTerminals: AgentTerminals | undefined;
+  let memory: MemoryService | undefined;
   const subbridges = new Subbridges(home, devices, {
     describe: () => ({
       agents: registry.describe(), activeSessions: manager.activeSessionCount,
@@ -121,6 +127,11 @@ export async function startBridge(loaded: LoadedConfig, opts: BridgeOptions = {}
     },
     endTerminals: id => agentTerminals?.revoke(id),
     revoked: id => manager.revokeDelegationsTo(id),
+    memory: {
+      serves: id => memory?.serves(id) ?? false,
+      answer: (id, payload) => memory!.peer(id, payload),
+      unlinked: id => memory?.unlinked(id),
+    },
   });
   const companion = new CompanionService(loaded, os.hostname(), opts.fetchImpl);
   // The companion runs inside the bridge; it is never written to `agents` in the config.
@@ -157,6 +168,17 @@ export async function startBridge(loaded: LoadedConfig, opts: BridgeOptions = {}
     autoAccept,
   });
   manager.peers = subbridges;
+  if (config.memory.enabled) {
+    const agentName = (id: string) => registry.has(id) ? registry.get(id).config.name : undefined;
+    try {
+      memory = new MemoryService({ dataDir, hostName: os.hostname(), sessions: store, agents: agentConfigs, companion: companion.memory, live: id => manager.liveMeta(id), agentName,
+        native: config.memory.native, fetchImpl: opts.fetchImpl, distill: text => companion.lessons(text), ...opts.memory });
+      memory.peers = subbridges;
+      memory.onChanged = what => manager.broadcastMemoryChanged(what);
+      manager.memory = memory;
+      manager.recall = new Recall(memory, () => registry.describe().map(({ id, name }) => ({ id, name })));
+    } catch (error) { log.error("memory is unavailable; chats work without it", error); } // For example a Node without SQLite.
+  }
   const cpa = new CpaUsageService(opts.fetchImpl, Date.now, new FileCpaSettingsStore(dataDir));
   manager.cpa = cpa;
   cpa.onQuotaRecovered = (provider) => { void manager.continueQuotaBlocked(provider); };
@@ -177,6 +199,7 @@ export async function startBridge(loaded: LoadedConfig, opts: BridgeOptions = {}
   }
   const den = new DenPublisher(home, () => registry.ids(), id => manager.denRun(id), opts.fetchImpl);
   manager.start();
+  memory?.start();
   companion.manager = manager;
   manager.onBridgeEvent = (ev) => companion.onBridgeEvent(ev);
   if (CompanionService.wanted(loaded)) companion.start();
@@ -255,6 +278,7 @@ export async function startBridge(loaded: LoadedConfig, opts: BridgeOptions = {}
     await companion.stop();
     await agentAdmin.stop();
     await manager.shutdown();
+    await memory?.stop();
     await registry.stopAll();
     await mcp?.stop();
   })();
@@ -344,6 +368,7 @@ export async function startBridge(loaded: LoadedConfig, opts: BridgeOptions = {}
     agentAdmin,
     termuxCapabilities,
     companion,
+    memory,
     devices,
     notifier,
     addresses: () => (gateway ? wanted() : [...servers.keys()]).map((h) => `${h}:${port}`),

@@ -22,6 +22,9 @@ import '../common/adaptive.dart';
 import '../common/app_theme.dart';
 import '../common/auto_accept_sheet.dart';
 import '../common/widgets.dart';
+import '../memory/memory_sheets.dart';
+import '../../util/i18n.dart';
+import '../../data/memory_api.dart';
 import 'codex_permissions.dart';
 import 'companion_model_picker.dart';
 import 'items.dart';
@@ -374,6 +377,15 @@ class _ComposerState extends State<Composer> with WidgetsBindingObserver {
     }
   }
 
+  Future<void> _pickMemories() async {
+    final target = c;
+    final picked = await showMemoryPicker(context, selected: target.memories);
+    if (picked == null || !mounted) return;
+    setState(() => target.memories
+      ..clear()
+      ..addAll(picked));
+  }
+
   Future<void> _pickFiles() async {
     if (_pickingFiles) return;
     final target = c;
@@ -544,8 +556,11 @@ class _ComposerState extends State<Composer> with WidgetsBindingObserver {
     final images = List<ClipboardImage>.of(_images);
     final uploads = List<_Upload>.of(_uploads);
     final mentions = Map<String, String>.of(c.draftMentions);
+    final memories = List<MemoryEntry>.of(c.memories);
+    c.memories.clear();
     unawaited(
-      target.send(blocks, queue: queue).then((sent) {
+      target.send(blocks, queue: queue, memoryRefs: [for (final m in memories) m.baseRef]).then((sent) {
+        if (!sent && target.memories.isEmpty) target.memories.addAll(memories);
         if (!sent &&
             mounted &&
             identical(c, target) &&
@@ -868,6 +883,8 @@ class _ComposerState extends State<Composer> with WidgetsBindingObserver {
           _startMention,
           shortcut: '@',
         ),
+      if (c.client.supportsMemory && c.editing == null && AppScope.read(context).memory?.enabled == true)
+        _AttachAction(Icons.lightbulb_outline_rounded, tr('附加記憶', 'Attach memories'), _pickMemories),
       if (command)
         _AttachAction(Icons.bolt_rounded, '斜線指令', _startCommand, shortcut: '/'),
     ];
@@ -1047,6 +1064,19 @@ class _ComposerState extends State<Composer> with WidgetsBindingObserver {
                     const LinearProgressIndicator(),
                   if (_fileUpload case final progress?)
                     _UploadProgress(upload: progress),
+                  if (c.memories.isNotEmpty && !editing)
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+                      child: Wrap(spacing: 6, runSpacing: 4, children: [
+                        for (final m in c.memories)
+                          InputChip(
+                            avatar: Icon(m.isConversation ? Icons.forum_outlined : Icons.lightbulb_outline_rounded, size: 16),
+                            label: ConstrainedBox(constraints: const BoxConstraints(maxWidth: 200), child: Text(m.title, maxLines: 1, overflow: TextOverflow.ellipsis)),
+                            deleteButtonTooltipMessage: tr('移除', 'Remove'),
+                            onDeleted: () => setState(() => c.memories.remove(m)),
+                          ),
+                      ]),
+                    ),
                   if (_images.isNotEmpty ||
                       _uploads.isNotEmpty ||
                       (editing && c.editKeep.isNotEmpty))

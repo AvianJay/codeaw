@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/gestures.dart';
@@ -30,6 +31,7 @@ import 'plan_view.dart';
 import 'subagent_card.dart';
 import 'turn_summary.dart';
 import 'workflow_view.dart';
+import '../memory/memory_sheets.dart';
 
 typedef ChatTimelineLayout = ({List<TimelineItem> items, Map<MessageItem, List<CardItem>> files});
 
@@ -307,7 +309,7 @@ class UserMessageView extends StatelessWidget {
                 bottomRight: Radius.circular(CodeawRadii.xs),
               ),
             ),
-            child: m.answer == null ? _UserParts(m.parts) : _QuestionAnswer(m),
+            child: m.answer == null ? _UserParts(m.parts, text: m.text, controller: controller) : _QuestionAnswer(m),
           ),
           if (badges.isNotEmpty || m.receipt != null || (controller?.client.supportsPromptEditing ?? false))
             Padding(
@@ -384,8 +386,10 @@ class _MessageReceipt extends StatelessWidget {
 
 /// Text and file mentions flow as one paragraph; images and other blocks stand alone.
 class _UserParts extends StatefulWidget {
-  const _UserParts(this.parts);
+  const _UserParts(this.parts, {required this.text, this.controller});
   final List<Map<String, dynamic>> parts;
+  final String text;
+  final SessionController? controller;
 
   @override
   State<_UserParts> createState() => _UserPartsState();
@@ -456,7 +460,7 @@ class _UserPartsState extends State<_UserParts> {
       }
     }
     paragraph();
-    return SelectionArea(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: children));
+    return MemorySelectionArea(text: widget.text, controller: widget.controller, child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: children));
   }
 }
 
@@ -562,7 +566,9 @@ class AgentMessageView extends StatelessWidget {
   Widget build(BuildContext context) {
     final text = m.text;
     final activeController = controller;
-    Widget markdown(String value) => SelectionArea(
+    Widget markdown(String value) => MemorySelectionArea(
+      text: text,
+      controller: activeController,
       child: Markdown(
         value,
         streaming: streaming,
@@ -595,6 +601,10 @@ class AgentMessageView extends StatelessWidget {
       padding: const EdgeInsets.fromLTRB(16, 8, 16, 6),
       child: GestureDetector(
         onLongPress: () {
+          if (activeController != null) {
+            unawaited(showMessageMenu(context, activeController, text));
+            return;
+          }
           Clipboard.setData(ClipboardData(text: text));
           ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('已複製訊息'), duration: Duration(seconds: 1)));
         },

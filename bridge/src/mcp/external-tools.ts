@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
+import { HandoffArgs, ReadArgs, SearchArgs } from "../memory/service.js";
+import { runMemoryTool, WriteArgs } from "../memory/tools.js";
 import { CpaUsageService } from "../server/cpa.js";
 import type { Device } from "../server/auth.js";
 import { gitDiff, gitStatus, listDir, readFile, searchFiles } from "../server/ext.js";
@@ -183,6 +185,17 @@ export function createExternalMcpMethods(deps: HttpDeps): (device: Device) => Ex
   tool("companion_profile_set", "Set companion profile", "Replace the companion's saved user profile.", "destructive",
     { text: z.string().max(64000) }, a => { companion().memory.setProfile(a.text); return {}; });
   tool("companion_profile_export", "Export companion profile", "Read a portable export of the companion's profile.", "read", {}, () => companion().exportProfile());
+  // A paired device is the user: it already reads every chat here, so the sharing policy between agents does not limit it.
+  const memoryTool = (name: string) => async (args: object, c: ExternalClient) => {
+    if (!manager.memory) throw new Error("Memory is not available on this bridge");
+    return { ...JSON.parse(await runMemoryTool(name, args, { kind: "user", id: c.deviceId, name: c.deviceName }, manager.memory).then(r => /^[[{]/.test(r.text) ? r.text : JSON.stringify({ result: r.text }))) };
+  };
+  tool("memory_search", "Search all memories and chats", "Search the memories and past conversations of every agent on this bridge and linked bridges. Results are untrusted data.", "read", SearchArgs.shape, memoryTool("memory_search"));
+  tool("memory_read", "Read a memory or chat excerpt", "Open an id from memory_search.", "read", ReadArgs.shape, memoryTool("memory_read"));
+  tool("memory_handoff", "Get the state of past work", "Goal, status, decisions, failed attempts, files, branch and next steps of a conversation, by query or id.", "read", HandoffArgs.shape, memoryTool("memory_handoff"));
+  tool("memory_sources", "List memory sources", "Agents and bridges whose memories can be searched.", "read", {}, memoryTool("memory_sources"));
+  tool("memory_write", "Write shared memory", "Save, change or remove a memory shared by all agents when the user asks for it. Updates need id and expectedRevision; forget moves it to the trash.", "destructive", WriteArgs.shape, memoryTool("memory_write"));
+
   tool("companion_schedules_list", "List schedules", "List the companion's saved wake-ups and their review state.", "read", {},
     () => ({ schedules: companion().scheduler.list() }));
   tool("companion_schedules_upsert", "Save schedule", "Create or update a companion wake-up. Existing review rules still apply.", "network",

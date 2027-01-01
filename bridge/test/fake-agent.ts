@@ -248,7 +248,8 @@ const app = acp
       send({ sessionUpdate: "agent_message_chunk", messageId, content: { type: "text", text } });
     const text = ctx.params.prompt.map((b: any) => (b.type === "text" ? b.text : "")).join(" ").trim();
     s.history.push({ sessionUpdate: "user_message_chunk", content: { type: "text", text } });
-    const [cmd, ...rest] = text.split(/\s+/);
+    // Context the bridge adds after the user's words is remembered, but is not part of a command.
+    const [cmd, ...rest] = text.replace(/\s*<codeaw-memory>[\s\S]*<\/codeaw-memory>/, "").split(/\s+/);
     const arg = rest.join(" ");
     try {
       switch (cmd) {

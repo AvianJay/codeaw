@@ -3,6 +3,7 @@ import { z } from "zod";
 import type { Device, DeviceStore } from "../server/auth.js";
 import { VERSION } from "../version.js";
 import { ToolError } from "../mcp/tools.js";
+import { MemoryError } from "../memory/store.js";
 import { PeerRejected } from "../mcp/peers.js";
 import type { TerminalTarget } from "../mcp/terminal.js";
 import { termux } from "../util/termux.js";
@@ -29,6 +30,7 @@ const request = z.discriminatedUnion("op", [
     tokenHash: z.string().regex(/^[0-9a-f]{64}$/) }),
   z.object({ op: z.literal("delegate"), version: z.literal(1), payload: z.unknown() }),
   z.strictObject({ op: z.literal("agentTerminal"), version: z.literal(1), grantId: z.uuid(), payload: z.unknown() }),
+  z.object({ op: z.literal("memory"), version: z.literal(1), payload: z.unknown() }),
   z.object({ op: z.literal("unlink"), version: z.literal(1) }),
 ]);
 const result = z.object({ error: z.string().optional(), rejected: z.boolean().optional(), value: z.unknown().optional() });
@@ -48,6 +50,12 @@ interface Runtime {
   terminal?(peerId: string, generation: string, grantId: string, payload: unknown): Promise<unknown>;
   endTerminals?(peerId: string): void;
   revoked?(id: string): void;
+  memory?: {
+    /** Whether the user lets this peer ask anything of the memories here. */
+    serves(id: string): boolean;
+    answer(id: string, payload: unknown): Promise<unknown>;
+    unlinked(id: string): void;
+  };
 }
 
 /** Every node owns its listener, pairing state, jobs and PTYs. No tunnel or
@@ -91,7 +99,7 @@ export class Subbridges extends Identity {
       cpuPercent: this.usage, ramTotalBytes: os.totalmem(), ramUsedBytes: os.totalmem() - os.freemem(),
       capabilities: ["acp", ...(termux ? [] : ["terminal"]), "files", "git", ...(devices ? ["devices"] : []),
         ...(delegate && peer.scopes.includes("delegate") ? ["delegate", "delegatePolicy", "conversationQueue", "conversationMessages"] : []),
-        ...(terminalGrantId ? ["agentTerminal"] : [])],
+        ...(terminalGrantId ? ["agentTerminal"] : []), ...(this.runtime.memory?.serves(peer.bridgeId) ? ["memory"] : [])],
       terminalGrantId,
       members: devices ? this.store.list().filter(d => !d.issuer).map(d => d.id) : undefined,
       revoked: devices ? this.store.revokedPairings() : undefined,
@@ -220,6 +228,26 @@ export class Subbridges extends Identity {
     return reply.value;
   }
 
+  /** Memory sharing is its own grant, made in the Memory Center of the bridge that answers. It needs no delegation scope. */
+  memoryPeers() {
+    return this.links().map(peer => {
+      const entry = this.status.get(peer.bridgeId);
+      return { bridgeId: peer.bridgeId, name: peer.name, generation: peer.generation ?? "legacy", online: entry?.online ?? false,
+        memory: entry?.last?.capabilities.includes("memory") ?? false };
+    });
+  }
+
+  announceMemory() { void this.refresh().catch(() => { /* the next heartbeat tells them */ }); }
+
+  async memoryCall(id: string, payload: unknown, timeoutMs: number, signal?: AbortSignal): Promise<unknown> {
+    const peer = this.find(id);
+    if (!peer || !this.status.get(id)?.last?.capabilities.includes("memory")) throw new MemoryError("not shared with this bridge");
+    const stop = signal ? AbortSignal.any([this.stopSignal.signal, signal]) : this.stopSignal.signal;
+    const reply = result.parse(await send(this, peer, { op: "memory", version: 1, payload }, timeoutMs, stop));
+    if (reply.error) throw new MemoryError(reply.error);
+    return reply.value;
+  }
+
   async grant(id: string, device: Device, tokenHash: string) {
     const peer = await this.authorized(id, "devices");
     if (device.issuer || !this.store.list().some(d => d.id === device.id)) return undefined;
@@ -248,6 +276,7 @@ export class Subbridges extends Identity {
     this.retire(id);
     this.runtime.endTerminals?.(id);
     this.runtime.revoked?.(id);
+    this.runtime.memory?.unlinked(id);
     this.status.delete(id);
     const peer = this.pending().find(p => p.bridgeId === id);
     return peer ? this.notifyUnlink(peer) : false;
@@ -257,6 +286,7 @@ export class Subbridges extends Identity {
     super.unlink(id);
     this.runtime.endTerminals?.(id);
     this.runtime.revoked?.(id);
+    this.runtime.memory?.unlinked(id);
     this.status.delete(id);
   }
 
@@ -289,6 +319,10 @@ export class Subbridges extends Identity {
           }
           try { return { value: await this.runtime.terminal(peer.bridgeId, peer.generation, action.grantId, action.payload) }; }
           catch (err) { return { error: err instanceof ToolError ? err.message.slice(0, 256) : "Remote terminal operation failed" }; }
+        case "memory":
+          if (!this.runtime.memory?.serves(peer.bridgeId)) return { error: "not shared with this bridge" };
+          try { return { value: await this.runtime.memory.answer(peer.bridgeId, action.payload) }; }
+          catch (err) { return { error: err instanceof MemoryError ? err.message.slice(0, 512) : "the memory request failed there" }; }
         case "delegate":
           if (!peer.scopes.includes("delegate") || !this.runtime.describe().delegate) throw new Error("Unauthorized");
           try { return { value: await this.runtime.delegate(peer.bridgeId, action.payload) }; }

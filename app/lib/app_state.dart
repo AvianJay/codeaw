@@ -6,6 +6,7 @@ import 'data/app_updater.dart';
 import 'data/android_live_activity.dart';
 import 'data/bridge_client.dart';
 import 'data/companion.dart';
+import 'data/memory_api.dart';
 import 'data/cpa_usage.dart';
 import 'data/data_saver.dart';
 import 'data/host.dart';
@@ -73,6 +74,9 @@ class AppState extends ChangeNotifier {
 
   /// The bridge's built-in companion (settings, memory, schedules).
   CompanionApi? companion;
+
+  /// Memories and past conversations of all agents.
+  MemoryApi? memory;
 
   /// The companion's main chat, which opens on the companion screen.
   String? get companionHome => companion?.info?.homeSessionId ?? client?.companion?.homeSessionId;
@@ -294,6 +298,7 @@ class AppState extends ChangeNotifier {
     androidLiveActivity.bind(c, sessions!, hub!);
     terminals = TerminalHub(c);
     companion = CompanionApi(c)..addListener(_onCompanion);
+    memory = MemoryApi(c);
     desktop = RemoteDesktopController(h, store, dataSaver: () => dataSaver);
     final usage = CpaController(
       onQuotaRecovered: hub!.continueAfterQuota,
@@ -345,6 +350,8 @@ class AppState extends ChangeNotifier {
     companion?.dispose();
     _lastHome = null;
     companion = null;
+    memory?.dispose();
+    memory = null;
     client?.dispose();
     hub = null;
     sessions = null;

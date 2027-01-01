@@ -30,6 +30,8 @@ export type Card =
   | { kind: "conversation"; sessionId: string; title: string }
   | { kind: "replies"; replies: string[] }
   | { kind: "notice"; title?: string; message: string; urgent?: boolean }
+  /** What a turn drew on: recalled by Codeaw, or searched and read by the agent. */
+  | { kind: "memory_use"; turnPromptId?: string; items: Array<{ ref: string; title: string; agent: string; kind: string; how: string; bridge?: string; sessionId?: string }> }
   /** The companion's long-term memory changed after a turn (see "Companion" in docs/protocol.md). */
   | { kind: "memory"; saved: Array<{ name: string; description: string }>; removed: string[] };
 

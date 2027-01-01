@@ -131,13 +131,14 @@ The response is a normal `InitializeResponse` with
   "host": "my-pc",
   "projectless": true,                // supports managed no-project conversations
   "runEvents": 1,                     // local Run API v1; false if storage is unavailable
+  "memory": true,                     // supports _codeaw/memory/*
   "editPrompts": true,                // supports _codeaw/session/fork (editing sent messages)
   "fileArchives": true,               // supports authenticated POST /api/fs/archive
   "autoAccept": {                     // bridge-side permission auto-accept defaults (absent on older bridges)
     "default": "off",                 // "off" | "edits" | "tools" | "all"
     "agents": { "claude": "tools" }   // per-agent overrides only
   },
-  "agentTools": ["show_files", "suggest_replies", "notify", "get_cpa_quota"],  // may include opt-in conversation tools; absent when off
+  "agentTools": ["show_files", "suggest_replies", "notify", "get_cpa_quota", "memory_search", …],  // may include opt-in conversation tools; absent when off
   "bridgeUpdate": {                   // automatic bridge update status
     "state": "idle" | "checking" | "available" | "current" | "downloading" | "ready" | "installing" | "error",
     "installedVersion": "0.1.0+1",
@@ -1688,6 +1689,50 @@ External agents keep their own history and permissions. No bridge auto-approval,
 Runs carry `taskId`, `occurrenceId` and optional `originRunId`. Results stay in the target chat; silent delivery (including quiet hours) suppresses successful completion pushes, not errors or approvals.
 The local `companion/tasks.json` store retains the last 50 checks per task. In-flight claims on restart become interrupted, never automatically retried.
 Setting `paused: true` blocks new companion turns, tasks and schedules without cancelling in-flight work or pausing unrelated agent chats.
+
+## Memory
+
+Memories and past conversations of all agents (see [memory.md](memory.md)). A bridge
+that has them sets `initialize._meta.codeaw.memory: true`. Every method is a request
+`_codeaw/memory/<method>` from a paired device, which acts as the user. Methods marked
+† are refused for a device that was vouched for by another bridge.
+
+| method | params | result |
+|---|---|---|
+| `status` | | `{enabled, canManage, counts, index, sources, bridges, projects, agents, policy, settings, backups}` |
+| `search` | `query`, `kind?`, `agent?`, `project?`, `session?`, `bridge?`, `source?`, `since?`, `until?`, `limit?`, `cursor?` | `{results: Hit[], nextCursor?, bridges?: [{bridgeId, bridge, status}]}`; a `status` other than `ok` says why a bridge is missing |
+| `read` | `id`, `view?: "content" \| "history"`, `before?`, `after?`, `maxTokens?` | one memory, or a page of a conversation. Agents get the earlier versions they could have read, other bridges none |
+| `list` | `view: "shared" \| "native" \| "archived" \| "deleted" \| "conversations"`, filters, `offset?`, `limit?` | `{items, total, next?}` |
+| `write` | `id?` with `expectedRevision`, `title`, `body`, `scope`, `type`, `tags`, … | `{memory}` |
+| `status_change`, `revert`, `merge` | `{id, status}`, `{id, revision}`, `{keep, drop}` | `{memory}` |
+| `proposals`, `review`, `duplicates`, `access`, `handoff` | | what agents suggest, and the answer to it; similar pairs; who read what; the state of a conversation |
+| `policy`†, `settings`†, `share`†, `sync`†, `rebuild`†, `purge`†, `export`†, `import`†, `backup`†, `restore`† | | |
+| `refresh` | | looks for changes in the background |
+
+Ids are `mem_…` (shared), `nat:<source>:…` (an agent's own, read-only), `conv:<sessionId>[#seq]`
+and `hand_…`, prefixed with `<bridgeId>/` when they are on another bridge. Failed writes
+carry `error.data`: `{memory: "conflict", current}` or `{memory: "duplicate", existing}`.
+
+A client that sends `memory: true` in `_codeaw/client/state` gets
+`_codeaw/memory/changed {what: "memories" | "proposals" | "index" | "policy"}`.
+
+`session/prompt` accepts `_meta.codeaw.memoryRefs` (at most 10 ids): their text goes to the
+agent with this one message. What the bridge adds stands in a separate text block
+`<codeaw-memory>…</codeaw-memory>` after the user's own blocks and is never part of the log.
+A turn that used memories ends with a `memory_use` card:
+
+```jsonc
+{ "kind": "memory_use", "turnPromptId": "…", "items": [
+  { "ref": "conv:claude:…", "title": "…", "agent": "Claude Code", "kind": "conversation",
+    "how": "recall" | "picked" | "search" | "read" | "handoff", "bridge": "office-pc", "sessionId": "claude:…" } ] }
+```
+
+Agents use the MCP tools `memory_search`, `memory_read`, `memory_write`, `memory_handoff` and
+`memory_sources`; the external MCP server has them too, acting as its paired device.
+
+Linked bridges use the peer operation `memory` (`{version: 1, depth: 1, requestId, source, call}`)
+only after the other side has advertised the capability `memory`, which it does while it has a
+grant for the asking bridge. A bridge answers from its own data and never passes a request on.
 
 ## Extension methods (client → bridge requests)
 
