@@ -140,6 +140,8 @@ export interface Received {
 /** ACP client over WebSocket that records everything it receives. */
 export class TestClient {
   received: Received[] = [];
+  /** Transport arrival order, before the ACP SDK dispatches independent handlers. */
+  readonly wireReceived: Received[] = [];
   permissionAnswer?: (params: any, signal: AbortSignal) => Promise<any> | any;
   elicitationAnswer?: (params: any, signal: AbortSignal) => Promise<any> | any;
   permissionSignals: AbortSignal[] = [];
@@ -190,7 +192,16 @@ export class TestClient {
         return c.elicitationAnswer(ctx.params, ctx.signal);
       });
     const stream = createWebSocketStream(url, { WebSocket: WebSocket as any, headers: { Authorization: `Bearer ${token}` } });
-    c.conn = app.connect(stream);
+    // Typed and custom ACP notifications may finish handler dispatch in different
+    // orders. Retain wire order as well for replay/boundary assertions; never
+    // infer the sequence of frames from asynchronous handler completion order.
+    const readable = stream.readable.pipeThrough(new TransformStream<acp.AnyMessage, acp.AnyMessage>({
+      transform(message, controller) {
+        if ("method" in message) c.wireReceived.push({ method: message.method, params: message.params });
+        controller.enqueue(message);
+      },
+    }));
+    c.conn = app.connect({ readable, writable: stream.writable });
     c.init = await c.request("initialize", { protocolVersion: acp.PROTOCOL_VERSION, clientCapabilities: {} });
     return c;
   }

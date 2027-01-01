@@ -134,9 +134,9 @@ describe("sessions", () => {
     const completed = a.events(s.sessionId, "state").filter((e) => e.event.completedTurn).map((e) => e.event.completedTurn);
     expect(completed).toHaveLength(2);
     expect(completed[0].promptId).not.toBe(completed[1].promptId);
-    const replayAt = b.received.length;
+    const replayAt = b.wireReceived.length;
     await b.request("session/load", { sessionId: s.sessionId, cwd: tb.home, mcpServers: [] });
-    const replayed = b.received.slice(replayAt);
+    const replayed = b.wireReceived.slice(replayAt);
     const replayStart = replayed.findIndex((m) => m.method === "_codeaw/replay" && m.params.mode === "full");
     expect(replayStart).toBeGreaterThanOrEqual(0);
     const replayStates = replayed.slice(replayStart + 1).filter((m) => m.method === "_codeaw/event" && m.params.event.type === "state");
@@ -215,6 +215,9 @@ describe("sessions", () => {
     const b = await client("B");
     await b.request("session/load", { sessionId: s.sessionId, cwd: tb.home, mcpServers: [] });
     expect(b.received.find((m) => m.method === "_codeaw/replay")!.params.mode).toBe("full");
+    const wire = b.wireReceived.filter(m => m.params?.sessionId === s.sessionId && ["_codeaw/replay", "session/update", "_codeaw/event"].includes(m.method));
+    expect(wire[0]).toMatchObject({ method: "_codeaw/replay", params: { mode: "full" } });
+    expect(wire.slice(1).some(m => m.method === "session/update" && m.params.update.sessionUpdate === "agent_message_chunk")).toBe(true);
     const raw = rawLog(tb, s.sessionId);
     const compacted = b.log(s.sessionId);
     expect(compacted.length).toBeLessThan(raw.length);

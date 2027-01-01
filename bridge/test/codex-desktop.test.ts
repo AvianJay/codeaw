@@ -199,8 +199,9 @@ function send(client: TestClient, text: string, queue = false): Promise<any> { r
 
 /** Read the visible text after the latest replacement replay, not all wire copies. */
 function replayedText(client: TestClient): string {
-  const start = client.received.findLastIndex((r) => r.method === "_codeaw/replay" && r.params.sessionId === nativeId && r.params.mode === "full");
-  return client.received.slice(Math.max(0, start)).filter((r) => r.method === "session/update" && r.params.sessionId === nativeId &&
+  const start = client.wireReceived.findLastIndex((r) => r.method === "_codeaw/replay" && r.params.sessionId === nativeId && r.params.mode === "full");
+  expect(start).toBeGreaterThanOrEqual(0);
+  return client.wireReceived.slice(start + 1).filter((r) => r.method === "session/update" && r.params.sessionId === nativeId &&
     r.params.update.sessionUpdate === "agent_message_chunk" && r.params.update.content.type === "text").map((r) => r.params.update.content.text).join("");
 }
 
@@ -735,7 +736,7 @@ describe("Codex desktop synchronization", () => {
       const b = await TestClient.connect(`ws://127.0.0.1:${restarted.port()}/acp`, first.tokenFor("phone")); clients.push(b);
       const loaded = await b.request<any>("session/load", { sessionId: nativeId, cwd: home, mcpServers: [] });
       expect(loaded._meta.codeaw).toMatchObject({ connection: "desktop", desktopConnected: false });
-      expect(b.text(nativeId)).toBe("earlier desktop reply");
+      expect(replayedText(b)).toBe("earlier desktop reply");
       expect(fs.existsSync(path.join(home, "fake-state.json"))).toBe(false);
       await desktop.start();
       await b.waitFor(() => b.events(nativeId, "state").at(-1)?.event.desktopConnected === true, 7000);

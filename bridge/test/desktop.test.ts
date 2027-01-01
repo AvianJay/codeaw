@@ -145,7 +145,7 @@ describe("desktop runtime", () => {
     expect((await fetch(`http://127.0.0.1:${runtime.bridge!.port()}/api/prepareBridgeUpdate`)).status).toBe(401);
   });
 
-  it("installs through local IPC, keeps the bridge running until restart and loads the new agent", async () => {
+  it("installs through local IPC and hot-loads the new agent without restarting the bridge", async () => {
     const runtime = await start();
     const file = runtime.loaded.file;
     const fetchOriginal = globalThis.fetch;
@@ -165,8 +165,9 @@ describe("desktop runtime", () => {
     expect((await runtime.installer.wait()).state).toBe("succeeded");
     expect((await requestControl(file, { command: "installerStatus" })).state).toBe("succeeded");
     expect(runtime.bridge).toBe(firstBridge);
-    expect(runtime.bridge!.registry.has("test-agent")).toBe(false);
+    expect(runtime.bridge!.registry.has("test-agent")).toBe(true);
     const installed = loadConfig(file).config.agents["test-agent"];
+    expect(runtime.bridge!.registry.get("test-agent").config).toMatchObject({ command: installed.command, args: ["acp"] });
     expect(installed.args).toEqual(["acp"]);
     expect(fs.readFileSync(installed.command, "utf8")).toBe("synthetic executable fixture");
     expect((await requestControl(file, { command: "agentCatalog" }))[0].configured).toBe(true);
