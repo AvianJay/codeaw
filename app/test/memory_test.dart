@@ -280,6 +280,16 @@ void main() {
     await app.open(tester, '/memory/manage?section=bridges');
     await app.tap(tester, find.text('允許 office-pc 查詢這台電腦'));
     expect((app.client.of('policy').last['policy'] as Map)['bridges'], isEmpty);
+    // A grant that is not in effect says so, and allowing a computer makes it count.
+    for (final preset in ['agents', 'project']) {
+      final status = _now((_fixture['replies'] as Map)['status']) as Map<String, dynamic>;
+      (status['policy'] as Map)['preset'] = preset;
+      app.client.replies['status'] = status;
+      await app.open(tester, '/memory/manage?section=bridges');
+      expect(find.text('目前沒有生效'), findsOneWidget, reason: preset);
+      await app.tap(tester, find.text('改成「信任的電腦」'));
+      expect((app.client.of('policy').last['policy'] as Map)['preset'], 'trusted');
+    }
   });
 
   testWidgets('fits narrow phones, large text and wide windows', (tester) async {

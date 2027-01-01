@@ -96,15 +96,12 @@ export class PolicyEngine {
     return a === b || this.policy.projectGroups.some(group => group.includes(a) && group.includes(b));
   }
 
-  /** What a linked bridge may do here; undefined when it may do nothing. */
+  /** What a linked bridge may do here; undefined when it may do nothing. Only the user's own grant for it counts, and no sharing mode stands in for one. */
   bridge(bridgeId: string): BridgeGrant | undefined {
     const generation = this.generationOf(bridgeId);
-    if (!generation || this.policy.preset === "isolated") return undefined;
+    if (!generation || (this.policy.preset !== "trusted" && this.policy.preset !== "full")) return undefined;
     const grant = this.policy.bridges[bridgeId];
-    if (grant) return grant.generation === generation && (grant.expires === undefined || grant.expires > this.now()) ? grant : undefined;
-    return this.policy.preset === "full"
-      ? { generation, memory: true, conversations: this.policy.conversations, projects: "*", incoming: "review", sync: true }
-      : undefined;
+    return grant?.generation === generation && (grant.expires === undefined || grant.expires > this.now()) ? grant : undefined;
   }
 
   private matching(actor: Exclude<Actor, { kind: "user" }>, r: Resource): Rule | undefined {
@@ -126,6 +123,11 @@ export class PolicyEngine {
   unmetered(): PolicyEngine {
     const rules = this.policy.rules.filter(r => r.effect === "deny" || r.uses === undefined);
     return rules.length === this.policy.rules.length ? this : new PolicyEngine({ ...this.policy, rules }, this.now, this.generationOf);
+  }
+
+  /** Whether this chat works on something private: what it asks would tell another computer about it. */
+  confined(actor: Actor): boolean {
+    return actor.kind === "agent" && (this.policy.privateProjects.includes(actor.project.key) || this.policy.privateSessions.includes(actor.sessionId));
   }
 
   private isPrivate(r: Resource): boolean {
@@ -155,10 +157,12 @@ export class PolicyEngine {
       if (!grant || r.scope === "session" || this.isPrivate(r)) return false;
       const addressed = r.shared && r.audience?.includes(`bridge:${actor.bridgeId}`);
       if (addressed) return "full";
+      // Kept by one agent for itself; the other agents here do not see it either.
+      if (r.shared && r.scope === "agent") return false;
       if (conversation ? grant.conversations === "off" : !grant.memory) return false;
-      // Personal facts and an agent's global notes leave this computer only on request.
+      // What belongs to no project, such as personal facts, leaves this computer only where everything is shared.
       if (!r.project) {
-        const open = grant.projects === "*" && (r.scope === "shared" ? this.audienceOpen(r) : policy.preset === "full" || policy.preset === "trusted");
+        const open = grant.projects === "*" && (r.scope === "shared" ? this.audienceOpen(r) : policy.preset === "full");
         return open ? conversation ? grant.conversations === "summary" ? "summary" : "full" : "full" : false;
       }
       const inProject = grant.projects === "*" || (grant.projects === "same" ? this.sameProject(actor.project.key, r.project) : grant.projects.includes(r.project));
@@ -181,10 +185,11 @@ export class PolicyEngine {
     }
     switch (policy.preset) {
       case "isolated": return false;
+      // Trusting a computer opens this one to it, and changes nothing between the agents here.
+      case "trusted":
       case "project": return grade(this.sameProject(actor.project.key, r.project));
       case "agents": return grade((own || (policy.agents.includes(actor.agentId) && policy.agents.includes(r.agent))) ||
         (!!r.shared && this.sameProject(actor.project.key, r.project)));
-      case "trusted":
       case "full": return grade(true);
     }
   }

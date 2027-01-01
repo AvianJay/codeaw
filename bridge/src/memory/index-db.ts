@@ -360,7 +360,8 @@ export class SearchIndex {
     return hits.sort((a, b) => b.score - a.score).slice(0, opts.limit);
   }
 
-  searchMemories(query: string, allow: (m: IndexedMemory) => boolean, limit: number): MemoryHit[] {
+  /** Ranks the first `pool` readable matches. */
+  searchMemories(query: string, allow: (m: IndexedMemory) => boolean, pool: number): MemoryHit[] {
     const terms = queryTerms(query);
     if (!terms.length) return [];
     const { terms: useful } = this.useful("memory_fts", terms);
@@ -374,9 +375,9 @@ export class SearchIndex {
       const memory = this.memoryOf(r);
       if (!allow(memory)) continue;
       hits.push({ memory, score: this.score(-num(r.rank), memory.body, memory.title, terms, phrase) });
-      if (hits.length >= Math.max(80, limit * 3)) break;
+      if (hits.length >= pool) break;
     }
-    return hits.sort((a, b) => b.score - a.score).slice(0, limit);
+    return hits.sort((a, b) => b.score - a.score);
   }
 
   /** BM25 alone ranks a text repeating one word above a text that has them all. */

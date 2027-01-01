@@ -2,7 +2,7 @@ import type { SessionMeta } from "../session/types.js";
 import type { MemoryService, Used } from "./service.js";
 import type { Actor } from "./policy.js";
 import { MemoryError, type HandoffBody } from "./store.js";
-import { clip, estimateTokens, quoteUntrusted, RECALL_TAG } from "./text.js";
+import { clip, estimateTokens, quoteUntrusted, RECALL_TAG, redact } from "./text.js";
 import type { Hit } from "./types.js";
 
 const RECALL_MS = 1800;
@@ -112,7 +112,7 @@ export class Recall {
     }
     budget(share - (o.start ? Math.round(share * 0.55) : 0));
     if (o.ask) {
-      const { results } = await memory.search(actor, { query: prompt.slice(0, 1000), agent: o.agent, limit: 8, bridge: o.refers ? "all" : "local" }, false);
+      const { results } = await memory.search(actor, { query: redact(prompt).slice(0, 1000), agent: o.agent, limit: 8, bridge: o.refers ? "all" : "local", automatic: true }, false);
       let n = 0;
       for (const h of results) {
         const ref = h.ref.replace(/#\d+$/, "");

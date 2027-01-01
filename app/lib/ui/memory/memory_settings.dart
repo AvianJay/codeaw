@@ -443,31 +443,33 @@ class _Bridges extends StatelessWidget {
     final sync = (api.settings['sync'] as Map).cast<String, dynamic>();
     final from = [...(sync['from'] as List? ?? const []).cast<String>()];
     final grants = (api.policy['bridges'] as Map? ?? const {}).cast<String, dynamic>();
-    final open = api.policy['preset'] != 'isolated';
+    final preset = api.policy['preset'], open = preset == 'trusted' || preset == 'full';
     if (api.bridges.isEmpty) {
       return MemoryNote(icon: Icons.computer_rounded, title: tr('還沒有連結其他電腦', 'No other computers linked'), text: tr('連結後，可以讓兩台電腦上的 Agent 互相查詢記憶。資料留在各自的電腦，不經過雲端。', 'Once linked, agents on both can look up each other’s memories. Data stays on each computer and never goes through a cloud.'), action: tr('管理連結', 'Manage links'), onAction: () => context.push('/subbridges'));
     }
     return ContentScrollFrame(
       padding: const EdgeInsets.only(bottom: 40),
       builder: (context, padding) => _page(padding, [
-        if (!open) ListTile(leading: const Icon(Icons.info_outline_rounded), title: Text(tr('目前是「各自獨立」，下面的授權都不會生效。', 'Sharing is set to Isolated, so nothing below takes effect.'))),
+        if (!open && (grants.isNotEmpty || preset != 'project')) ListTile(leading: const Icon(Icons.info_outline_rounded),
+          title: Text(tr('分享範圍是「${presetLabel(preset)}」，下面的授權不會生效。', 'Sharing is set to ${presetLabel(preset)}, so nothing below takes effect.')),
+          trailing: TextButton(onPressed: can ? () => memoryGuard(context, () => api.savePolicy({'preset': 'trusted'})) : null, child: Text(tr('改成「信任的電腦」', 'Use Trusted computers')))),
         for (final b in api.bridges) Builder(builder: (context) {
           final id = '${b['bridgeId']}', name = '${b['name']}';
           final grant = (grants[id] as Map?)?.cast<String, dynamic>();
           final copies = (b['copies'] as Map?)?['count'];
-          Future<void> save(Json? next) async => memoryGuard(context, () => api.savePolicy({'bridges': {for (final e in grants.entries) if (e.key != id) e.key: e.value, id: ?next}}));
+          Future<void> save(Json? next) async => memoryGuard(context, () => api.savePolicy({if (next != null && preset == 'project') 'preset': 'trusted', 'bridges': {for (final e in grants.entries) if (e.key != id) e.key: e.value, id: ?next}}));
           void set(Json change) => save({...grant!, ...change});
           return Card(
             margin: const EdgeInsets.fromLTRB(12, 10, 12, 4),
             child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
               ListTile(leading: Icon(Icons.computer_rounded, color: b['online'] == true ? scheme.success : scheme.outline), title: Text(name), subtitle: Text([b['online'] == true ? tr('已連線', 'Online') : tr('離線', 'Offline'), if (b['lastError'] != null) '${b['lastError']}'].join(' · '))),
               const Divider(height: 1),
-              SwitchListTile(title: Text(tr('允許 $name 查詢這台電腦', 'Let $name ask this computer')), subtitle: Text(grant == null ? tr('目前不能', 'Not allowed') : tr('隨時可以撤銷，立即生效', 'Can be revoked at any time, effective at once')), value: grant != null,
+              SwitchListTile(title: Text(tr('允許 $name 查詢這台電腦', 'Let $name ask this computer')), subtitle: Text(grant == null ? tr('目前不能', 'Not allowed') : !open ? tr('目前沒有生效', 'Not in effect') : tr('隨時可以撤銷，立即生效', 'Can be revoked at any time, effective at once')), value: grant != null,
                 onChanged: can ? (v) => save(v ? {'generation': '-', 'memory': true, 'conversations': 'off', 'projects': 'same', 'incoming': 'review', 'sync': false} : null) : null),
               if (grant != null) ...[
                 SwitchListTile(title: Text(tr('記憶', 'Memories')), value: grant['memory'] == true, onChanged: can ? (v) => set({'memory': v}) : null),
                 _Choice(title: tr('過去的對話', 'Past chats'), value: '${grant['conversations']}', options: {'off': tr('不分享', 'Nothing'), 'summary': tr('只有摘要', 'Summary only'), 'full': tr('完整內容', 'Full text')}, onChanged: can ? (v) => set({'conversations': v}) : null),
-                _Choice(title: tr('專案', 'Projects'), value: grant['projects'] is String ? '${grant['projects']}' : 'list', options: {'same': tr('相同的 repo', 'Same repository'), '*': tr('全部', 'All'), if (grant['projects'] is List) 'list': tr('${(grant['projects'] as List).length} 個指定專案', '${(grant['projects'] as List).length} chosen'), 'pick': tr('指定一個…', 'Choose one…')}, onChanged: can ? (v) async {
+                _Choice(title: tr('專案', 'Projects'), value: grant['projects'] is String ? '${grant['projects']}' : 'list', options: {'same': tr('相同的 repo', 'Same repository'), '*': tr('所有專案', 'All projects'), if (grant['projects'] is List) 'list': tr('${(grant['projects'] as List).length} 個指定專案', '${(grant['projects'] as List).length} chosen'), 'pick': tr('指定一個…', 'Choose one…')}, onChanged: can ? (v) async {
                   if (v == 'pick') {
                     final key = await _pickProject(context, api, except: grant['projects'] is List ? (grant['projects'] as List).cast<String>() : const []);
                     if (key != null) set({'projects': [if (grant['projects'] is List) ...grant['projects'] as List, key]});

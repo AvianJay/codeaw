@@ -94,6 +94,7 @@ describe("policy", () => {
       [{ preset: "project" }, ["full", false, false]],
       [{ preset: "agents", agents: ["codex", "claude"] }, ["full", "full", "full"]],
       [{ preset: "agents", agents: ["codex"] }, [false, false, false]],
+      [{ preset: "trusted" }, ["full", false, false]],
       [{ preset: "full" }, ["full", "full", "full"]],
       [{ preset: "full", conversations: "summary" }, ["summary", "summary", "summary"]],
       [{ preset: "full", conversations: "off" }, [false, false, false]],
@@ -120,7 +121,7 @@ describe("policy", () => {
   it("lets no rule open what is private or belongs to one chat", () => {
     const all = (reader: string) => ({ id: "r", effect: "allow", reader, source: "*", project: "*", access: "all" }) as const;
     const grant = { generation: "g1", memory: true, conversations: "full", projects: "*", incoming: "review", sync: true } as const;
-    const base: Partial<Policy> = { preset: "trusted", bridges: { [bridge]: grant }, rules: [all("*"), all(`bridge:${bridge}`)] };
+    const base: Partial<Policy> = { preset: "full", bridges: { [bridge]: grant }, rules: [all("*"), all(`bridge:${bridge}`)] };
     for (const actor of [codex, peer]) {
       expect(engine(base).read(actor, conv(Q.key))).toBe("full");
       expect(engine({ ...base, privateProjects: [Q.key] }).read(actor, conv(Q.key))).toBe(false);
@@ -141,6 +142,20 @@ describe("policy", () => {
     expect(new PolicyEngine(PolicySchema.parse(trusted), () => 1000, () => undefined).read(peer, conv(P.key))).toBe(false);
     expect(engine({ ...trusted, bridges: { [bridge]: { ...grant, expires: 900 } } }).read(peer, conv(P.key))).toBe(false);
     expect(engine({ ...trusted, preset: "isolated" }).read(peer, conv(P.key))).toBe(false);
+    // No sharing mode replaces a grant for this computer, and a grant works only in the modes that say so.
+    for (const preset of ["isolated", "project", "agents", "trusted", "full"] as const) {
+      const without = engine({ preset });
+      expect(without.bridge(bridge), preset).toBeUndefined();
+      expect([note(P.key), conv(P.key), { ...note(""), scope: "shared", shared: true, audience: ["*"] } as Resource].map(r => without.read(peer, r)), preset).toEqual([false, false, false]);
+      expect(without.write(peer, "shared", "create"), preset).toBe("deny");
+      expect(engine({ ...trusted, preset }).read(peer, conv(P.key)), preset).toBe(preset === "trusted" || preset === "full" ? "full" : false);
+    }
+    // Every project is not everything: personal facts need full sharing, and one agent's own notes are never offered.
+    const all = { bridges: { [bridge]: { ...grant, projects: "*" } } } as const, personal: Resource = { ...note("", "user"), scope: "personal", shared: true };
+    expect(engine({ ...all, preset: "trusted" }).read(peer, conv(Q.key))).toBe("full");
+    expect(engine({ ...all, preset: "trusted" }).read(peer, personal)).toBe(false);
+    expect(engine({ ...all, preset: "full" }).read(peer, personal)).toBe("full");
+    expect(engine({ ...all, preset: "full" }).read(peer, { ...note(P.key), scope: "agent", shared: true })).toBe(false);
     expect(engine(trusted).write(peer, "project", "update")).toBe("deny");
     expect(engine(trusted).write(peer, "shared", "create")).toBe("review");
   });

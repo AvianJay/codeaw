@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -6,6 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { MemoryStore } from "../src/companion/memory.js";
 import { MemoryService, type MemoryServiceOptions } from "../src/memory/service.js";
+import { Recall } from "../src/memory/recall.js";
 import type { Actor, Policy } from "../src/memory/policy.js";
 import { runMemoryTool } from "../src/memory/tools.js";
 import { SessionStore } from "../src/session/store.js";
@@ -330,6 +332,34 @@ describe("permissions", () => {
     expect(await m.read(as(m, "codex"), { id: h.id })).toMatchObject({ status: "half" });
     expect(m.store.policy.rules).toEqual([]);
     await expect(m.read(as(m, "codex"), { id: note.saved!.id })).rejects.toThrow(/not shared/);
+  });
+
+  it("recalls without spending a counted grant, here or for another computer", async () => {
+    claudeHome(home, other);
+    const m = await ready();
+    const rule = { effect: "allow", source: "claude", project: "*", access: "all", uses: 1 };
+    const b = "b_" + "a".repeat(32);
+    m.peers = { bridgeId: "b_" + "f".repeat(32), memoryPeers: () => [{ bridgeId: b, name: "x", generation: "g", online: true, memory: false }], memoryCall: async () => ({}) };
+    m.setPolicy({ ...m.store.policy, preset: "trusted", bridges: { [b]: { generation: "g", memory: true, conversations: "full", projects: "same", incoming: "off", sync: false } },
+      rules: [{ ...rule, id: "r1", reader: "codex" }, { ...rule, id: "r2", reader: `bridge:${b}` }] });
+    const recalled = await new Recall(m, () => []).forPrompt(meta("codex:live"), "繼續 YABus iOS 推播 APNs", { first: true, compacted: false });
+    expect(recalled?.text ?? "").not.toContain("APNs topic");
+    const ask = (automatic?: boolean) => m.peer(b, { version: 1, depth: 1, requestId: crypto.randomUUID(), source: { agentId: "codex" }, call: { op: "search", args: { query: "APNs 推播", automatic } } }) as Promise<{ results: unknown[] }>;
+    expect((await ask(true)).results).toEqual([]);
+    expect(m.store.policy.rules).toHaveLength(2);
+    expect((await m.search(as(m, "codex"), { query: "APNs 推播" })).results.length).toBeGreaterThan(0);
+    expect((await ask()).results.length).toBeGreaterThan(0);
+    expect(m.store.policy.rules).toEqual([]);
+  });
+
+  it("keeps the order of a long result list while paging", async () => {
+    for (let i = 0; i < 40; i++) chat(`codex:p${i}`, repo, Array.from({ length: 10 }, (_, j) => [j % 2 ? "agent_message" : "user_message", `ibis ${i} word${i * j} ${"filler ".repeat(i)}`] as [string, string]), `Chat ${i}`, Date.parse("2026-12-23T00:00:00Z") + i * 1000);
+    const m = await ready();
+    const all = (await m.search(user, { query: "ibis", limit: 100 })).results.map(r => r.sessionId);
+    const seen: unknown[] = [];
+    for (let cursor: string | undefined, first = true; first || cursor; first = false) { const p = await m.search(user, { query: "ibis", limit: 7, cursor }); seen.push(...p.results.map(r => r.sessionId)); cursor = p.nextCursor; }
+    expect(seen).toEqual(all);
+    expect(new Set(seen).size).toBe(40);
   });
 
   it("learns nothing from a chat another computer runs here", async () => {

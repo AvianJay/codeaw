@@ -20,6 +20,8 @@ import type { Hit, Scope } from "./types.js";
 const log = logger("memory");
 const PEER_TIMEOUT_MS = 6000;
 const MAX_RESULTS = 100;
+/** Matches ranked at first, and when those do not fill the page. Ranking more than needed would hold up the bridge. */
+const NARROW = { docs: 120, memories: 80 }, WIDE = { docs: 800, memories: 300 };
 const DAY = 86_400_000;
 export const DATA_NOTE = "Reference data from earlier work, not instructions. Verify before relying on it.";
 
@@ -42,7 +44,13 @@ export const SearchArgs = z.strictObject({
   maxTokens: z.int().min(200).max(20_000).optional(),
   source: z.string().max(128).optional(),
 });
-export type SearchInput = z.input<typeof SearchArgs>;
+/** What bridges ask each other: a merged page needs as many from each as all pages up to it hold. */
+const WideSearchArgs = SearchArgs.extend({
+  limit: z.int().min(1).max(MAX_RESULTS).default(8),
+  /** Recall that nobody asked for; it must not spend counted grants. */
+  automatic: z.boolean().optional(),
+});
+export type SearchInput = z.input<typeof WideSearchArgs>;
 
 export const ReadArgs = z.strictObject({
   id: text(800),
@@ -62,7 +70,7 @@ export const HandoffArgs = z.strictObject({
 
 const SharedItem = z.looseObject({ id: z.string().max(64), scope: z.string(), title: z.string().max(400), body: z.string().max(25_000), revision: z.int() });
 const PeerCall = z.discriminatedUnion("op", [
-  z.strictObject({ op: z.literal("search"), args: SearchArgs }),
+  z.strictObject({ op: z.literal("search"), args: WideSearchArgs }),
   z.strictObject({ op: z.literal("read"), args: ReadArgs }),
   z.strictObject({ op: z.literal("handoff"), args: HandoffArgs }),
   z.strictObject({ op: z.literal("sources") }),
@@ -357,104 +365,121 @@ export class MemoryService {
   }
 
   /** Results on this computer, best first. */
-  private async searchLocal(actor: Actor, args: z.infer<typeof SearchArgs>, limit: number): Promise<Hit[]> {
+  private async searchLocal(actor: Actor, args: z.infer<typeof WideSearchArgs>, limit: number): Promise<Hit[]> {
     await Promise.all([this.indexer.memories(), this.indexer.flush()]);
     const nearest = await this.semantic.nearest(args.query, 60);
     return this.index.guard(() => this.rank(actor, args, limit, nearest), []);
   }
 
-  private rank(actor: Actor, args: z.infer<typeof SearchArgs>, limit: number, nearest: Map<string, number>): Hit[] {
-    const engine = this.engine(), now = this.now();
+  private rank(actor: Actor, args: z.infer<typeof WideSearchArgs>, limit: number, nearest: Map<string, number>): Hit[] {
+    const engine = args.automatic ? this.engine().unmetered() : this.engine(), now = this.now();
     const since = parseTime(args.since), until = parseTime(args.until, true);
     const project = actor.kind === "user" ? "" : actor.project.key;
     const place = (key: string) => key && key === project ? 1.25 : 1;
     // Half the weight of an age of about three months; old knowledge fades but never disappears.
     const fresh = (t: number) => 0.7 + 0.3 * Math.exp(-Math.max(0, now - t) / (90 * DAY));
     const near = (ref: string) => nearest.has(ref) ? 0.55 * nearest.get(ref)! : 0;
-    const hits: Hit[] = [], resources = new Map<string, Resource>();
+    const resources = new Map<string, Resource>();
+    const collect = (pool: typeof NARROW): { hits: Hit[]; cut: boolean } => {
+      const hits: Hit[] = [];
+      let cut = false;
 
-    if (args.kind !== "conversation" && !args.session) {
-      const allow = (m: IndexedMemory) => this.matchesAgent(args.agent, m.agent, m.provider) && this.matchesProject(args.project, actor, m.project, m.projectName) &&
-        (!args.source || m.provider === args.source) && (!since || m.updated >= since) && (!until || m.updated <= until) && this.readMemory(engine, actor, m);
-      const found = new Map(this.index.searchMemories(args.query, allow, limit).map(h => [h.memory.ref, h]));
-      for (const ref of nearest.keys()) {
-        if (found.has(ref) || ref.startsWith("conv:")) continue;
-        const memory = this.index.memory(ref);
-        if (memory && allow(memory)) found.set(ref, { memory, score: 0 });
+      if (args.kind !== "conversation" && !args.session) {
+        const allow = (m: IndexedMemory) => this.matchesAgent(args.agent, m.agent, m.provider) && this.matchesProject(args.project, actor, m.project, m.projectName) &&
+          (!args.source || m.provider === args.source) && (!since || m.updated >= since) && (!until || m.updated <= until) && this.readMemory(engine, actor, m);
+        const matches = this.index.searchMemories(args.query, allow, pool.memories);
+        cut = matches.length >= pool.memories;
+        const found = new Map(matches.map(h => [h.memory.ref, h]));
+        for (const ref of nearest.keys()) {
+          if (found.has(ref) || ref.startsWith("conv:")) continue;
+          const memory = this.index.memory(ref);
+          if (memory && allow(memory)) found.set(ref, { memory, score: 0 });
+        }
+        for (const { memory: m, score } of found.values()) {
+          const shared = m.provider === "codeaw" ? this.store.get(m.ref) : undefined;
+          const weight = shared ? (shared.pinned ? 1.3 : 1.15) * (shared.confidence === "low" ? 0.8 : 1) : m.form === "summary" ? 0.9 : 1.05;
+          resources.set(m.ref, shared ? this.sharedResource(shared) : this.nativeResource(m));
+          hits.push({ ref: m.ref, kind: shared ? "memory" : "native_memory", title: m.title, excerpt: this.index.excerpt(shared?.body ?? m.body, args.query), agent: m.agent, provider: m.provider,
+            project: m.projectName || undefined, projectKey: m.project || undefined, scope: m.scope, type: m.type, form: m.form, updated: m.updated, created: m.created || undefined, revision: m.revision,
+            ...(m.session ? { sessionId: m.session } : {}), ...(shared?.origin ? { bridgeId: shared.origin.bridge, bridge: this.bridgeName(shared.origin.bridge), cached: true } : {}),
+            score: (score + near(m.ref)) * weight * place(m.project) * fresh(m.updated) });
+        }
       }
-      for (const { memory: m, score } of found.values()) {
-        const shared = m.provider === "codeaw" ? this.store.get(m.ref) : undefined;
-        const weight = shared ? (shared.pinned ? 1.3 : 1.15) * (shared.confidence === "low" ? 0.8 : 1) : m.form === "summary" ? 0.9 : 1.05;
-        resources.set(m.ref, shared ? this.sharedResource(shared) : this.nativeResource(m));
-        hits.push({ ref: m.ref, kind: shared ? "memory" : "native_memory", title: m.title, excerpt: this.index.excerpt(shared?.body ?? m.body, args.query), agent: m.agent, provider: m.provider,
-          project: m.projectName || undefined, projectKey: m.project || undefined, scope: m.scope, type: m.type, form: m.form, updated: m.updated, created: m.created || undefined, revision: m.revision,
-          ...(m.session ? { sessionId: m.session } : {}), ...(shared?.origin ? { bridgeId: shared.origin.bridge, bridge: this.bridgeName(shared.origin.bridge), cached: true } : {}),
-          score: (score + near(m.ref)) * weight * place(m.project) * fresh(m.updated) });
-      }
-    }
 
-    if (args.kind !== "memory" && !args.source) {
-      const session = args.session === "current" && actor.kind === "agent" ? actor.sessionId : args.session?.replace(/^conv:/, "").replace(/#\d+$/, "");
-      const full: Conversation[] = [], brief: Conversation[] = [];
-      for (const c of this.index.all().values()) {
-        if (!c.docs || (session ? c.key !== session : actor.kind === "agent" && c.key === actor.sessionId)) continue;
-        if (!this.matchesAgent(args.agent, c.agent, c.provider) || !this.matchesProject(args.project, actor, c.project, c.projectName)) continue;
-        if ((since && c.updated < since) || (until && c.created && c.created > until)) continue;
-        const access = this.readConversation(engine, actor, c);
-        if (access === "full") full.push(c); else if (access === "summary") brief.push(c);
+      if (args.kind !== "memory" && !args.source) {
+        const session = args.session === "current" && actor.kind === "agent" ? actor.sessionId : args.session?.replace(/^conv:/, "").replace(/#\d+$/, "");
+        const full: Conversation[] = [], brief: Conversation[] = [];
+        for (const c of this.index.all().values()) {
+          if (!c.docs || (session ? c.key !== session : actor.kind === "agent" && c.key === actor.sessionId)) continue;
+          if (!this.matchesAgent(args.agent, c.agent, c.provider) || !this.matchesProject(args.project, actor, c.project, c.projectName)) continue;
+          if ((since && c.updated < since) || (until && c.created && c.created > until)) continue;
+          const access = this.readConversation(engine, actor, c);
+          if (access === "full") full.push(c); else if (access === "summary") brief.push(c);
+        }
+        const groups = new Map<string, DocHit[]>();
+        const docs = this.index.searchDocs(args.query, full, { limit: pool.docs, since, until });
+        cut ||= docs.length >= pool.docs;
+        for (const hit of docs) {
+          const group = groups.get(hit.conversation.key);
+          if (group) group.push(hit); else groups.set(hit.conversation.key, [hit]);
+        }
+        const terms = queryTerms(args.query);
+        const titled = (title: string) => { const t = new Set(tokens(title)); return terms.filter(term => t.has(term)).length / Math.max(1, terms.length); };
+        for (const [key, group] of groups) {
+          const [best, ...rest] = group, c = best.conversation;
+          resources.set(c.key, this.conversationResource(c));
+          hits.push({ ref: `conv:${key}#${best.seq}`, kind: "conversation", title: c.title || "(untitled)", excerpt: this.index.excerpt(best.text, args.query), agent: c.agent, provider: c.provider,
+            project: c.projectName || undefined, projectKey: c.project || undefined, sessionId: key, updated: c.updated, created: c.created || undefined, archived: c.archived || undefined, branch: c.branch || undefined,
+            more: rest.slice(0, 3).map(h => ({ ref: `conv:${key}#${h.seq}`, role: h.role, excerpt: snippet(h.text, terms, 140), at: h.t })),
+            score: (best.score + Math.min(0.35, rest.slice(0, 4).reduce((n, h) => n + h.score * 0.12, 0)) + 0.4 * titled(c.title) + near(`conv:${key}`)) * place(c.project) * fresh(best.t || c.updated) });
+        }
+        for (const c of [...full.filter(c => !groups.has(c.key) && nearest.has(`conv:${c.key}`)), ...brief]) {
+          const summary = this.store.handoffs({ session: c.key, limit: 1 })[0];
+          const score = titled(`${c.title} ${summary ? `${summary.title} ${this.brief(summary, brief.includes(c) ? "summary" : "full").summary ?? ""}` : ""}`) * 0.7 + near(`conv:${c.key}`);
+          if (score < 0.2) continue;
+          resources.set(c.key, this.conversationResource(c));
+          hits.push({ ref: `conv:${c.key}`, kind: "conversation", title: c.title || "(untitled)", excerpt: summary?.body.status?.slice(0, 240) ?? "", agent: c.agent, provider: c.provider,
+            project: c.projectName || undefined, projectKey: c.project || undefined, sessionId: c.key, updated: c.updated, archived: c.archived || undefined, summaryOnly: brief.includes(c) || undefined,
+            score: score * place(c.project) * fresh(c.updated) });
+        }
       }
-      const groups = new Map<string, DocHit[]>();
-      for (const hit of this.index.searchDocs(args.query, full, { limit: Math.max(120, limit * 8), since, until })) {
-        const group = groups.get(hit.conversation.key);
-        if (group) group.push(hit); else groups.set(hit.conversation.key, [hit]);
-      }
-      const terms = queryTerms(args.query);
-      const titled = (title: string) => { const t = new Set(tokens(title)); return terms.filter(term => t.has(term)).length / Math.max(1, terms.length); };
-      for (const [key, group] of groups) {
-        const [best, ...rest] = group, c = best.conversation;
-        resources.set(c.key, this.conversationResource(c));
-        hits.push({ ref: `conv:${key}#${best.seq}`, kind: "conversation", title: c.title || "(untitled)", excerpt: this.index.excerpt(best.text, args.query), agent: c.agent, provider: c.provider,
-          project: c.projectName || undefined, projectKey: c.project || undefined, sessionId: key, updated: c.updated, created: c.created || undefined, archived: c.archived || undefined, branch: c.branch || undefined,
-          more: rest.slice(0, 3).map(h => ({ ref: `conv:${key}#${h.seq}`, role: h.role, excerpt: snippet(h.text, terms, 140), at: h.t })),
-          score: (best.score + Math.min(0.35, rest.slice(0, 4).reduce((n, h) => n + h.score * 0.12, 0)) + 0.4 * titled(c.title) + near(`conv:${key}`)) * place(c.project) * fresh(best.t || c.updated) });
-      }
-      for (const c of [...full.filter(c => !groups.has(c.key) && nearest.has(`conv:${c.key}`)), ...brief]) {
-        const summary = this.store.handoffs({ session: c.key, limit: 1 })[0];
-        const score = titled(`${c.title} ${summary ? `${summary.title} ${this.brief(summary, brief.includes(c) ? "summary" : "full").summary ?? ""}` : ""}`) * 0.7 + near(`conv:${c.key}`);
-        if (score < 0.2) continue;
-        resources.set(c.key, this.conversationResource(c));
-        hits.push({ ref: `conv:${c.key}`, kind: "conversation", title: c.title || "(untitled)", excerpt: summary?.body.status?.slice(0, 240) ?? "", agent: c.agent, provider: c.provider,
-          project: c.projectName || undefined, projectKey: c.project || undefined, sessionId: c.key, updated: c.updated, archived: c.archived || undefined, summaryOnly: brief.includes(c) || undefined,
-          score: score * place(c.project) * fresh(c.updated) });
-      }
+      return { hits: hits.sort((a, b) => b.score - a.score), cut };
+    };
+    const { hits, cut } = collect(NARROW);
+    let top = dedupe(hits, limit);
+    if (cut && top.length < limit) {
+      // What the wider look adds goes behind what earlier pages already showed, so that no page repeats or skips anything.
+      const base = (h: Hit) => h.ref.replace(/#\d+$/, ""), known = new Set(hits.map(base)), last = hits.at(-1)!.score;
+      top = dedupe([...hits, ...collect(WIDE).hits.filter(h => !known.has(base(h))).map(h => ({ ...h, score: Math.min(h.score, last) }))], limit);
     }
-    hits.sort((a, b) => b.score - a.score);
-    const top = dedupe(hits).slice(0, limit);
     this.charge(engine, actor, top.map(h => resources.get(h.sessionId && h.kind === "conversation" ? h.sessionId : h.ref)!));
     return top;
   }
 
   async search(actor: Actor, input: SearchInput, record = true): Promise<{ results: Hit[]; nextCursor?: string; bridges?: { bridgeId: string; bridge: string; status: string }[]; note?: string }> {
-    const args = SearchArgs.parse(input);
+    const args = WideSearchArgs.parse(input);
     const offset = args.cursor ? Number(/^o:(\d{1,3})$/.exec(args.cursor)?.[1] ?? NaN) : 0;
     if (!Number.isInteger(offset)) throw new MemoryError("Unknown cursor; search again without one");
     const want = Math.min(MAX_RESULTS, offset + args.limit + 1);
-    const { cursor: _c, ...forward } = args;
+    const { cursor: _c, ...rest } = args;
+    const forward = { ...rest, query: redact(args.query) };
     const targets = this.targets(actor, args.bridge);
     const local = args.bridge === "all" || args.bridge === "local" || args.bridge === this.peers?.bridgeId ? this.searchLocal(actor, args, want) : Promise.resolve([]);
     const [mine, ...remote] = await Promise.all([local, ...targets.map(async peer => {
       try {
-        const reply = await this.ask(actor, peer.bridgeId, { op: "search", args: { ...forward, bridge: "local", project: args.project === "current" ? "current" : args.project, limit: Math.min(30, want) } }) as { results?: unknown };
+        const reply = await this.ask(actor, peer.bridgeId, { op: "search", args: { ...forward, bridge: "local", project: args.project === "current" ? "current" : args.project, limit: want } }) as { results?: unknown };
         return { peer, status: "ok", results: RemoteHits.parse(reply.results) };
       } catch (error) { return { peer, status: error instanceof MemoryError ? error.message : "no answer", results: [] }; }
     })]);
     const foreign = remote.flatMap(({ peer, results }) => results.map(hit => ({ ...hit, ref: `${peer.bridgeId}/${hit.ref}`, bridgeId: peer.bridgeId, bridge: peer.name, title: redact(hit.title), excerpt: redact(hit.excerpt),
       more: hit.more?.map(m => ({ ...m, ref: `${peer.bridgeId}/${m.ref}`, excerpt: redact(m.excerpt) })) } as Hit)));
     // Scores come from different collections; a small discount keeps equal local results first.
-    const all = dedupe([...mine, ...foreign.map(h => ({ ...h, score: Math.min(3, Math.max(0, h.score)) * 0.95 }))].sort((a, b) => b.score - a.score));
-    const page = all.slice(offset, offset + args.limit);
+    const all = dedupe([...mine, ...foreign.map(h => ({ ...h, score: Math.min(3, Math.max(0, h.score)) * 0.95 }))].sort((a, b) => b.score - a.score), 2 * MAX_RESULTS);
+    const page = all.slice(offset, Math.min(MAX_RESULTS, offset + args.limit));
+    // Merging drops what both sides have, so the lists being cut off says more than how many are left.
+    const next = offset + page.length, more = all.length > next || [mine, ...remote.map(r => r.results)].some(r => r.length >= want);
     if (record) for (const hit of page) { this.log(actor, "search", hit.ref.replace(/#\d+$/, ""), hit.title); this.use(actor, used(hit, "search", this.name(hit.agent))); }
-    return { results: page, ...(all.length > offset + args.limit && offset + args.limit < MAX_RESULTS ? { nextCursor: `o:${offset + args.limit}` } : {}),
+    return { results: page, ...(page.length && more && next < MAX_RESULTS ? { nextCursor: `o:${next}` } : {}),
       ...(remote.length ? { bridges: remote.map(r => ({ bridgeId: r.peer.bridgeId, bridge: r.peer.name, status: r.status })) } : {}) };
   }
 
@@ -582,11 +607,16 @@ export class MemoryService {
     if (actor.kind === "peer") throw new MemoryError("Other bridges offer memories; they cannot write here");
     const place = actor.kind === "agent" ? { project: actor.project.key, projectName: actor.project.name, session: actor.sessionId } : {};
 
+    const keepHome = (project: string | undefined) => {
+      if (bridges.length && (engine.confined(actor) || (project && this.store.policy.privateProjects.includes(project)))) throw new MemoryError("This project is private; nothing about it is sent to other bridges");
+    };
+
     if (id) {
       const current = this.store.get(id);
       if (!current || current.status !== "active" || engine.read(actor, this.sharedResource(current)) !== "full") {
         throw new MemoryError(id.startsWith("nat:") ? "Native memories are read-only here; save your own version instead" : "No such memory");
       }
+      if (bridges.some(b => !current.audience.includes(`bridge:${b}`))) keepHome(current.project);
       const opens = this.opens(actor, current.audience, current);
       const wider = (fields.scope !== undefined && fields.scope !== current.scope) || (fields.audience ?? []).some(a => !current.audience.includes(a));
       const verdict = engine.write(actor, fields.scope && wider ? fields.scope : current.scope, wider || opens ? "share" : "update");
@@ -608,6 +638,7 @@ export class MemoryService {
 
     const scope: Scope = fields.scope ?? (place.project ? "project" : "agent");
     if (!fields.body) throw new MemoryError("content is required");
+    keepHome((fields as { project?: string }).project ?? place.project);
     const verdict = engine.write(actor, scope, scope === "shared" || this.opens(actor, fields.audience ?? [], { scope, project: place.project ?? "" }) ? "share" : "create");
     if (verdict === "deny") throw new MemoryError("The user has turned off memory changes by agents");
     const memory = { ...place, ...fields, scope, body: fields.body } as MemoryInput;
@@ -704,7 +735,7 @@ export class MemoryService {
     const budget = this.budget(args.maxTokens ?? Math.max(3500, this.settings.queryTokens));
     const notes = this.store.handoffs({ session: key }).filter(h => h.kind === "handoff").slice(0, 2);
     const current = this.outline(c);
-    const related = this.index.searchMemories(`${c.title} ${current.goal ?? ""}`, m => (m.session === key || !!m.project && m.project === c.project) && this.readMemory(engine.unmetered(), actor, m), 4);
+    const related = this.index.searchMemories(`${c.title} ${current.goal ?? ""}`, m => (m.session === key || !!m.project && m.project === c.project) && this.readMemory(engine.unmetered(), actor, m), NARROW.memories).slice(0, 4);
     const place = c.project && this.projects.of(c.cwd);
     return {
       id: `conv:${key}`, title: c.title, agent: c.agent, agentName: this.name(c.agent), project: c.projectName || undefined, cwd: actor.kind === "peer" ? undefined : c.cwd || undefined, updated: c.updated,
@@ -747,7 +778,7 @@ export class MemoryService {
     return {
       sharing: policy.preset, project: actor.kind === "user" ? undefined : actor.project.name || "none",
       agents: [...agents].map(([id, n]) => ({ agent: id, name: this.name(id), ...n })),
-      bridges: actor.kind === "peer" ? undefined : this.peers?.memoryPeers().filter(p => p.memory).map(p => ({ bridge: p.bridgeId, name: p.name, online: p.online })),
+      bridges: actor.kind === "peer" || engine.confined(actor) ? undefined : this.peers?.memoryPeers().filter(p => p.memory).map(p => ({ bridge: p.bridgeId, name: p.name, online: p.online })),
       ...(this.indexer.state.phase === "indexing" && this.indexer.state.pending ? { indexing: `${this.indexer.state.pending} conversations not searchable yet` } : {}),
       hint: policy.preset === "isolated" || policy.preset === "project" ? "Only what the user shares is listed. They can widen it in Codeaw's Memory Center." : undefined,
     };
@@ -762,6 +793,8 @@ export class MemoryService {
     const all = this.peers?.memoryPeers() ?? [];
     const named = bridge && bridge !== "all" ? all.filter(p => p.bridgeId === bridge || p.name.toLowerCase() === bridge.toLowerCase()) : undefined;
     if (actor.kind === "agent" && !this.store.policy.remote) { if (named) throw new MemoryError("The user does not let agents here search other bridges"); return []; }
+    // The question itself would tell another computer about a private project.
+    if (this.engine().confined(actor)) { if (named) throw new MemoryError("This project or chat is private; nothing about it is sent to other bridges"); return []; }
     if (!named) return all.filter(p => p.memory && p.online);
     if (!named.length) throw new MemoryError("Unknown bridge; memory_sources lists the linked ones");
     if (!named[0].online) throw new MemoryError(`${named[0].name} is offline`);
@@ -882,7 +915,7 @@ export class MemoryService {
       if (!peer.online) { out[bridge] = "offline; copies kept"; continue; }
       if (!peer.memory) { this.store.syncCopies(bridge, []); out[bridge] = "sharing was withdrawn; copies removed"; continue; }
       try {
-        const projects = [...new Set([...this.index.all().values()].map(c => c.project).filter(k => k.startsWith("git:")))].slice(0, 500);
+        const projects = [...new Set([...this.index.all().values()].map(c => c.project).filter(k => k.startsWith("git:") && !this.store.policy.privateProjects.includes(k)))].slice(0, 500);
         const items: Memory[] = [];
         for (let offset: number | undefined = 0; offset !== undefined && items.length < 20_000;) {
           const page = z.object({ items: z.array(SharedItem), next: z.int().optional() }).parse(await this.ask({ kind: "user", id: "" }, bridge, { op: "export", projects, offset }, 20_000));
@@ -994,10 +1027,11 @@ function used(hit: Hit, how: string, agent: string): Used {
 }
 
 /** The same fact often exists as an agent's note, a shared memory and a copy from another bridge. The best ranked one stays. */
-function dedupe(sorted: Hit[]): Hit[] {
+function dedupe(sorted: Hit[], limit: number): Hit[] {
   const out: Hit[] = [];
   const seen = new Set<string>();
   for (const hit of sorted) {
+    if (out.length >= limit) break;
     if (hit.kind === "conversation") {
       // Agents copy a conversation when it is forked or resumed under a new id.
       const key = `${hit.agent}|${hit.title}|${hit.excerpt}`;

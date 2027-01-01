@@ -91,7 +91,9 @@ it("keeps copies only while they are offered, and they work offline", async () =
   mem(a).store.setSettings({ ...mem(a).settings, sync: { ...mem(a).settings.sync, from: [id(b)] } });
   expect((await mem(a).syncAll())[id(b)]).toMatch(/withdrawn/);
   grant(b, a, { projects: "*", sync: true }); await exchange();
-  expect((await mem(a).syncAll())[id(b)]).toMatch(/2 new/);
+  expect((await mem(a).syncAll())[id(b)]).toMatch(/1 new/);
+  grant(b, a, { projects: "*", sync: true }, { preset: "full" });
+  expect((await mem(a).syncAll())[id(b)]).toMatch(/2 copies, 1 new/);
   mem(b).store.setStatus(kept.saved!.id, "deleted", { agent: "user" });
   expect((await mem(a).syncAll())[id(b)]).toMatch(/1 removed/);
   mem(b).store.revert(kept.saved!.id, 1, { agent: "user" });
@@ -107,6 +109,67 @@ it("keeps copies only while they are offered, and they work offline", async () =
   a.bridge.subbridges.unlink(id(b));
   expect(mem(a).store.list()).toEqual([]);
   expect(mem(a).settings.sync.from).toEqual([]);
+});
+
+it("needs the user's grant for this computer, whatever the sharing mode", async () => {
+  await mem(b).write(user, { scope: "shared", title: "Printer", body: "The flamingo printer" });
+  mem(b).setPolicy({ preset: "full" }); await exchange();
+  expect(mem(a).status().bridges[0].memory).toBe(false);
+  for (const call of [{ op: "search", args: { query: "flamingo" } }, { op: "sources" }, { op: "export", projects: [] }]) {
+    await expect(mem(b).peer(id(a), { version: 1, depth: 1, requestId: crypto.randomUUID(), source: { agentId: "user" }, call })).rejects.toThrow(/not shared/);
+  }
+});
+
+it("pages through everything both sides have, once each", async () => {
+  grant(b, a, { projects: "*" }, { conversations: "off" }); await exchange();
+  const name = (i: number) => `${["amber", "birch", "cedar", "delta", "ember"][i % 5]}${i} ${["north", "south", "east"][i % 3]}${i * 7}`;
+  for (let i = 0; i < 45; i++) await mem(b).write(user, { scope: "shared", title: name(i), body: `heron ${name(i)}`, allowSimilar: true });
+  for (let i = 45; i < 60; i++) await mem(a).write(user, { scope: "shared", title: name(i), body: `heron ${name(i)}`, allowSimilar: true });
+  for (const limit of [8, 30]) {
+    const seen: string[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await mem(a).search(user, { query: "heron", limit, cursor });
+      seen.push(...page.results.map(r => r.ref));
+      cursor = page.nextCursor;
+    } while (cursor);
+    expect(new Set(seen).size, `${limit}`).toBe(seen.length);
+    expect(seen, `${limit}`).toHaveLength(60);
+  }
+  expect(await (async () => { let n = 0, cursor: string | undefined; do { const p = await mem(a).search(user, { query: "heron", bridge: id(b), limit: 30, cursor }); n += p.results.length; cursor = p.nextCursor; } while (cursor); return n; })()).toBe(45);
+});
+
+it("sends nothing about a private project or chat to other computers", async () => {
+  grant(b, a, { projects: "*", sync: true }); await exchange();
+  const sent = vi.spyOn(mem(a).peers!, "memoryCall");
+  const meta = { id: "fake:reader", agentId: "fake", backendId: "reader", cwd: repoA, createdAt: "", updatedAt: "", origin: "bridge", epoch: "e", lastSeq: 0 } as const;
+  const { Recall } = await import("../src/memory/recall.js");
+  const recall = new Recall(mem(a), () => []), prompt = "continue the flamingo cache work from last time, password=hunter2hunter2";
+  await recall.forPrompt(meta, prompt, { first: true, compacted: false });
+  expect(sent).toHaveBeenCalledTimes(1);
+  expect(JSON.stringify(sent.mock.calls)).toContain("flamingo");
+  expect(JSON.stringify(sent.mock.calls)).not.toContain("hunter2");
+  sent.mockClear();
+
+  const key = agent(a, repoA).project.key, own = await mem(a).write(agent(a, repoA), { body: "The flamingo launch is secret" });
+  for (const policy of [{ privateProjects: [key] }, { privateSessions: ["fake:reader"] }]) {
+    mem(a).store.setPolicy({ preset: "full", ...policy });
+    await recall.forPrompt(meta, prompt, { first: true, compacted: false });
+    await search(a, agent(a, repoA), "flamingo");
+    await runMemoryTool("memory_handoff", { query: "flamingo" }, agent(a, repoA), mem(a)).catch(() => undefined);
+    await expect(search(a, agent(a, repoA), "flamingo", { bridge: id(b) })).rejects.toThrow(/private/);
+    await expect(mem(a).read(agent(a, repoA), { id: `${id(b)}/conv:${chatB}` })).rejects.toThrow(/private/);
+    await expect(mem(a).write(agent(a, repoA), { body: "tell them", audience: [`bridge:${id(b)}`] })).rejects.toThrow(/private/);
+  }
+  mem(a).store.setPolicy({ preset: "full", privateProjects: [key] });
+  await expect(mem(a).shareWithBridge(own.saved!.id, id(b))).rejects.toThrow(/private/);
+  expect(sent).not.toHaveBeenCalled();
+  // Updating copies must not name it either.
+  await a.bridge.memory!.indexer.pass(true);
+  mem(a).store.setSettings({ ...mem(a).settings, sync: { ...mem(a).settings.sync, from: [id(b)] } });
+  await mem(a).syncAll();
+  expect(sent).toHaveBeenCalled();
+  expect(JSON.stringify(sent.mock.calls)).not.toContain("yabus");
 });
 
 it("does not pass on what a third bridge shared", async () => {
