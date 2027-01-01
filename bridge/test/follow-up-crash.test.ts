@@ -68,6 +68,20 @@ it("recovers premature dequeues as held, retracts the false starts on replay, an
   expect((await manager.mcpFollowConversation(a, b) as any).messages.map((m: any) => m.text)).toEqual(["echo RELEASE", "RELEASE"]);
 });
 
+it.each(["torn-log", "hold-only"])("keeps the original input through two restarts after a partial log write: %s", async point => {
+  const { b, promptId } = crash(point);
+  for (let pass = 0; pass < 2; pass++) {
+    const { manager, c, load } = await restart();
+    await load(b);
+    expect(c.text(b, "user_message_chunk")).toBe("echo PRESERVE");
+    expect(c.text(b)).toBe("");
+    expect(manager.listRuns({ sessionId: b }).runs).toMatchObject([{ promptId, state: "queued", attempt: 0 }]);
+    if (!pass) continue;
+    expect(manager.releasePrompt({ sessionId: b, promptId })).toEqual({ released: true });
+    await c.waitFor(() => c.text(b) === "PRESERVE");
+  }
+});
+
 it.each(["before-start", "committed", "dispatched"])("never publishes a start before commit and never resends an uncertain attempt: %s", async point => {
   const { a, b, runId, promptId } = crash(point, (db, { runId, b, promptId }, store) => {
     const row = db.prepare("SELECT state,json_extract(snapshot,'$.attempt') AS attempt FROM runs WHERE id=?").get(runId);
@@ -130,6 +144,19 @@ it("rolls back the entire stop if the process exits after all writes but before 
     expect(db.prepare("SELECT COUNT(*) AS n FROM runs WHERE session=? AND state='queued'").get(b)?.n).toBe(3);
     expect(db.prepare("SELECT COUNT(*) AS n FROM deliveries WHERE session=? AND payload<>''").get(b)?.n).toBe(3);
   });
+});
+
+it("stops a quota-paused chat together with its queue and form even before clearing the session metadata", async () => {
+  const { b, paused } = crash("quota-stop", (db, { b, pending, paused, waiting }, store) => {
+    expect(store.readMeta(b)?.quotaBlocked?.provider).toBe("codex");
+    expect(db.prepare("SELECT state FROM questions WHERE id=?").get(pending)?.state).toBe("cancelled");
+    expect(db.prepare("SELECT state FROM runs WHERE id IN (?,?)").all(paused, waiting)).toEqual([{ state: "cancelled" }, { state: "cancelled" }]);
+  });
+  const { manager } = await restart();
+  await manager.continueQuotaBlocked("codex");
+  expect(manager.inbox().pending).toEqual([]);
+  expect(manager.runDetails({ sessionId: b, runId: paused }).run).toMatchObject({ state: "cancelled", attempt: 1 });
+  expect((manager as any).store.readMeta(b).quotaBlocked).toBeUndefined();
 });
 
 it("persists a scoped stop and holds a user answer and another sender's work across process death", async () => {
@@ -260,6 +287,40 @@ it("keeps a refusal durable even before the transcript records it", async () => 
   const { manager } = await restart();
   expect(manager.runDetails({ sessionId: b, runId: id }).run.reason).toBe("incomplete");
   expect(await manager.mcpQueueMessage(a, b, "echo LATER")).toMatchObject({ status: "held" });
+});
+
+it.each(["no-running", "only-dequeued"])("publishes the interrupted boundary even before a running event exists: %s", async point => {
+  const { a, b, first, cursor, promptId } = crash(point);
+  const { manager, c, load } = await restart();
+  await load(b);
+  const page = await manager.mcpFollowConversation(a, b, { cursor }) as any;
+  expect(page.runState).toBe("interrupted");
+  expect(page.finalMessageId).toBeUndefined();
+  expect((await manager.mcpFollowConversation(a, b, { cursor, promptId: first }) as any).finalMessageId).toBeDefined();
+  expect(c.events(b, "state").at(-1).event).toMatchObject({ completedTurn: { promptId }, stopReason: "interrupted" });
+  expect(c.events(b, "prompt_receipt").findLast(e => e.event.promptId === promptId)?.event.status).toBe("unknown");
+  expect(c.text(b)).toBe("FIRST");
+  expect(manager.releasePrompt({ sessionId: b, promptId })).toEqual({ released: false });
+});
+
+it("recovers a proven normal completion and its final before emitState", async () => {
+  const { a, b, cursor, promptId } = crash("completed");
+  const { manager } = await restart();
+  const page = await manager.mcpFollowConversation(a, b, { cursor, promptId, finalOnly: true }) as any;
+  expect(page.messages).toMatchObject([{ kind: "final", text: "FINAL" }]);
+  expect(page.finalMessageId).toBe(page.messages[0].id);
+  expect((await manager.mcpFollowConversation(a, b, { cursor: page.nextCursor, promptId, finalOnly: true }) as any).messages).toEqual([]);
+});
+
+it("recovers a committed optimistic device insertion without replaying it to the agent", async () => {
+  const { a, b, target, promptId } = crash("steering-device");
+  const { manager, c, load } = await restart();
+  await load(b);
+  const page = await manager.mcpFollowConversation(a, b, { promptId: target, role: "user" }) as any;
+  expect(page.messages.map((m: any) => m.text)).toEqual(["slow 300", "DEVICE"]);
+  expect(c.events(b, "prompt_receipt").findLast(e => e.event.promptId === promptId)?.event.status).toBe("read");
+  expect(c.events(b, "dequeued").some(e => e.event.promptId === promptId)).toBe(false);
+  expect(manager.listRuns({ sessionId: b }).runs).toHaveLength(1);
 });
 
 it.each(["unread", "unread-live"])("remembers external history across logging and exit, and clears it after import: %s", async point => {

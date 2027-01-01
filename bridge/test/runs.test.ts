@@ -324,6 +324,19 @@ describe("bridge run recording", () => {
     expect(manager.runDetails({ ...paused }).budget).toMatchObject({ models: 2 });
   });
 
+  it.each(["session", "legacy-marker"])("never resumes a quota pause across a user stop: %s", async kind => {
+    const { client, sessionId, manager } = await connect({ agentId: "claude-acp" });
+    await expect(client.request("session/prompt", promptText(sessionId, "quota-failure"))).rejects.toThrow();
+    const [paused] = manager.listRuns({ sessionId }).runs;
+    expect(paused.state).toBe("paused");
+    if (kind === "session") await manager.cancel({} as any, { sessionId });
+    else (manager as any).runs.stop(sessionId); // Before the pause was covered by the same transaction.
+    await manager.continueQuotaBlocked("claude");
+    expect(manager.listRuns({ sessionId }).runs).toMatchObject([{ runId: paused.runId, state: "cancelled", attempt: 1 }]);
+    expect((manager as any).store.readMeta(sessionId).quotaBlocked).toBeUndefined();
+    expect(client.text(sessionId, "user_message_chunk")).not.toContain("繼續");
+  });
+
   it("does not spend a fresh allowance when a background quota attempt already consumed the limit", async () => {
     const { sessionId, manager } = await connect({ agentId: "claude-acp", runtime: { modelCalls: 1 } });
     await expect(manager.startBridgeTurn(sessionId, "quota-failure", {}, { queueIfBusy: false }).then(t => t.done)).rejects.toThrow();

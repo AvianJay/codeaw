@@ -39,6 +39,8 @@ export interface Run extends Links {
   attempt: number;
   state: State;
   reason?: Reason;
+  /** Terminal transcript reason, committed with the run before publishing the end event. */
+  stopReason?: string;
   revision: number;
   delivery?: "silent";
   createdAt: number;
@@ -212,8 +214,9 @@ export class RunLedger {
     this.write(db, run, state === "running" ? previous === "queued" ? "run.started" : "run.resumed" : `run.${state}`, retry);
   }
 
-  stop(session: string, scope?: DelegatedStop) {
-    return this.deliveries.stop(session, scope, (db, run) => this.change(db, run, "cancelled"));
+  stop(session: string, scope?: DelegatedStop, pausedRun?: string) {
+    return this.deliveries.stop(session, scope, (db, run) =>
+      this.change(db, run, "cancelled", scope && run.state === "paused" ? "delegator" : undefined), pausedRun);
   }
 
   /** Whether a waiting message may start now as far as worker slots go. */
@@ -226,12 +229,15 @@ export class RunLedger {
     this.access(db => transaction(db, () => { const run = this.read(db, id); if (run) changeEffort(db, run, this.policy, high); }));
   }
 
-  transition(id: string | undefined, state: Exclude<State, "queued">, reason?: Reason, silent?: boolean): void {
+  transition(id: string | undefined, state: Exclude<State, "queued">, reason?: Reason, silent?: boolean, stopReason?: string): void {
     if (!id) return;
     this.access(db => transaction(db, () => {
       const run = this.read(db, id);
       if (state === "running" && run?.state !== "waiting") return;
-      if (run) this.change(db, run, state, reason, silent);
+      if (run) {
+        if (stopReason && !transitions[state].length) run.stopReason = stopReason;
+        this.change(db, run, state, reason, silent);
+      }
     }));
   }
 

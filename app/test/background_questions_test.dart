@@ -13,9 +13,11 @@ import 'package:flutter_test/flutter_test.dart';
 class _Client extends BridgeClient {
   _Client() : super(HostConfig(name: 't', urls: ['ws://localhost/acp'], token: 't', deviceId: 'd', deviceName: 'd'));
   final calls = <(String, Map<String, dynamic>?)>[];
+  bool blocked = false;
   @override
   Future<dynamic> request(String method, [Map<String, dynamic>? params]) async {
     calls.add((method, params));
+    if (blocked && method == '_codeaw/session/release_prompt') return <String, dynamic>{'released': false, 'reason': 'blocked'};
     return <String, dynamic>{'released': true};
   }
 }
@@ -145,6 +147,18 @@ void main() {
     }));
     await tester.pump(const Duration(seconds: 3));
     expect(find.text('立即送出'), findsNothing);
+  });
+
+  testWidgets('a blocked release explains the earlier queue and leaves send-now available', (tester) async {
+    final (client, controller) = await open(tester, (t) => _user(t, 'Later', {'queued': true, 'held': 'restart'}));
+    client.blocked = true;
+    final toast = controller.toasts.first;
+    await tester.tap(find.text('立即送出'));
+    await tester.pump();
+    expect(await toast, contains('前面還有排隊中的訊息'));
+    expect(find.text('立即送出'), findsOneWidget);
+    expect(controller.timeline.items.whereType<MessageItem>().single.held, 'restart');
+    await tester.pump(const Duration(seconds: 5));
   });
 
   testWidgets('what the agent waits for comes before a background question', (tester) async {

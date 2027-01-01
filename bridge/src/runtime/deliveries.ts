@@ -140,9 +140,13 @@ export class Deliveries {
   }
 
   /** Commit the stop, waiting runs and question withdrawals together, before notifying anyone. */
-  stop(session: string, scope: DelegatedStop | undefined, cancel: (db: Database, run: Run) => void) {
+  stop(session: string, scope: DelegatedStop | undefined, cancel: (db: Database, run: Run) => void, pausedRun?: string) {
     return this.atomic(db => {
       const cancelled = new Set<string>(), withdrawn: Question[] = [];
+      if (pausedRun && (!scope || scope.runId === pausedRun)) {
+        const row = db.prepare("SELECT snapshot FROM runs WHERE id=? AND session=? AND state='paused'").get(pausedRun, session);
+        if (row) cancel(db, JSON.parse(String(row.snapshot)));
+      }
       const waiting = db.prepare(`SELECT d.source,r.snapshot FROM deliveries d JOIN runs r ON r.id=d.run
         WHERE d.session=? AND r.state='queued'`).all(session);
       for (const row of waiting) {

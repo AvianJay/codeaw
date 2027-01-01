@@ -1111,13 +1111,15 @@ the message starts at once.
   message has `_meta.codeaw.held` (`"failed"`, `"restart"` or `null`).
 - A user stop of the chat drops all waiting messages and answers and withdraws
   all open background questions in the same transaction as the stop marker.
-  Nothing restarts by itself, and a `promptId` from before the stop is refused.
+  A quota-paused turn is cancelled too. Nothing restarts by itself, and a
+  `promptId` from before the stop is refused.
   In contrast, cancelling a delegated turn from its sender **holds** other
   senders' messages and the user's queued answers. It cannot cancel a turn
   started by a user's answer, even if that answer inherits the worker's limits.
 - Before it starts, the sender's access, the policy, the chat's reasoning effort
   and worker slots are checked again. In an idle chat another app is using, it
-  waits for that app's turn and its messages. A device prompt with `auto`
+  waits for that app's turn and its messages. The bridge checks again after
+  reopening, including any Codex goal that started during the reload. A device prompt with `auto`
   may go first while a message waits; explicit `queue` stays in FIFO order.
 - The ledger commits the start **before** `dequeued`, a running state or a
   provider call. A legacy `dequeued` with a still-queued run at attempt zero
@@ -1164,6 +1166,8 @@ the message starts at once.
   even if the entire answer had already streamed. It identifies the requested
   turn (or the latest turn), never an earlier success when that turn failed,
   was cancelled or had no answer. User-only and historical pages omit it.
+  If a restart interrupted publication of the end event, the run ledger
+  distinguishes a confirmed normal completion from an interrupted attempt.
 - A cursor is valid until the log is rebuilt; then read again without one.
 
 `format: "chunks"` is the previous output: raw stream fragments from the
@@ -1697,7 +1701,7 @@ Setting `paused: true` blocks new companion turns, tasks and schedules without c
 | `_codeaw/terminal/close` | `{terminalId}` | `{}` |
 | `_codeaw/session/reimport` | `{sessionId}` | `{epoch}` (attached clients get a `full` replay, then `complete`) |
 | `_codeaw/session/remove_prompt` | `{sessionId, promptId}` | `{removed, reason?: "processing"}` |
-| `_codeaw/session/release_prompt` | `{sessionId, promptId}` | `{released}`: starts a held queued message |
+| `_codeaw/session/release_prompt` | `{sessionId, promptId}` | `{released}`: releases a held message. `{released: false, reason: "blocked"}` leaves it held when an earlier queued prompt must go first. |
 | `_codeaw/session/fork` | `{sessionId, messageId, prompt, clientPromptId, replace?}` or `{sessionId, messageId, dryRun: true}` | new chat setup + `replaced?`, or `{ok, newSession}` (see editing a sent message) |
 | `_codeaw/session/auto_accept` | `{sessionId, mode: AutoAcceptMode \| null}` | `{sessionId, mode, effective}` (`null` clears per-chat override) |
 | `_codeaw/auto_accept/get` | `{}` | `{default: AutoAcceptMode, agents: Record<string, AutoAcceptMode>}` |

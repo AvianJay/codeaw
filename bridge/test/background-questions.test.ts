@@ -110,6 +110,20 @@ it("rejects a stop whose transaction rolled back but still cancels the live prov
   } finally { db.close(); }
 });
 
+it("a phone stop just after completion withdraws the last turn's outstanding question, not a newer turn's", async () => {
+  await start();
+  const c = await connect(), s = (await newFakeSession(c, tb!.home)).sessionId;
+  const { manager } = tb!.bridge;
+  await prompt(c, s, `mcp ask_user ${JSON.stringify(question)}`);
+  const [first] = manager.listRuns({ sessionId: s }).runs;
+  await c.request("_codeaw/runs/cancel", { sessionId: s, runId: first.runId });
+  expect(manager.inbox().pending).toHaveLength(0);
+  expect(manager.mcpListQuestions(s).questions[0]).toMatchObject({ status: "cancelled", reason: "stopped" });
+  await prompt(c, s, `mcp ask_user ${JSON.stringify({ ...question, question: "New work?" })}`);
+  await c.request("_codeaw/runs/cancel", { sessionId: s, runId: first.runId });
+  expect(manager.mcpListQuestions(s).questions[0]).toMatchObject({ question: "New work?", status: "pending" });
+});
+
 it("withdraws only this client's form on detach and redispatches it on the same connection", async () => {
   await start();
   const c = await connect(), s = (await newFakeSession(c, tb!.home)).sessionId;

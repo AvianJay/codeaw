@@ -2,10 +2,11 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { startTestBridge } from "../helpers.js";
+import { promptText, startTestBridge, TestClient } from "../helpers.js";
 
 const [home, point] = process.argv.slice(2);
-const { bridge } = await startTestBridge({ home, steering: point.startsWith("steering"), mcpHttp: true, mcp: { conversations: true } });
+const tb = await startTestBridge({ home, steering: point.startsWith("steering"), mcpHttp: true, mcp: { conversations: true } });
+const { bridge } = tb;
 const { manager } = bridge;
 const internal = manager as any, { runs } = internal;
 assert.equal(runs.available, true);
@@ -28,6 +29,17 @@ if (point === "legacy") {
   crash({ first, second });
 }
 
+if (point === "torn-log" || point === "hold-only") {
+  const log = internal.logUserMessage.bind(internal);
+  internal.logUserMessage = (chat: unknown, _blocks: unknown, promptId: string, flags: object) => {
+    assert.equal(runs.find(b, promptId).attempt, 0);
+    if (point === "torn-log") fs.appendFileSync(path.join(internal.store.dir(b), "events.jsonl"), '{"seq":');
+    else log(chat, [{ type: "text", text: "" }], promptId, { ...flags, held: "restart" });
+    crash({ promptId });
+  };
+  await queue("PRESERVE");
+}
+
 if (point === "before-start" || point === "committed") {
   const start = runs.start.bind(runs);
   runs.start = (runId: string, promptId: string) => {
@@ -35,6 +47,35 @@ if (point === "before-start" || point === "committed") {
     crash({ runId, promptId });
   };
   await queue("BOUNDARY");
+}
+
+if (point === "no-running" || point === "only-dequeued") {
+  const cursor = internal.positionOf(s);
+  const first = await manager.startDelegatedConversation(a, b, "echo FIRST");
+  await first.done;
+  const publish = internal.appendEvent.bind(internal);
+  internal.appendEvent = (chat: unknown, event: any) => {
+    if (event.type === "dequeued" && !event.cancelled) {
+      assert.equal(runs.find(b, event.promptId).attempt, 1);
+      if (point === "only-dequeued") publish(chat, event);
+      crash({ cursor, first: first.promptId, promptId: event.promptId });
+    }
+    publish(chat, event);
+  };
+  await queue("NOT_SENT");
+}
+
+if (point === "steering-device") {
+  const c = await TestClient.connect(tb.url, tb.tokenFor("phone"));
+  await c.request("session/load", { sessionId: b, cwd: home, mcpServers: [] });
+  void c.request("session/prompt", promptText(b, "slow 300"));
+  await c.waitFor(() => c.text(b).includes("0 "));
+  const steer = runs.steer.bind(runs);
+  runs.steer = (run: string, promptId: string) => {
+    steer(run, promptId);
+    crash({ promptId, target: s.turn.promptId });
+  };
+  await c.request("session/prompt", promptText(b, "DEVICE"));
 }
 
 if (point === "dispatched") {
@@ -48,13 +89,28 @@ if (point === "dispatched") {
     return result;
   }) as typeof agent.request;
   await queue("DELIVERED");
-} else if (point === "incomplete") {
+} else if (point === "quota-stop") {
+  s.meta.configOptions.push({ id: "model", category: "model", currentValue: "gpt-fixture" });
+  const earlier = await manager.startDelegatedConversation(a, b, "slow 5");
+  const pending = manager.mcpAskLater(b, "Resume on recovery?", { responseDelivery: "after_turn", expiresInMinutes: 30 }).questionId;
+  await earlier.done;
+  const promptId = crypto.randomUUID();
+  await assert.rejects(manager.externalPrompt({} as any, b, "quota-failure", promptId, () => undefined), /quota/);
+  const paused = runs.find(b, promptId);
+  assert.equal(paused.state, "paused");
+  const waiting = await queue("NEVER");
+  const stop = runs.stop.bind(runs);
+  runs.stop = (...args: unknown[]) => { stop(...args); crash({ pending, paused: paused.runId, waiting: waiting.runId }); };
+  await manager.cancel({} as any, { sessionId: b });
+  throw new Error("Paused stop crash point not reached");
+} else if (point === "incomplete" || point === "completed") {
+  const cursor = internal.positionOf(s);
   const transition = runs.transition.bind(runs);
   runs.transition = (id: string, state: string, ...args: unknown[]) => {
     transition(id, state, ...args);
-    if (state === "completed") crash({ id });
+    if (state === "completed") crash({ id, cursor, promptId: runs.get(id).promptId });
   };
-  await (await manager.startDelegatedConversation(a, b, "refuse")).done;
+  await (await manager.startDelegatedConversation(a, b, point === "incomplete" ? "refuse" : "echo FINAL")).done;
   throw new Error("Completion crash point not reached");
 } else if (point === "unread" || point === "unread-live") {
   const at = new Date(Date.now() - 10_000).toISOString();

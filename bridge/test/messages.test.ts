@@ -197,6 +197,21 @@ it("reports tool status changes once to a follower without counting updates as a
   expect(log.read({ ...summary, cursor: page.nextCursor }).messages).toEqual([]);
 });
 
+it("scopes reused tool IDs to their turn and ignores sparse child-tool updates after the answer", () => {
+  const log = new Log().user("A", "one").begin("A").tool("t1", "read", { kind: "read" }).say("A", "m", "one").end("A");
+  const cursor = log.read().nextCursor;
+  log.user("B", "two").begin("B").tool("t1", "edit", { kind: "edit", status: "pending" })
+    .update({ sessionUpdate: "tool_call_update", toolCallId: "t1", status: "failed" })
+    .tool("child-read", "child", { kind: "read", _meta: { parentToolCallId: "t1" } })
+    .say("B", "m", "answer")
+    .update({ sessionUpdate: "tool_call_update", toolCallId: "child-read", status: "completed" }).end("B");
+  expect(log.read({ promptId: "A", tools: "summary" }).messages[1].tools).toEqual(["Read"]);
+  expect(log.read({ cursor, promptId: "B", tools: "summary" }).messages).toMatchObject([
+    { role: "user" }, { role: "tools", count: 1, tools: ["Edit [failed]"] }, { kind: "final", text: "answer" },
+  ]);
+  expect(log.text({ promptId: "B", finalOnly: true })).toEqual(["assistant: answer"]);
+});
+
 it("bounds and pages tool-only history in both directions without dropping groups", () => {
   const log = new Log();
   for (let i = 0; i < 100; i++) {

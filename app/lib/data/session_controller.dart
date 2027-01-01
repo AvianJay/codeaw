@@ -911,7 +911,9 @@ class SessionController extends ChangeNotifier {
                 'promptId': id,
               })
               as Map;
-      if (response['released'] != true) _toast('這則訊息已不在佇列中');
+      if (response['released'] != true) {
+        _toast(response['reason'] == 'blocked' ? '前面還有排隊中的訊息，請先送出或撤回' : '這則訊息已不在佇列中');
+      }
     } on RpcError catch (e) {
       _toast(e.detail);
     } catch (e) {

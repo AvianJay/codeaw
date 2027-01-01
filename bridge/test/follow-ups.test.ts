@@ -419,6 +419,23 @@ it("keeps an explicit queue behind a held message until release, without blockin
   expect(c.text(b)).toBe("AUTOHELDQUEUED");
 });
 
+it("keeps send-now available when an earlier explicit FIFO prompt prevents release", async () => {
+  const { c, b, queue, follow } = await pair();
+  await ask(c, b, "refuse");
+  const head = await queue("echo HEAD");
+  const device = c.request("session/prompt", promptText(b, "echo DEVICE", { delivery: "queue" }));
+  await c.waitFor(() => c.events(b, "state").at(-1).event.queued === 1);
+  const later = await queue("echo LAST");
+  const release = (promptId: string) => c.request("_codeaw/session/release_prompt", { sessionId: b, promptId });
+  expect(await release(later.promptId)).toEqual({ released: false, reason: "blocked" });
+  expect((await follow()).queue).toMatchObject([{ status: "held" }, { promptId: later.promptId, status: "held" }]);
+  expect(c.text(b)).toBe("");
+  expect(await release(head.promptId)).toEqual({ released: true });
+  await device;
+  await c.waitFor(() => c.text(b).includes("LAST"));
+  expect(c.text(b)).toBe("HEADDEVICELAST");
+});
+
 it("queues an explicit device prompt without opening another app's busy chat and drains it when the head is withdrawn", async () => {
   const { c, b, queue } = await pair();
   const manager = tb!.bridge.manager as any;
@@ -582,6 +599,31 @@ it.each(["user", "delegator"])("checks a newer turn's durable %s stop before an 
   expect(manager.listRuns({ sessionId: b }).runs.filter(r => r.attempt > 0)).toHaveLength(2);
 });
 
+it.each([false, true])("a late stop fences an in-flight answer without stopping an independent replacement (replacement: %s)", async replacement => {
+  const { c, b } = await pair({ steering: true });
+  const { manager, registry } = tb!.bridge;
+  const first = ask(c, b, "slow 10");
+  await working(c, b);
+  const [target] = manager.listRuns({ sessionId: b }).runs;
+  const agent = registry.get("fake"), request = agent.request.bind(agent);
+  let refuse!: () => void;
+  vi.spyOn(agent, "request").mockImplementation(((method: string, params: any) => method === "_session/steering"
+    ? new Promise(resolve => { refuse = () => resolve({ outcome: "promptRequired" }); }) : request(method, params)) as any);
+  const { questionId } = manager.mcpAskLater(b, "Older?", { responseDelivery: "auto", expiresInMinutes: 30 });
+  manager.answerQuestion({ id: "x", deviceName: "test" } as any, { questionId, action: "accept", answer: "LATE" });
+  await first;
+  const length = c.text(b).length;
+  const next = replacement ? ask(c, b, "slow 12") : undefined;
+  if (next) await working(c, b, length);
+  await c.request("_codeaw/runs/cancel", { sessionId: b, runId: target.runId });
+  refuse();
+  await c.waitFor(() => manager.mcpListQuestions(b).questions[0].delivery !== "attempting");
+  if (next) expect(await next).toMatchObject({ stopReason: "end_turn" });
+  else expect((manager as any).runs.deliveries.chatStoppedSince(b, target.runId)).toBe(true);
+  expect(manager.mcpListQuestions(b).questions[0]).toMatchObject({ delivery: "cancelled", answer: "LATE" });
+  expect(manager.listRuns({ sessionId: b }).runs).toHaveLength(replacement ? 2 : 1);
+});
+
 it("an explicit user stop during provider timeout cancellation still withdraws every applicable delivery and question", async () => {
   const { c, a, b, queue } = await pair();
   const { manager, registry } = tb!.bridge, m = manager as any;
@@ -685,6 +727,87 @@ it("a live but stale backend waits for a terminal turn and reloads before dispat
   expect(release).toHaveBeenCalled();
   expect(reload).toHaveBeenCalledOnce();
   expect(m.store.readMeta(b).unread).toBeUndefined();
+});
+
+it.each(["holder", "newer-turn"])("checks ownership again when another app changes during asynchronous import: %s", async change => {
+  const { c, b, queue } = await pair();
+  const { manager, registry } = tb!.bridge, m = manager as any, s = m.sessions.get(b);
+  await m.releaseBackend(s);
+  const old = Date.now() - 10_000;
+  s.meta.updatedAt = new Date(old - 5_000).toISOString();
+  let position = { at: new Date(old).toISOString(), settled: true };
+  let busy = false, loads = 0, sends = 0;
+  vi.spyOn(m.native, "lastTurn").mockImplementation(() => position);
+  vi.spyOn(m, "desktopHolder").mockImplementation(() => busy ? { busy } : undefined);
+  const agent = registry.get("fake"), request = agent.request.bind(agent);
+  vi.spyOn(agent, "request").mockImplementation((async (method: string, params: any) => {
+    const result = await request(method, params);
+    if (method === "session/load" && ++loads === 1) {
+      if (change === "holder") busy = true;
+      else position = { at: new Date().toISOString(), settled: false };
+    }
+    if (method === "session/prompt") sends++;
+    return result;
+  }) as any);
+  const row = await queue("echo AFTER_SECOND");
+  await c.waitFor(() => loads === 1 && !s.catchingUp);
+  expect(manager.runDetails(row).run).toMatchObject({ attempt: 0, state: "queued" });
+  expect(sends).toBe(0);
+  if (change === "newer-turn") expect(m.store.readMeta(b).unread).toBe(true);
+  busy = false;
+  position = { ...position, settled: true };
+  m.startNext(s);
+  await c.waitFor(() => c.text(b).includes("AFTER_SECOND"));
+  await idle(c, b);
+  expect(loads).toBe(change === "holder" ? 1 : 2);
+  expect(sends).toBe(1);
+});
+
+it.each(["answer", "message"])("waits for a Codex goal first discovered during cold activation of a queued %s", async kind => {
+  const { c, b, queue } = await pair();
+  const { manager, registry } = tb!.bridge, m = manager as any, s = m.sessions.get(b);
+  let questionId: string | undefined;
+  if (kind === "answer") {
+    const previous = ask(c, b, "slow 6");
+    await working(c, b);
+    questionId = manager.mcpAskLater(b, "Later?", { responseDelivery: "after_turn", expiresInMinutes: 30 }).questionId;
+    await previous;
+  }
+  await m.releaseBackend(s);
+  const status = (type: string) => manager.onUpdate("fake", { sessionId: s.meta.backendId,
+    update: { sessionUpdate: "session_info_update", _meta: { codex: { threadStatus: { type } } } } as any });
+  const agent = registry.get("fake"), request = agent.request.bind(agent);
+  let sends = 0;
+  vi.spyOn(agent, "request").mockImplementation((async (method: string, params: any) => {
+    if (method === "session/prompt") sends++;
+    const result = await request(method, params);
+    if (method === "session/resume") status("active");
+    return result;
+  }) as any);
+  if (questionId) manager.answerQuestion({ id: "x", deviceName: "test" } as any, { questionId, action: "accept", answer: "LATER" });
+  else await queue("echo LATER");
+  await c.waitFor(() => !!s.turn?.autonomous?.thread);
+  expect(sends).toBe(0);
+  expect(m.runs.deliveries.pending()).toMatchObject([{ attempt: 0, state: "queued" }]);
+  status("idle");
+  await c.waitFor(() => c.text(b).includes("LATER"));
+  await idle(c, b);
+  expect(sends).toBe(1);
+});
+
+it("long-polls autonomous turns until their actual completion", async () => {
+  const { c, a, b } = await pair();
+  const { manager } = tb!.bridge, s = (manager as any).sessions.get(b);
+  const status = (type: string) => manager.onUpdate("fake", { sessionId: s.meta.backendId,
+    update: { sessionUpdate: "session_info_update", _meta: { codex: { threadStatus: { type } } } } as any });
+  status("active");
+  await c.waitFor(() => !!s.turn?.autonomous);
+  let returned = false;
+  const reply = manager.mcpFollowConversation(a, b, { waitMs: 10_000 }).then(page => { returned = true; return page; });
+  await new Promise(resolve => setImmediate(resolve));
+  expect(returned).toBe(false);
+  status("idle");
+  expect(await reply).toMatchObject({ state: "idle", stopReason: "end_turn" });
 });
 
 it("a held message does not prevent passive history catch-up and survives the rebuilt log", async () => {
@@ -874,6 +997,21 @@ it.each([false, true])("retains the late stop boundary after withdrawing the hea
   await c.request("_codeaw/runs/cancel", { sessionId: b, runId: before.runId });
   await c.waitFor(() => m.runs.get(next.runId).state === "cancelled");
   expect(m.runs.get(next.runId).attempt).toBe(Number(started));
+});
+
+it.each([false, true])("a fast follow-up does not erase the earlier phone stop boundary (last turn started: %s)", async started => {
+  const { c, b, queue } = await pair(), m = tb!.bridge.manager as any;
+  const first = ask(c, b, "slow 15");
+  await working(c, b);
+  const [before] = m.listRuns({ sessionId: b }).runs;
+  const fast = await queue("echo FAST"), last = await queue("slow 300");
+  if (!started) vi.spyOn(m.runs, "hasSlot").mockImplementation(id => id !== last.runId);
+  await first;
+  await c.waitFor(() => m.runs.get(fast.runId).state === "completed" && (!started || m.runs.get(last.runId).state === "running"));
+  await c.request("_codeaw/runs/cancel", { sessionId: b, runId: before.runId });
+  await c.waitFor(() => m.runs.get(last.runId).state === "cancelled");
+  expect(m.runs.get(last.runId).attempt).toBe(Number(started));
+  expect(c.text(b)).toContain("FAST");
 });
 
 it("waits for another app's unfinished turn, and holds messages when the chat cannot be read again", async () => {

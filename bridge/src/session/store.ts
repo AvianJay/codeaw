@@ -141,7 +141,20 @@ export class SessionStore {
     let fd = this.fds.get(id);
     if (fd === undefined) {
       fs.mkdirSync(this.dir(id), { recursive: true });
-      fd = fs.openSync(path.join(this.dir(id), "events.jsonl"), "a");
+      fd = fs.openSync(path.join(this.dir(id), "events.jsonl"), "a+");
+      try {
+        // Leave a torn final line intact, but never concatenate the first recovery
+        // record to it. Otherwise the next read loses that valid record too.
+        const size = fs.fstatSync(fd).size;
+        if (size) {
+          const last = Buffer.alloc(1);
+          fs.readSync(fd, last, 0, 1, size - 1);
+          if (last[0] !== 10) fs.writeSync(fd, "\n");
+        }
+      } catch (error) {
+        fs.closeSync(fd);
+        throw error;
+      }
       this.fds.set(id, fd);
     }
     fs.writeSync(fd, JSON.stringify(entry) + "\n");

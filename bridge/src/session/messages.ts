@@ -154,6 +154,8 @@ export class MessageIndex {
   private readonly byKey = new Map<string, Message>();
   private readonly waiting = new Map<string, Waiting>();
   private readonly toolsById = new Map<string, { tool: Tool; group: Message }>();
+  /** Sparse updates may omit the parent of a previously attributed child tool. */
+  private readonly childTools = new Set<string>();
   private readonly turns = new Map<string, Turn>();
   private current?: string;
   private lastEnded?: string;
@@ -239,7 +241,10 @@ export class MessageIndex {
       return;
     }
     const u = e.update as any;
-    if (parentToolCallId(u)) return;
+    if (parentToolCallId(u)) {
+      if (u.toolCallId) this.childTools.add(u.toolCallId);
+      return;
+    }
     switch (u.sessionUpdate) {
       case "user_message_chunk": return this.user(u, at);
       case "agent_thought_chunk": this.writing = undefined; return;
@@ -263,7 +268,12 @@ export class MessageIndex {
       }
       case "tool_call":
       case "tool_call_update": {
-        const known = this.toolsById.get(u.toolCallId);
+        if (u.sessionUpdate === "tool_call") this.childTools.delete(u.toolCallId);
+        else if (this.childTools.has(u.toolCallId)) return;
+        const prior = this.toolsById.get(u.toolCallId);
+        // Some adapters restart their call IDs at t1 each turn. Keep the prior
+        // group's object intact; only an update can refer back to the old call.
+        const known = u.sessionUpdate === "tool_call" && prior?.group.turn !== this.current ? undefined : prior;
         const label = toolLabel(known ? { kind: known.tool.kind, ...u } : u);
         if (known) {
           const { tool, group } = known;
@@ -329,6 +339,7 @@ export class MessageIndex {
     if (text) waiting.parts.push(text);
     waiting.attachments += attachment;
     waiting.meta = { ...waiting.meta, ...meta };
+    if (typeof meta.insertingInto === "string") waiting.target = meta.insertingInto;
     this.waiting.set(promptId, waiting);
     // Some device clients optimistically say steered while the agent can still refuse.
     if (meta.queued === true) return;
