@@ -199,6 +199,8 @@ function send(client: TestClient, text: string, queue = false): Promise<any> { r
 
 /** Read the visible text after the latest replacement replay, not all wire copies. */
 function replayedText(client: TestClient): string {
+  console.log("REPLAY_WIRE", JSON.stringify(client.received.filter(r => r.params?.sessionId === nativeId).map(r => ({m:r.method, mode:r.params.mode, epoch:r.params.epoch, seq:r.params._meta?.codeaw?.seq, update:r.params.update?.sessionUpdate, text:r.params.update?.content?.text, event:r.params.event?.type, connected:r.params.event?.desktopConnected}))));
+
   const start = client.received.findLastIndex((r) => r.method === "_codeaw/replay" && r.params.sessionId === nativeId && r.params.mode === "full");
   return client.received.slice(Math.max(0, start)).filter((r) => r.method === "session/update" && r.params.sessionId === nativeId &&
     r.params.update.sessionUpdate === "agent_message_chunk" && r.params.update.content.type === "text").map((r) => r.params.update.content.text).join("");

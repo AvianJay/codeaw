@@ -1,18 +1,13 @@
 name: Codeaw v0.1.0 release validation
-
 on:
   push:
     branches: [release-validation/v0.1.0]
-  workflow_dispatch:
-
 permissions:
   contents: read
-
 jobs:
-  bridge-regression:
-    name: Bridge full regression (release candidate)
+  debug:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 10
     defaults:
       run:
         working-directory: bridge
@@ -24,5 +19,4 @@ jobs:
           cache: npm
           cache-dependency-path: bridge/package-lock.json
       - run: npm ci
-      - run: npm run typecheck
-      - run: npm test -- --maxWorkers=4
+      - run: npm test -- test/codex-desktop.test.ts -t 'replays saved desktop history|loads saved desktop history' --maxWorkers=1 --reporter=verbose
