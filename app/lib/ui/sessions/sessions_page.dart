@@ -729,6 +729,7 @@ class _SessionTileState extends State<_SessionTile> {
       state: s.state,
       pending: s.pending,
       queued: s.queued,
+      questions: s.questions,
     );
     // Focus reached with a key shows the button too; a tap leaves none behind.
     final keyboard =

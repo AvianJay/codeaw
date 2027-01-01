@@ -104,10 +104,10 @@ export class Deliveries {
     this.atomic(db => { db.prepare("UPDATE deliveries SET held=? WHERE run=?").run(reason ?? "", run); });
   }
 
-  /** The last turn of a chat that began, whatever still waits. */
+  /** The last turn of a chat that began, whatever still waits or was withdrawn before its start. */
   lastTurn(session: string): Run | undefined {
     return this.atomic(db => {
-      const row = db.prepare("SELECT snapshot FROM runs WHERE session=? AND state!='queued' ORDER BY ordinal DESC LIMIT 1").get(session);
+      const row = db.prepare("SELECT snapshot FROM runs WHERE session=? AND json_extract(snapshot,'$.startedAt') IS NOT NULL ORDER BY ordinal DESC LIMIT 1").get(session);
       return row ? JSON.parse(String(row.snapshot)) as Run : undefined;
     });
   }

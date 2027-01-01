@@ -287,7 +287,8 @@ class UserMessageView extends StatelessWidget {
       if (m.sourceSessionId != null) '來自 ${m.sourceSessionId!.split(':').first} 對話',
       if (m.autoContinue) '額度恢復後自動接續',
       if (m.steered) '插入回合中',
-      if (m.queued && m.dequeued == null) '排隊中',
+      if (m.queued && m.dequeued == null)
+        switch (m.held) { null => '排隊中', 'restart' => '電腦端重新啟動，已暫停', _ => '上一回合未完成，已暫停' },
       if (m.dequeued == 'cancelled') '已取消',
     ];
     return Padding(
@@ -306,7 +307,7 @@ class UserMessageView extends StatelessWidget {
                 bottomRight: Radius.circular(CodeawRadii.xs),
               ),
             ),
-            child: _UserParts(m.parts),
+            child: m.answer == null ? _UserParts(m.parts) : _QuestionAnswer(m),
           ),
           if (badges.isNotEmpty || m.receipt != null || (controller?.client.supportsPromptEditing ?? false))
             Padding(
@@ -333,6 +334,17 @@ class UserMessageView extends StatelessWidget {
                             : Icon(Icons.edit_outlined, color: scheme.outline),
                       );
                     },
+                  ),
+                if (controller != null && m.held != null && m.queued && m.dequeued == null)
+                  ListenableBuilder(
+                    listenable: controller!,
+                    builder: (context, _) => TextButton.icon(
+                      onPressed: controller!.client.isOnline && !controller!.removingPrompt(m.promptId!)
+                          ? () => controller!.releasePrompt(m) : null,
+                      style: TextButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 8), minimumSize: const Size(0, 44)),
+                      icon: const Icon(Icons.send_rounded, size: 16),
+                      label: const Text('立即送出', style: TextStyle(fontSize: 12)),
+                    ),
                   ),
                 if (controller != null && m.canRemovePending)
                   ListenableBuilder(
@@ -1018,6 +1030,29 @@ class PermissionButtons extends StatelessWidget {
   }
 }
 
+/// The user's answer to a background question, next to the question it belongs to.
+class _QuestionAnswer extends StatelessWidget {
+  const _QuestionAnswer(this.m);
+  final MessageItem m;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Row(mainAxisSize: MainAxisSize.min, children: [
+        Icon(Icons.reply_rounded, size: 14, color: scheme.onSurfaceVariant),
+        const SizedBox(width: 4),
+        Flexible(
+          child: Text('${m.answer!['question'] ?? ''}', maxLines: 3, overflow: TextOverflow.ellipsis,
+              style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant)),
+        ),
+      ]),
+      const SizedBox(height: 4),
+      Text(switch (m.answer!['action']) { 'accept' => m.answerText, 'decline' => '略過這個問題', _ => '取消這個問題' }),
+    ]);
+  }
+}
+
 class ElicitationCard extends StatelessWidget {
   const ElicitationCard(this.e, {super.key, required this.controller});
   final ElicitationItem e;
@@ -1045,10 +1080,15 @@ class ElicitationCard extends StatelessWidget {
           const SizedBox(height: 4),
           if (e.resolved)
             Text(
-              '${switch (e.action) { 'accept' => '已回覆', 'decline' => '已略過', _ => '已取消' }}${e.by != null ? '（${e.by}）' : ''}',
+              '${e.expired ? '已過期' : switch (e.action) { 'accept' => e.answer == null ? '已回覆' : '已回覆：${e.answer is List ? (e.answer as List).join('、') : e.answer}', 'decline' => '已略過', _ => '已取消' }}${e.by != null ? '（${e.by}）' : ''}',
               style: TextStyle(fontSize: 12, color: scheme.outline),
             )
-          else if (live != null)
+          else if (live != null) ...[
+            if (e.background)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 4),
+                child: Text('Agent 正繼續工作，可以稍後回答', style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant)),
+              ),
             Align(
               alignment: Alignment.centerLeft,
               child: FilledButton.icon(
@@ -1057,6 +1097,7 @@ class ElicitationCard extends StatelessWidget {
                 onPressed: () => showElicitationSheet(context, controller, live),
               ),
             ),
+          ],
         ]),
       ),
     );

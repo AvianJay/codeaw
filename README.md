@@ -215,15 +215,21 @@ mcp:
 | `list_conversations` | 查詢可用的 ACP agent 和同工作目錄（或 `cwd` 指定資料夾）的其他對話；`projectless: true` 查詢本機無專案對話 |
 | `create_conversation` | 在指定 agent 開一個空對話；未指定時沿用目前 agent。可用 `cwd` 開在另一個資料夾 |
 | `continue_conversation` | 對另一個空閒的對話送出一則訊息；在原對話放可點開的入口 |
-| `steer_conversation` | 把補充訊息插入另一個進行中的回合，不排隊、不另開回合 |
-| `follow_conversation` | 用游標追蹤對話文字、狀態和能否插入訊息（`canSteer`）；已授權主 Agent 審查時，也會列出待審項目 |
+| `steer_conversation` | 對忙碌中的對話傳訊息：`delivery: "now"`（預設）插入進行中的回合；`"after_turn"` 排在目前回合之後，由 Bridge 自動啟動 |
+| `follow_conversation` | 讀取完整訊息（預設先給最新的），之後用游標只取新增內容；同時回傳狀態、排隊訊息和目前可用的操作 |
+| `cancel_conversation` | 撤回自己排隊的一則訊息，或停止自己委派的回合 |
 | `respond_conversation_permission` | 主 Agent 逐筆批准或拒絕已授權回合的工具請求 |
-| `ask_user` | 在聊天中顯示選擇題或文字表單，等待你回答，不會代替權限確認 |
+| `ask_user` | 在聊天中顯示選擇題或文字表單，不會代替權限確認；`allowBackground: true` 時 Agent 先繼續工作，你隨時回答都會自動送回 |
+| `user_questions` | 查詢或撤回自己提出的背景問題 |
 | `get_conversation_settings` / `set_conversation_setting` | 讀取和調整目前或指定對話的模型、思考等級及其他由 ACP 提供的底部選單設定 |
 
 目標 Agent 支援插入且 `follow_conversation` 回傳 `canSteer: true` 時，可用 `steer_conversation` 傳送 `sessionId`、`message`，並把 `activePromptId` 當作 `promptId` 傳入，避免誤送到下一回合。委派回合只有原對話能插入，若已授予 `review` 或 `auto_approve`，變更指示時須再確認。
 
 `continue_conversation` 會啟動新的 AI 回合，可能消耗額度或執行工具。已有回合在跑時不會插隊，目標 Agent 也不能在受委派的回合再轉派。
+
+**接續排隊**：`after_turn` 的訊息會立即回傳並按順序執行，發訊的回合結束後仍有效，目標也不必支援插入。手機上看得到來源，可以逐則撤回。停止對話會清掉排隊訊息，不會自行重新開始；上一回合失敗或 Bridge 重新啟動時會先暫停，由你按「立即送出」，或等下一回合正常完成後接續。排隊訊息一律使用一般權限確認。
+
+**背景問題**：預設保留 7 天，對話列表會顯示「待回答」。回答會連同原問題插入進行中的回合、排隊，或開啟新回合。停止對話時，未回答的問題會一併撤回。
 
 Bridge 只記錄工具呼叫次數，不設次數上限。你直接傳訊息啟動的回合（含夥伴）及其本機委派沒有整回合倒數；手動停止主回合仍會一起停止本機子任務。背景工作、排程和跨電腦接收的委派仍有時限。模型呼叫額度、單次工具逾時及權限確認不變。
 

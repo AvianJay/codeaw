@@ -59,6 +59,17 @@ network: the existing per-chat MCP token stays on the originating machine.
    (`message`, only if `canSteer`) or `cancel_conversation`. Both take the
    qualified `sessionId` and a fresh `mutationId`. These operations cannot
    target a different source's turn or a device-authored replacement.
+6. To line up the next step while the target works, use `steer_conversation`
+   with `delivery: "after_turn"`. The **executor** queues it, so it runs even
+   if this Bridge goes offline. Withdraw it with `cancel_conversation` and the
+   queued message's `promptId`. Under a policy this needs the
+   `continue_conversation` operation and `user` permission, and counts as a task.
+
+`follow_conversation` returns whole messages (see
+[the protocol](protocol.md#reading-a-conversation)). An executor advertising
+neither `conversationQueue` nor `conversationMessages` is older: queueing is
+refused with an explanation, and reading falls back to `chunks` with a `note`.
+Initiators that do not ask for a format keep receiving `chunks`.
 
 ## Authorizing repeated work
 

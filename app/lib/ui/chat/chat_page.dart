@@ -235,7 +235,7 @@ class _ChatPageState extends State<ChatPage> {
                       const PopupMenuItem(value: 'reimport', child: Text('從電腦重新載入歷史')),
                       PopupMenuItem(value: 'close', child: Text(c.desktopSync ? '停止桌面同步' : '釋放 agent 資源')),
                       PopupMenuItem(value: 'copy', child: Text('複製 session id')),
-                      PopupMenuItem(value: 'delete', enabled: c.client.isOnline && !c.loading && !c.running && c.pending.isEmpty && c.timeline.queued == 0, child: const Text('刪除聊天')),
+                      PopupMenuItem(value: 'delete', enabled: c.client.isOnline && !c.loading && !c.running && c.blocking.isEmpty && c.timeline.queued == 0, child: const Text('刪除聊天')),
                     ],
                   ),
                 ],
@@ -358,7 +358,7 @@ class _TimelineList extends StatelessWidget {
     // indicator stays only when it also has a queue or thoughts to show.
     final asked =
         controller.timeline.state == 'requires_action' &&
-        controller.pending.isNotEmpty &&
+        controller.blocking.isNotEmpty &&
         controller.timeline.queued == 0 &&
         !controller.thoughtSummary;
     final extra = running && !asked ? 1 : 0;
@@ -383,7 +383,7 @@ class _TimelineList extends StatelessWidget {
               key: ValueKey('working:${controller.sessionId}'),
               timeline: controller.timeline,
               showThoughts: controller.thoughtSummary,
-              waitingForInput: controller.pending.values.any((req) => !req.isPermission),
+              waitingForInput: controller.blocking.any((req) => !req.isPermission),
             );
           }
           if (index == items.length + extra) {
@@ -441,7 +441,8 @@ class _PendingBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final req = controller.pending.values.first;
+    // What holds up the agent comes before questions it does not wait for.
+    final req = controller.blocking.firstOrNull ?? controller.pending.values.first;
     final scheme = Theme.of(context).colorScheme;
     final toolKind = req.toolCall['kind'] as String?;
     final companion = controller.agentId == 'companion';
@@ -488,6 +489,11 @@ class _PendingBar extends StatelessWidget {
                     ),
                 ],
               ),
+              if (req.isBackground)
+                Padding(
+                  padding: const EdgeInsets.only(left: 28, top: 2),
+                  child: Text('Agent 正繼續工作，可以稍後回答', style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant)),
+                ),
               if (req.isPermission) PermissionPreview(request: req, controller: controller, detail: detail),
               const SizedBox(height: 12),
               if (req.isPermission)

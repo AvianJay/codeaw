@@ -75,6 +75,7 @@ class SessionSummary {
     this.state = 'idle',
     this.pending = 0,
     this.queued = 0,
+    this.questions = 0,
     this.known = false,
     this.projectless = false,
     this.desktopSync = false,
@@ -90,6 +91,9 @@ class SessionSummary {
   String state;
   int pending;
   int queued;
+
+  /// Background questions waiting for an answer; the chat itself may be idle.
+  int questions;
   bool known;
 
   factory SessionSummary.fromJson(Map<String, dynamic> j) {
@@ -104,6 +108,7 @@ class SessionSummary {
       state: m['state'] as String? ?? 'idle',
       pending: (m['pending'] as num?)?.toInt() ?? 0,
       queued: (m['queued'] as num?)?.toInt() ?? 0,
+      questions: (m['questions'] as num?)?.toInt() ?? 0,
       known: m['known'] == true,
       projectless: m['projectless'] == true,
       desktopSync: m['connection'] == 'desktop',

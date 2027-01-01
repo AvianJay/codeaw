@@ -50,6 +50,10 @@ class PendingRequest {
       ((params['_meta'] as Map?)?['codeaw'] as Map?)?['requestId'] as String? ??
       '';
   bool get isPermission => method == 'session/request_permission';
+
+  /// The agent does not wait for this answer, so nothing else should either.
+  bool get isBackground =>
+      ((params['_meta'] as Map?)?['codeaw'] as Map?)?['background'] == true;
   Map<String, dynamic> get toolCall =>
       params['toolCall'] as Map<String, dynamic>? ?? const {};
   List<Map<String, dynamic>> get options =>
@@ -131,6 +135,10 @@ class SessionController extends ChangeNotifier {
   AutoAcceptMode get effectiveAutoAccept => autoAcceptOverride ?? inheritedAutoAccept;
   String? error;
   final pending = <String, PendingRequest>{};
+
+  /// Requests the running turn waits for.
+  Iterable<PendingRequest> get blocking =>
+      pending.values.where((r) => !r.isBackground);
 
   /// Older history is paged in from the bridge before this cursor; null when
   /// the timeline starts at the beginning of the conversation.
@@ -410,7 +418,7 @@ class SessionController extends ChangeNotifier {
       final mode = msg.params['mode'];
       if (agentId == 'companion' && msg.sessionId == sessionId && attached && !loading &&
           !_replayingFull && client.isOnline && client.isViewing(sessionId) &&
-          timeline.state == 'running' && pending.isEmpty && error == null &&
+          timeline.state == 'running' && blocking.isEmpty && error == null &&
           _activeRun != null && msg.params['runId'] == _activeRun && mode is String) {
         _poses.add(mode);
       }
@@ -733,7 +741,7 @@ class SessionController extends ChangeNotifier {
         !client.isOnline ||
         waitingForDesktop ||
         running ||
-        pending.isNotEmpty ||
+        blocking.isNotEmpty ||
         timeline.queued > 0) {
       return false;
     }
@@ -891,10 +899,33 @@ class SessionController extends ChangeNotifier {
     }
   }
 
+  /// Starts a prompt the bridge holds back because the turn before it did not finish.
+  Future<void> releasePrompt(MessageItem prompt) async {
+    final id = prompt.promptId;
+    if (id == null || !client.isOnline || !_removingPrompts.add(id)) return;
+    _notify();
+    try {
+      final response =
+          await client.request('_codeaw/session/release_prompt', {
+                'sessionId': sessionId,
+                'promptId': id,
+              })
+              as Map;
+      if (response['released'] != true) _toast('這則訊息已不在佇列中');
+    } on RpcError catch (e) {
+      _toast(e.detail);
+    } catch (e) {
+      _toast('送出失敗：$e');
+    } finally {
+      _removingPrompts.remove(id);
+      _notify();
+    }
+  }
+
   /// Whether [m] offers editing; the bridge has the final say when it is opened.
   bool canEdit(MessageItem m) =>
       client.supportsPromptEditing && client.isOnline && attached && !desktopSync && !running &&
-      pending.isEmpty && timeline.queued == 0 && m.canEdit;
+      blocking.isEmpty && timeline.queued == 0 && m.canEdit;
 
   /// Puts [m] into the composer for editing once the bridge confirms it can branch there.
   Future<void> startEdit(MessageItem m) async {

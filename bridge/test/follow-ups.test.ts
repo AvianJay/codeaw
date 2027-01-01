@@ -120,6 +120,10 @@ it("lets the sender cancel its own queued message", async () => {
   await first;
   await idle(c, b);
   expect(c.text(b)).not.toContain("NO");
+  // Withdrawing a message is not stopping the work: the last turn is still the one that ended well.
+  expect(await call(a, "follow_conversation", { sessionId: b })).toMatchObject({ state: "idle", runState: "completed" });
+  await queue("echo YES");
+  await c.waitFor(() => c.text(b).includes("YES"));
 });
 
 it("holds messages when the turn fails, and goes on after the next turn that ends normally or when the user says so", async () => {

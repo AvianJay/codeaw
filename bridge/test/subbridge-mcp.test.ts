@@ -292,3 +292,53 @@ it("retains run links, steers and cancels only the selected turn, and handles a 
   const { runs } = await direct.request("_codeaw/runs/list", { sessionId: local });
   expect(runs).toMatchObject([{ state: "completed", promptId: next.promptId }, { state: "cancelled", promptId }]);
 }, 40000);
+
+it("queues work on the other Bridge behind a running turn, counts it once and survives the end of the source turn", async () => {
+  const { worker, phone, source, invoke, create, bridgeId, admin, policy } = await pair();
+  const { sessionId } = await create(), local = sessionId.slice(35);
+  await admin("/grant", policy({ models: ["fast"], reasoning: ["low"], maxConcurrency: 1, maxTasks: 3 }));
+  const started = await invoke("continue_conversation", { sessionId, message: "slow 60", mutationId: randomUUID() });
+  const queue = (message: string, more = {}) => invoke("steer_conversation", { sessionId, message, delivery: "after_turn", mutationId: randomUUID(), ...more });
+  const mutationId = randomUUID();
+  const first = await queue("echo REMOTE_ONE", { mutationId, promptId: started.promptId });
+  expect(first).toMatchObject({ bridgeId, sessionId, status: "queued", delivery: "after_turn", runId: expect.stringContaining(bridgeId) });
+  expect(await queue("echo REMOTE_ONE", { mutationId, promptId: started.promptId })).toMatchObject({ duplicate: true, promptId: first.promptId });
+  await queue("echo REMOTE_TWO");
+  await expect(queue("echo THREE")).rejects.toThrow("task limit");
+  expect(await invoke("follow_conversation", { sessionId, limit: 1 })).toMatchObject({ state: "running", queue: [{ status: "queued" }, { status: "queued" }] });
+  expect(phone.events(source, "state").at(-1).event.state).toBe("idle");
+  const entries = () => worker.bridge.manager.listRuns({ sessionId: local }).runs;
+  await phone.waitFor(() => entries().length === 3 && entries().every(r => r.state === "completed"), 15000);
+  const page = await invoke("follow_conversation", { sessionId, role: "assistant", limit: 2 });
+  expect(page.messages.map((m: any) => m.text)).toEqual(["REMOTE_ONE", "REMOTE_TWO"]);
+  expect(entries()[0].delegationPolicyId).toBeTruthy();
+}, 40000);
+
+it("puts messages together on the executing Bridge, so only the result crosses the link", async () => {
+  const { a, invoke, create } = await pair();
+  const { sessionId } = await create();
+  const started = await invoke("continue_conversation", { sessionId, message: "ramble 2500", mutationId: randomUUID() });
+  for (let more = true; more;) more = (await invoke("follow_conversation", { sessionId, waitMs: 5000, limit: 1 })).state !== "idle";
+  const spy = vi.spyOn(a, "call");
+  const page = await invoke("follow_conversation", { sessionId, cursor: started.cursor, finalOnly: true });
+  expect(page.messages).toMatchObject([{ kind: "final", text: expect.stringContaining("```ts\nconst a = 1;\n```") }]);
+  expect(page.messages[0].text).toHaveLength(7500);
+  expect(spy).toHaveBeenCalledTimes(1);
+  expect(JSON.stringify(await spy.mock.results[0].value).length).toBeLessThan(11000);
+}, 40000);
+
+it("works with a Bridge that knows neither queueing nor messages", async () => {
+  const { main, a, source, invoke, create, bridgeId } = await pair();
+  const { sessionId } = await create();
+  const started = await invoke("continue_conversation", { sessionId, message: "echo hello", mutationId: randomUUID() });
+  const list = a.list.bind(a), call = vi.spyOn(a, "call");
+  vi.spyOn(a, "list").mockImplementation(() => list().map(p => ({ ...p, capabilities: p.capabilities?.filter(c => !c.startsWith("conversation")) })) as any);
+  await expect(invoke("steer_conversation", { sessionId, message: "echo x", delivery: "after_turn", mutationId: randomUUID() })).rejects.toThrow("too old to queue");
+  const page = await invoke("follow_conversation", { sessionId, limit: 5 });
+  expect(page).toMatchObject({ note: expect.stringContaining("older"), chunks: expect.any(Array) });
+  expect((call.mock.calls.at(-1)![1] as any).command).toEqual({ name: "follow_conversation", sessionId: sessionId.slice(35), waitMs: 0 });
+  // The other way round: an older Bridge sends no view and gets what it always got.
+  const reply = await a.call(bridgeId, { depth: 1, sourceSessionId: source, command: { name: "follow_conversation", sessionId: sessionId.slice(35), cursor: started.cursor } }) as any;
+  expect(reply.chunks.map((c: any) => c.text).join("")).toBe("hello");
+  expect(main.bridge.manager.activeSessionCount).toBe(0);
+}, 40000);
