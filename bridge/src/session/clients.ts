@@ -27,10 +27,11 @@ export class ClientRegistry {
     s.lastActivity = Date.now();
   }
 
-  setClientState(c: ClientHandle, params: { foreground?: unknown; activeSessionId?: unknown; notices?: unknown; inbox?: unknown }): void {
+  setClientState(c: ClientHandle, params: { foreground?: unknown; activeSessionId?: unknown; notices?: unknown; inbox?: unknown; memory?: unknown }): void {
     if (typeof params.foreground === "boolean") c.foreground = params.foreground;
     c.activeSessionId = typeof params.activeSessionId === "string" ? params.activeSessionId : undefined;
     c.notices = params.notices === true;
     c.inbox = params.inbox === true;
+    c.memory = params.memory === true;
   }
 }

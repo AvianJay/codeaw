@@ -173,6 +173,12 @@ class BridgeClient extends ChangeNotifier {
   CompanionBrief? companion;
 
   /// The bridge can branch a chat from an edited, already sent message.
+  /// Memories and past conversations of all agents (`_codeaw/memory/*`).
+  bool supportsMemory = false;
+  final _memoryChanges = StreamController<String>.broadcast();
+
+  /// `memories`, `proposals`, `index` or `policy`.
+  Stream<String> get memoryChanges => _memoryChanges.stream;
   bool supportsPromptEditing = false;
   bool supportsFileArchives = false;
   // Older Bridges predate these capability flags.
@@ -349,6 +355,7 @@ class BridgeClient extends ChangeNotifier {
         managedQuota = meta?['managedQuota'] == true;
         supportsProjectless = meta?['projectless'] == true;
         companion = CompanionBrief.fromJson(meta?['companion']);
+        supportsMemory = meta?['memory'] == true;
         supportsPromptEditing = meta?['editPrompts'] == true;
         supportsFileArchives = meta?['fileArchives'] == true;
         supportsTerminal = meta?['terminal'] != false;
@@ -426,6 +433,8 @@ class BridgeClient extends ChangeNotifier {
           supportsAutoAccept = true;
           _setAutoAccept(updated);
         }
+      case '_codeaw/memory/changed':
+        _memoryChanges.add('${params['what'] ?? ''}');
       case '_codeaw/inbox/changed':
         unawaited(refreshInbox());
       case '_codeaw/activity':
@@ -508,6 +517,7 @@ class BridgeClient extends ChangeNotifier {
     'activeSessionId': ?_activeSessionId,
     'notices': true,
     if (supportsInbox) 'inbox': true,
+    if (supportsMemory) 'memory': true,
   };
 
   /// [activeSessionId] is the chat on screen, or null when none is.
@@ -703,6 +713,7 @@ class BridgeClient extends ChangeNotifier {
     _peer?.close();
     unawaited(_ws?.sink.close());
     _messages.close();
+    _memoryChanges.close();
     _activity.close();
     _connected.close();
     _terminalEvents.close();

@@ -16,6 +16,9 @@ import 'ui/common/launch_splash.dart';
 import 'ui/files/file_view_page.dart';
 import 'ui/files/files_page.dart';
 import 'ui/files/git_page.dart';
+import 'ui/memory/memory_item_page.dart';
+import 'ui/memory/memory_page.dart';
+import 'ui/memory/memory_settings.dart';
 import 'ui/pair/pair_page.dart';
 import 'ui/sessions/all_bridges.dart';
 import 'ui/settings/agent_config_page.dart';
@@ -117,6 +120,18 @@ GoRouter createAppRouter(
         GoRoute(
           path: '/companion/manage',
           builder: (_, s) => CompanionManagePage(key: ValueKey(s.uri.toString()), tab: s.uri.queryParameters['tab'], schedule: s.uri.queryParameters['schedule'], task: s.uri.queryParameters['task']),
+        ),
+        GoRoute(
+          path: '/memory',
+          builder: (_, s) => MemoryCenterPage(key: ValueKey(s.uri.toString()), tab: s.uri.queryParameters['tab'], query: s.uri.queryParameters['q']),
+        ),
+        GoRoute(
+          path: '/memory/item',
+          builder: (_, s) => MemoryItemPage(key: ValueKey(s.uri.toString()), id: s.uri.queryParameters['id'] ?? ''),
+        ),
+        GoRoute(
+          path: '/memory/manage',
+          builder: (_, s) => MemoryManagePage(key: ValueKey(s.uri.toString()), section: s.uri.queryParameters['section'] ?? 'sharing'),
         ),
         GoRoute(path: '/settings', builder: (_, _) => const SettingsPage()),
         GoRoute(

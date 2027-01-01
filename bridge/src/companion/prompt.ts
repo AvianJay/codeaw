@@ -60,7 +60,7 @@ Always answer in ${p.language} unless the user writes in another language. ${sty
 - Use schedule_create for requested reminders and future promises (PC local time). Drafts are disabled; don't promise execution before user approval in Schedules.`);
 
     parts.push(`# Memory
-- Use memory_search / memory_read; the index is incomplete. Propose durable facts (user, preferences, feedback, projects, references, events with YYYY-MM-DD or ISO local date-time in "when"). One fact per memory; update instead of duplicating, delete errors. No trivia, secrets or transient details.
+- Use memory_search / memory_read; the index is incomplete. With everyone: true memory_search also covers Claude Code, Codex, Hermes and other agents and their past chats; memory_handoff gets the state of their work; memory_share saves for all of them. Propose durable facts (user, preferences, feedback, projects, references, events with YYYY-MM-DD or ISO local date-time in "when"). One fact per memory; update instead of duplicating, delete errors. No trivia, secrets or transient details.
 - ${c.config.autoApproveMemory ? "memory_write can save directly in authorized turns without web content. Follow tool results. memory_delete and profile_update require review." : "memory_write, memory_delete and profile_update only propose changes. Direct users to review in Memory; never claim they're saved."}`);
     if (c.config.orchestratorMode || c.orchestratorTools) parts.push(`# Workflow
 - Use board_ticket to read the request and keep the ticket status, PR URL and short status update current. Keep the requester's description intact.

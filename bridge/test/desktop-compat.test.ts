@@ -1,3 +1,4 @@
+import { MEMORY_TOOL_NAMES } from "../src/memory/tools.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -47,7 +48,7 @@ it("serves the Claude desktop app's turn tools on their own server name, with in
   const listed = await rpc(sessionId, DESKTOP_TURN_SERVER, "tools/list");
   expect(listed.result.tools.map((t: any) => t.name)).toEqual(["update_plan", "wrap_up"]);
   // The main server keeps its own tools and instructions.
-  expect((await rpc(sessionId, "codeaw", "tools/list")).result.tools.map((t: any) => t.name)).toEqual(["show_files", "suggest_replies", "notify", "get_cpa_quota"]);
+  expect((await rpc(sessionId, "codeaw", "tools/list")).result.tools.map((t: any) => t.name)).toEqual(["show_files", "suggest_replies", "notify", "get_cpa_quota", ...MEMORY_TOOL_NAMES]);
   expect((await rpc(sessionId, "codeaw", "initialize", { clientInfo: { name: "claude-code" } })).result.serverInfo.name).toBe("codeaw");
   // Other names are not served, and tools stay on their own server.
   expect((await rpc(sessionId, "ccd_session", "tools/list")).status).toBe(404);

@@ -196,6 +196,12 @@ export const ConfigSchema = z.object({
     /** Extra text for the agent, after the description of the tools. */
     instructions: z.string().max(4000).optional(),
   }).default({ enabled: true, conversations: false }),
+  /** Memories and conversations shared between agents. What is shared is set in the app's Memory Center. */
+  memory: z.object({
+    enabled: z.boolean().default(true),
+    /** Read the agents' own memory files and histories on this computer. Codeaw's own data is always searchable. */
+    native: z.boolean().default(true),
+  }).default({ enabled: true, native: true }),
   /** Bridge-side permission auto-accept defaults (global and per-agent). */
   autoAccept: z.object({
     default: AutoAcceptModeSchema.default("off"),

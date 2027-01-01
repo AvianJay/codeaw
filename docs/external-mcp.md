@@ -57,3 +57,7 @@ Add this server to your client's MCP settings. Use the absolute path to the inst
 - Use `list_inbox` or `read_session` to see pending approvals. Only choose a published permission option after obtaining the user's approval; pass the request ID, session ID, run ID if present, and revision along with the option ID.
 - File and Git tools use the bridge's workspace guard. Terminals belong to the paired device that opened them and stay available until closed or until the bridge stops.
 - Companion tasks, memory, schedules, and messaging channels use the configured Codeaw companion and its existing review and destination restrictions. CPA uses the bridge's saved configuration; call `get_cpa_quota` without arguments for account IDs, then supply an `accountId` for one account's quota. Notifications use the bridge's configured push notifier and its message detail settings.
+
+## Memory
+
+`memory_search`, `memory_read`, `memory_handoff`, `memory_sources` and `memory_write` cover the memories and past conversations of every agent on the bridge and on linked bridges ([memory.md](memory.md), in Chinese). The paired client acts as you, so the sharing policy between agents does not limit it.

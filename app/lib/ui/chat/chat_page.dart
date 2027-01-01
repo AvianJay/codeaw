@@ -23,6 +23,8 @@ import 'subagent_panel.dart';
 import 'working_indicator.dart';
 import 'scroll_to_latest.dart';
 import '../sessions/delete_chat.dart';
+import '../../util/i18n.dart';
+import '../memory/memory_sheets.dart';
 
 const _chatContentWidth = 960.0;
 
@@ -201,6 +203,10 @@ class _ChatPageState extends State<ChatPage> {
                       switch (v) {
                         case 'view':
                           await showExecutionOptions(context, c);
+                        case 'memory':
+                          context.push('/memory');
+                        case 'handoff':
+                          await showMemoryHandoff(context, ref: 'conv:${c.sessionId}', title: title, cwd: c.projectless ? '' : c.cwd);
                         case 'usage':
                           context.push('/usage');
                         case 'subagents':
@@ -227,6 +233,10 @@ class _ChatPageState extends State<ChatPage> {
                     },
                     itemBuilder: (_) => [
                       const PopupMenuItem(value: 'view', child: Text('顯示與執行紀錄')),
+                      if (c.client.supportsMemory) ...[
+                        PopupMenuItem(value: 'memory', child: Text(tr('搜尋記憶與過去的對話', 'Search memories and past chats'))),
+                        PopupMenuItem(value: 'handoff', enabled: c.client.isOnline && c.timeline.items.isNotEmpty, child: Text(tr('交給其他 Agent 接手', 'Hand over to another agent'))),
+                      ],
                       const PopupMenuItem(value: 'usage', child: Text('CPA 用量')),
                       if (subagentCount > 0 && quotaConfigured && constraints.maxWidth < 430) const PopupMenuItem(value: 'subagents', child: Text('所有子代理')),
                       if (quotaConfigured && constraints.maxWidth < 360) PopupMenuItem(value: 'files', enabled: c.cwd.isNotEmpty, child: const Text('檔案')),

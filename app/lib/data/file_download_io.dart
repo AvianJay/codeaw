@@ -150,3 +150,17 @@ Future<bool> shareDownload(DownloadedFile file, Rect origin) async {
   );
   return result.status != ShareResultStatus.dismissed;
 }
+
+/// Text made in the app, ready for [saveDownload].
+Future<DownloadedFile> textDownload(String name, String text, String mimeType) async {
+  final directory = await (await getTemporaryDirectory()).createTemp('codeaw-export-');
+  final file = File(p.join(directory.path, safeDownloadName(name)));
+  await file.writeAsString(text, flush: true);
+  return DownloadedFile(
+    path: file.path,
+    name: p.basename(file.path),
+    size: await file.length(),
+    mimeType: mimeType,
+    dispose: () => directory.delete(recursive: true),
+  );
+}

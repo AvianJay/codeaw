@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { MEMORY_TOOL_NAMES } from "../src/memory/tools.js";
 import { randomUUID } from "node:crypto";
 import { PassThrough } from "node:stream";
 import { afterEach, expect, it, vi } from "vitest";
@@ -54,7 +55,7 @@ const callTool = (sessionId: string, name: string, args: unknown) => rpc(session
 it("gives each chat its own MCP server entry and repeats it when the chat is reopened", async () => {
   tb = await startTestBridge({ mcpHttp: true });
   const c = await connect();
-  expect(c.init._meta.codeaw.agentTools).toEqual(["show_files", "suggest_replies", "notify", "get_cpa_quota"]);
+  expect(c.init._meta.codeaw.agentTools).toEqual(["show_files", "suggest_replies", "notify", "get_cpa_quota", ...MEMORY_TOOL_NAMES]);
   const a = await newFakeSession(c, tb.home), b = await newFakeSession(c, tb.home);
   const [created] = setups(a.sessionId);
   expect(created.method).toBe("session/new");
@@ -461,6 +462,7 @@ it("speaks MCP only to callers holding a chat's token", async () => {
   expect(init.result).toMatchObject({ protocolVersion: "2025-06-18", capabilities: { tools: { listChanged: false } }, serverInfo: { name: "codeaw" } });
   expect(init.result.instructions).toContain("You are running through codeaw.");
   for (const tool of ["show_files", "suggest_replies", "notify", "get_cpa_quota"]) expect(init.result.instructions).toContain(`- ${tool}:`);
+  for (const tool of MEMORY_TOOL_NAMES) if (tool !== "memory_sources") expect(init.result.instructions).toContain(tool);
   expect(init.result.instructions.endsWith("\n\nReply in Traditional Chinese.")).toBe(true);
   expect(mcp.clientOf(s.sessionId)).toBe("test");
   expect((await rpc(s.sessionId, "initialize", { protocolVersion: "1999-01-01" })).result.protocolVersion).toBe("2025-11-25");
@@ -469,11 +471,11 @@ it("speaks MCP only to callers holding a chat's token", async () => {
   expect([initialized.status, await initialized.text()]).toEqual([202, ""]);
   expect(await rpc(s.sessionId, "ping")).toEqual({ jsonrpc: "2.0", id: 1, result: {} });
   const { tools } = (await rpc(s.sessionId, "tools/list")).result;
-  expect(tools.map((tool: any) => tool.name)).toEqual(["show_files", "suggest_replies", "notify", "get_cpa_quota"]);
+  expect(tools.map((tool: any) => tool.name)).toEqual(["show_files", "suggest_replies", "notify", "get_cpa_quota", ...MEMORY_TOOL_NAMES]);
   for (const tool of tools) {
     expect(tool.inputSchema).toMatchObject({ type: "object", additionalProperties: false });
     expect(tool.description.length).toBeGreaterThan(80);
-    expect(tool.annotations).toMatchObject({ readOnlyHint: true, destructiveHint: false });
+    expect(tool.annotations).toMatchObject({ readOnlyHint: tool.name !== "memory_write", destructiveHint: false });
   }
   expect((await callTool(s.sessionId, "format_disk", {})).error.code).toBe(-32602);
   expect((await rpc(s.sessionId, "tools/call", { name: "notify", arguments: [] })).error.code).toBe(-32602);
@@ -550,7 +552,7 @@ it("leaves agents alone when the tools are turned off", async () => {
   // One agent can opt out while the others keep the tools.
   tb = await startTestBridge({ mcpHttp: true, agent: { mcp: false } });
   c = await connect();
-  expect(c.init._meta.codeaw.agentTools).toEqual(["show_files", "suggest_replies", "notify", "get_cpa_quota"]);
+  expect(c.init._meta.codeaw.agentTools).toEqual(["show_files", "suggest_replies", "notify", "get_cpa_quota", ...MEMORY_TOOL_NAMES]);
   s = await newFakeSession(c, tb.home);
   expect(setups(s.sessionId)[0].servers).toEqual([]);
   expect(tb.bridge.manager.agentInstructions("fake")).toBeUndefined();

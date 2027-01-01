@@ -7,12 +7,14 @@
  * - clients not known to pass `instructions` on also get `mcpToolNote` in a tool description.
  */
 
+import { MEMORY_INSTRUCTIONS } from "../memory/tools.js";
+
 /** Where the agent is and who it is talking to. */
 function setting(hostName: string): string {
   return `You are running through codeaw. The user talks to you from the codeaw app, usually on a phone, while you work on their computer "${hostName}".`;
 }
 
-export function mcpInstructions(hostName: string, extra?: string, conversations = false, peers = false, terminals = false): string {
+export function mcpInstructions(hostName: string, extra?: string, conversations = false, peers = false, terminals = false, memory = false): string {
   const lines = [
     setting(hostName),
     "They may be away from that computer: they cannot see its screen or open its files, and they read your replies on a small screen.",
@@ -22,6 +24,7 @@ export function mcpInstructions(hostName: string, extra?: string, conversations 
     "- notify: notify their devices mid-turn when something is worth interrupting them for. Turn ends and permission requests already notify them.",
     "- get_cpa_quota: read the remaining quota and reset times of the subscription accounts behind their CLIProxyAPI (CPA), when they ask about quota or which account still has room.",
   ];
+  if (memory) lines.push(...MEMORY_INSTRUCTIONS);
   if (conversations) lines.push(
     "- list_conversations: find configured ACP agents and other Codeaw conversations in this working directory, or in another folder passed as cwd.",
     "  For local no-project chats use projectless: true without cwd, then follow_conversation with the exact sessionId. If you know the ID, follow directly. Do not guess paths from agent history.",

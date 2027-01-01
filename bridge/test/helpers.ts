@@ -56,6 +56,9 @@ export interface TestBridgeOptions {
   /** `companion` section of the bridge config. */
   companion?: Record<string, unknown>;
   runtime?: Record<string, unknown>;
+  /** `memory` section of the bridge config. Native histories are off unless a test points `memoryHome` at its own folder. */
+  memory?: Record<string, unknown>;
+  memoryHome?: string;
   termuxCapabilities?: BridgeOptions["termuxCapabilities"];
 }
 
@@ -74,6 +77,8 @@ export async function startTestBridge(opts: TestBridgeOptions = {}): Promise<Tes
   const config = ConfigSchema.parse({
     workspaces: [home],
     runtime: opts.runtime,
+    // Never read the histories of whoever runs the tests.
+    memory: { native: !!opts.memoryHome, ...opts.memory },
     agents: Object.fromEntries([opts.agentId ?? "fake", ...(opts.otherAgents ?? [])].map((id) => {
       const primary = id === (opts.agentId ?? "fake");
       return [id, {
@@ -101,7 +106,8 @@ export async function startTestBridge(opts: TestBridgeOptions = {}): Promise<Tes
   });
   const dataDir = path.join(home, opts.freshData ? `data-${Date.now()}` : "data");
   const loaded: LoadedConfig = { config, file: path.join(home, "config.yaml"), home, dataDir };
-  const bridge = await startBridge(loaded, { hosts: opts.hosts ?? ["127.0.0.1"], port: opts.port ?? 0, fetchImpl: opts.fetchImpl, webRoot: opts.webRoot, claudeProcessAlive: opts.claudeProcessAlive, endClaudeProcess: opts.endClaudeProcess, followMs: opts.followMs ?? 0, termuxCapabilities: opts.termuxCapabilities });
+  const bridge = await startBridge(loaded, { hosts: opts.hosts ?? ["127.0.0.1"], port: opts.port ?? 0, fetchImpl: opts.fetchImpl, webRoot: opts.webRoot, claudeProcessAlive: opts.claudeProcessAlive, endClaudeProcess: opts.endClaudeProcess, followMs: opts.followMs ?? 0, termuxCapabilities: opts.termuxCapabilities,
+    memory: { home: opts.memoryHome ?? home, env: {}, autoStart: false } });
   const tokens = new Map<string, string>();
   return {
     bridge,
@@ -163,6 +169,7 @@ export class TestClient {
       .onNotification("_codeaw/inbox/changed", any, record("_codeaw/inbox/changed"))
       .onNotification("_codeaw/runs/child", any, record("_codeaw/runs/child"))
       .onNotification("_codeaw/activity", any, record("_codeaw/activity"))
+      .onNotification("_codeaw/memory/changed", any, record("_codeaw/memory/changed"))
       .onNotification("_codeaw/auto_accept", any, record("_codeaw/auto_accept"))
       .onNotification("_codeaw/session/auto_accept", any, record("_codeaw/session/auto_accept"))
       .onRequest("_codeaw/notify", any, async (ctx) => {

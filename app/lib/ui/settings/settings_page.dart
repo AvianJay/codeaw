@@ -16,6 +16,7 @@ import '../common/app_theme.dart';
 import '../common/auto_accept_sheet.dart';
 import '../common/widgets.dart';
 import 'live_activity_settings.dart';
+import '../../util/i18n.dart';
 
 class SettingsPage extends StatefulWidget {
   const SettingsPage({super.key});
@@ -118,6 +119,17 @@ class _SettingsPageState extends State<SettingsPage> {
                   children: [
                     const _Section('一般'),
                     _Group([
+                      if (state.memory case final memory? when memory.supported)
+                        ListenableBuilder(
+                          listenable: memory,
+                          builder: (context, _) => ListTile(
+                            leading: const Icon(Icons.lightbulb_outline_rounded),
+                            title: Text(tr('記憶中心', 'Memory Center')),
+                            subtitle: Text(tr('搜尋、管理所有 Agent 的記憶與過去的對話', 'Search and manage memories and past chats of all agents')),
+                            trailing: memory.pending > 0 ? Badge(label: Text('${memory.pending}')) : const Icon(Icons.chevron_right_rounded),
+                            onTap: () => context.push('/memory'),
+                          ),
+                        ),
                       ListTile(
                         leading: const Icon(Icons.contrast_rounded),
                         title: const Text('顯示主題'),
