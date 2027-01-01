@@ -404,6 +404,7 @@ const app = acp
           }
           break;
         }
+        case "refuse": return { stopReason: "refusal" };
         case "title": {
           s.title = arg;
           await send({ sessionUpdate: "session_info_update", title: arg });

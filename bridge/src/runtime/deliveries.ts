@@ -1,4 +1,5 @@
 import type { Database } from "./sqlite.js";
+import type { Delegation } from "./delegation.js";
 import type { Run } from "./runs.js";
 
 /**
@@ -25,7 +26,7 @@ export interface DeliveryRow {
 
 export type QuestionState = "pending" | "answered" | "declined" | "cancelled" | "expired";
 /** `attempting` is stored before an answer is handed to a running turn: without an acknowledgement it may have arrived. */
-export type AnswerState = "waiting" | "attempting" | "sent" | "uncertain";
+export type AnswerState = "waiting" | "attempting" | "sent" | "uncertain" | "failed";
 
 export interface Question {
   id: string;
@@ -40,7 +41,7 @@ export interface Question {
   runId?: string;
   promptId: string;
   /** Set when the asking turn was another chat's work: the turn an answer starts stays as limited as that one. */
-  worker?: string;
+  delegation?: { source: string; policy?: Delegation };
   settledAt?: number;
   by?: string;
   reason?: string;
@@ -74,6 +75,9 @@ const delivery = (row: Record<string, unknown>): DeliveryRow => {
   };
 };
 
+/** Running out of time is not a decision to stop. */
+export const stopped = (run: Run) => run.reason !== "timeout" && (run.state === "cancelled" || run.state === "cancelling");
+
 const COLUMNS = "d.source,d.hash,d.held,d.payload,r.snapshot FROM deliveries d JOIN runs r ON r.id=d.run";
 
 export class Deliveries {
@@ -104,12 +108,21 @@ export class Deliveries {
     this.atomic(db => { db.prepare("UPDATE deliveries SET held=? WHERE run=?").run(reason ?? "", run); });
   }
 
-  /** The last turn of a chat that began, whatever still waits or was withdrawn before its start. */
+  /** The turns of a chat in the order they began, the latest first. What still waits or was withdrawn is not among them. */
+  private began(db: Database, session: string, limit: number, since = ""): Run[] {
+    return db.prepare(`SELECT r.snapshot FROM events e JOIN runs r ON r.id=e.run
+      WHERE r.session=? AND json_extract(e.envelope,'$.type') IN ('run.started','run.resumed')
+        AND (?='' OR e.rowid>=(SELECT MIN(rowid) FROM events WHERE run=? AND json_extract(envelope,'$.type')='run.started'))
+      ORDER BY e.rowid DESC LIMIT ?`).all(session, since, since, limit).map(row => JSON.parse(String(row.snapshot)) as Run);
+  }
+
   lastTurn(session: string): Run | undefined {
-    return this.atomic(db => {
-      const row = db.prepare("SELECT snapshot FROM runs WHERE session=? AND json_extract(snapshot,'$.startedAt') IS NOT NULL ORDER BY ordinal DESC LIMIT 1").get(session);
-      return row ? JSON.parse(String(row.snapshot)) as Run : undefined;
-    });
+    return this.atomic(db => this.began(db, session, 1)[0]);
+  }
+
+  /** Whether someone stopped this turn, or one that began after it. */
+  stoppedSince(run: Run): boolean {
+    return this.atomic(db => this.began(db, run.sessionId, 1000, run.runId).some(stopped)) ?? false;
   }
 
   addQuestion(q: Question): boolean {
@@ -144,9 +157,10 @@ export class Deliveries {
     });
   }
 
+  /** One chat's questions, or all open ones. */
   questions(session?: string, limit = 1000): Question[] {
     return this.atomic(db => (session === undefined
-      ? db.prepare("SELECT value FROM questions WHERE state='pending' ORDER BY rowid LIMIT ?").all(limit)
+      ? db.prepare("SELECT value FROM questions WHERE state='pending' ORDER BY rowid").all()
       : db.prepare("SELECT value FROM questions WHERE session=? ORDER BY state='pending' DESC, rowid DESC LIMIT ?").all(session, limit))
       .map(row => JSON.parse(String(row.value)) as Question)) ?? [];
   }

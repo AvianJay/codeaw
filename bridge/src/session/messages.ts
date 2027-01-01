@@ -29,7 +29,7 @@ const OLDER_SHARE = 4;
 const MIN_PART = 400;
 const MAX_TOOLS = 8;
 
-interface Tool { title: string; status?: string }
+interface Tool { title?: string; kind?: string; status?: string }
 
 interface Message {
   ordinal: number;
@@ -39,6 +39,10 @@ interface Message {
   length: number;
   attachments: number;
   tools: Tool[];
+  /** All of a user message read back from the agent's own history, including what the harness put in. */
+  raw?: string;
+  /** Text of it that is not shown, because it is, or may turn out to be, such an addition. */
+  withheld?: boolean;
   /** Half a character that arrived at the end of a chunk; it is shown with its other half. */
   half?: string;
   from?: "agent" | "schedule" | "bridge";
@@ -59,20 +63,52 @@ const HIDDEN = ("codeaw-memory|system-reminder|environment_context|user_instruct
   "local-command-stdout|command-message|command-name|command-args|ide_opened_file|ide_selection|turn_aborted|" +
   "task-notification|ADDITIONAL_METADATA|EPHEMERAL_MESSAGE|user_information|codeaw-subagents").split("|");
 
-/** Removes `<tag …>…</tag>` blocks in one pass; an unclosed tag stays. */
-export function withoutHidden(text: string): string {
-  if (!text.includes("<")) return text;
-  const open = new RegExp(`<(${HIDDEN.join("|")})(?![\\w-])[^<>]{0,2000}>`, "g"), unclosed = new Set<string>();
-  let out = "", from = 0;
+const AGENTS = "# AGENTS.md instructions for ";
+
+/**
+ * Text without `<tag …>…</tag>` blocks. A block may still be arriving, so what follows an open tag, or
+ * could be the beginning of one, is `withheld`; what is returned only ever grows as `text` does.
+ */
+export function withoutHidden(text: string): { text: string; withheld: boolean } {
+  const open = new RegExp(`<(${HIDDEN.join("|")})(?![\\w-])[^<>]{0,2000}>`, "g");
+  let out = "", from = 0, withheld = false;
   for (let m = open.exec(text); m; m = open.exec(text)) {
-    if (unclosed.has(m[1])) continue;
-    const close = `</${m[1]}>`, end = text.indexOf(close, open.lastIndex);
-    if (end < 0) { unclosed.add(m[1]); continue; }
     out += text.slice(from, m.index);
-    from = open.lastIndex = end + close.length;
+    const close = `</${m[1]}>`, end = text.indexOf(close, open.lastIndex);
+    from = end < 0 ? text.length : end + close.length;
+    if (end < 0) { withheld = true; break; }
+    open.lastIndex = from;
   }
-  if (!from) return text;
-  return (out + text.slice(from)).replace(/^# AGENTS\.md instructions for [^\n]*\s*$/m, "");
+  let rest = text.slice(from);
+  const start = rest.lastIndexOf("<"), tail = start < 0 ? "" : rest.slice(start);
+  if (tail && !tail.includes(">") && tail.length < 2100 && HIDDEN.some(tag => `<${tag}`.startsWith(tail) || (tail.startsWith(`<${tag}`) && !/[\w-]/.test(tail[tag.length + 1])))) {
+    rest = rest.slice(0, start);
+    withheld = true;
+  }
+  out = (out + rest).replace(/^# AGENTS\.md instructions for [^\n]*\n/gm, "");
+  const line = out.slice(out.lastIndexOf("\n") + 1);
+  if (line && (AGENTS.startsWith(line) || line.startsWith(AGENTS))) {
+    out = out.slice(0, out.length - line.length);
+    withheld = true;
+  }
+  return { text: out, withheld };
+}
+
+/**
+ * What a tool call was about. A title is the provider's own text and may hold a whole command line, a search
+ * or an address, so only file paths and tool names are taken from it.
+ */
+function toolLabel({ title = "", kind }: Tool): string {
+  switch (kind) {
+    case "read": case "edit": case "delete": case "move": return title || kind;
+    case "execute": {
+      const program = /^(?:\[[^\]]*\] )?["'`]?(?:[^\s"'`=]*[\\/])?([\w.+-]{1,40})["'`]?(?=\s|$)/.exec(title)?.[1];
+      return program ? `Run ${program}` : "Run a command";
+    }
+    case "search": return "Search";
+    case "fetch": return "Fetch";
+  }
+  return /^[\w.:/-]{1,80}$/.test(title) && !title.includes("//") ? title : kind && kind !== "other" ? kind : "Tool";
 }
 
 /** Codeaw's own tools that only present something; a call after the answer does not make it a progress note. */
@@ -109,6 +145,12 @@ export class MessageIndex {
   }
 
   private add(message: Message, at: number, text: string): void {
+    if (message.raw !== undefined) {
+      message.raw += text;
+      const shown = withoutHidden(message.raw);
+      message.withheld = shown.withheld || undefined;
+      text = shown.text.slice(message.length + (message.half?.length ?? 0));
+    }
     if (message.half) { text = message.half + text; message.half = undefined; }
     if (high(text)) { message.half = text.slice(-1); text = text.slice(0, -1); }
     if (!text) return;
@@ -171,10 +213,11 @@ export class MessageIndex {
         const title = typeof u.title === "string" && u.title.trim() ? u.title.replace(/\s+/g, " ").trim().slice(0, 120) : undefined;
         if (known) {
           if (title) known.title = title;
+          if (typeof u.kind === "string") known.kind = u.kind;
           if (u.status) known.status = u.status;
           return;
         }
-        const tool: Tool = { title: title ?? u.kind ?? "tool", status: u.status ?? undefined };
+        const tool: Tool = { title, kind: u.kind ?? undefined, status: u.status ?? undefined };
         this.toolsById.set(u.toolCallId, tool);
         this.writing = undefined;
         const input = u.rawInput;
@@ -191,17 +234,17 @@ export class MessageIndex {
   private user(u: any, at: number): void {
     const meta = codeawMeta(u), content = u.content ?? {};
     const promptId = typeof meta.promptId === "string" ? meta.promptId : undefined;
-    let text = content.type === "text" ? String(content.text ?? "") : content.type === "resource_link" ? `@${content.name ?? content.uri ?? "file"}` : "";
+    const text = content.type === "text" ? String(content.text ?? "") : content.type === "resource_link" ? `@${content.name ?? content.uri ?? "file"}` : "";
     const attachment = content.type !== "text" && content.type !== "resource_link" ? 1 : 0;
     if (!promptId) {
       // Imported from the agent's own history, which also holds what the harness injected.
-      const shown = withoutHidden(text);
-      if (shown !== text && !shown.trim()) return;
-      text = shown;
       if (!text && !attachment) return;
       const key = `u:${meta.mid ?? `at${at}`}`;
       let message = this.byKey.get(key);
-      if (!message) this.byKey.set(key, message = this.push("user", undefined));
+      if (!message) {
+        this.byKey.set(key, message = this.push("user", undefined));
+        message.raw = "";
+      }
       message.attachments += attachment;
       this.add(message, at, text);
       this.writing = undefined;
@@ -212,6 +255,7 @@ export class MessageIndex {
       if (meta.replace === true && meta.partIndex === 0) {
         for (const unit of this.units) if (unit.message === shown) unit.text = "";
         shown.parts = []; shown.length = 0; shown.half = undefined;
+        shown.raw = ""; // The agent's own copy of it.
       }
       if (meta.steered === true) shown.uncertain = undefined;
       shown.attachments += attachment;
@@ -235,6 +279,7 @@ export class MessageIndex {
     if (!waiting) return;
     this.waiting.delete(promptId);
     const message = this.push("user", turn), { meta } = waiting;
+    if (meta.replace === true) message.raw = "";
     this.byKey.set(`u:${promptId}`, message);
     message.attachments = waiting.attachments;
     if (meta.wakeup) message.from = "schedule";
@@ -273,7 +318,7 @@ export class MessageIndex {
       return !query.role || query.role === "all" || query.role === m.role;
     };
     const cursor = parseCursor(query.cursor, epoch);
-    if (cursor?.kind === "message") return this.rest(cursor.at, cursor.offset, room, epoch);
+    if (cursor?.kind === "message") return this.rest(cursor.at, cursor.offset, cursor.end, room, epoch);
     if (cursor?.kind === "before" || (!cursor && query.order !== "oldest")) {
       return this.latest(wanted, limit, room, epoch, cursor?.at ?? this.messages.length, !cursor);
     }
@@ -348,16 +393,17 @@ export class MessageIndex {
     };
   }
 
-  private rest(ordinal: number, offset: number, room: number, epoch: string) {
+  /** The rest of a message as long as it was when it was cut; what it grew by since comes with the log position given then. */
+  private rest(ordinal: number, offset: number, end: number, room: number, epoch: string) {
     const message = this.messages[ordinal];
-    if (!message || offset > message.length) throw new ToolError("Invalid transcript cursor");
-    const text = message.parts.join("");
+    if (!message || offset > end || end > message.length) throw new ToolError("Invalid transcript cursor");
+    const text = message.parts.join("").slice(0, end);
     let stop = Math.min(text.length, offset + room);
     if (stop < text.length && high(text, stop)) stop--;
     const hasMore = stop < text.length;
     return {
       messages: this.render([{ message, start: offset, text: text.slice(offset, stop), tools: [] }]),
-      hasMore, ...(hasMore ? { nextCursor: `t:${epoch}:${ordinal}:${stop}` } : {}),
+      hasMore, ...(hasMore ? { nextCursor: `t:${epoch}:${ordinal}:${stop}:${end}` } : {}),
     };
   }
 
@@ -368,7 +414,7 @@ export class MessageIndex {
       const named = m.turn && m.turn !== turn ? { promptId: m.turn } : {};
       turn = m.turn;
       if (m.role === "activity") {
-        const shown = tools.slice(-MAX_TOOLS).map(t => t.status && t.status !== "completed" ? `${t.title} [${t.status}]` : t.title);
+        const shown = tools.slice(-MAX_TOOLS).map(t => t.status && /^(pending|in_progress|failed)$/.test(t.status) ? `${toolLabel(t)} [${t.status}]` : toolLabel(t));
         return { role: "tools" as const, ...named, count: tools.length, tools: shown };
       }
       const info = m.role === "assistant" && m.turn ? this.turns.get(m.turn) : undefined;
@@ -379,10 +425,11 @@ export class MessageIndex {
         ...(m === this.writing ? { streaming: true } : {}),
         ...(info?.ended && info.ended !== "end_turn" && info.last === m ? { interrupted: info.ended } : {}),
         ...(m.from ? { from: m.from } : {}), ...(m.answerTo ? { answerTo: m.answerTo } : {}),
+        ...(m.withheld ? { withheld: true } : {}),
         ...(m.uncertain ? { uncertain: true } : {}), ...(m.attachments ? { attachments: m.attachments } : {}),
         ...(start ? { continued: true, offset: start } : {}),
         text,
-        ...(cut ? { truncated: true, totalChars: m.length, moreCursor: `t:${epoch}:${m.ordinal}:${text.length}` } : {}),
+        ...(cut ? { truncated: true, totalChars: m.length, moreCursor: `t:${epoch}:${m.ordinal}:${text.length}:${m.length}` } : {}),
       };
     });
   }
@@ -401,10 +448,10 @@ function lowerBound(units: Unit[], at: number): number {
 /** `m`: log position (also what `chunks` cursors hold); `b`: messages before; `t`: rest of one message. */
 function parseCursor(cursor: string | undefined, epoch: string) {
   if (cursor === undefined) return undefined;
-  const parts = /^(?:([mbt]):)?([a-f0-9]+):(\d{1,15}):(\d{1,15})$/.exec(cursor);
-  if (!parts || parts[2] !== epoch) throw new ToolError("Invalid or expired cursor; follow again without a cursor");
+  const parts = /^(?:([mbt]):)?([a-f0-9]+):(\d{1,15}):(\d{1,15})(?::(\d{1,15}))?$/.exec(cursor);
+  if (!parts || parts[2] !== epoch || (parts[1] === "t") !== (parts[5] !== undefined)) throw new ToolError("Invalid or expired cursor; follow again without a cursor");
   return { kind: parts[1] === "b" ? "before" as const : parts[1] === "t" ? "message" as const : "position" as const,
-    at: Number(parts[3]), offset: Number(parts[4]) };
+    at: Number(parts[3]), offset: Number(parts[4]), end: Number(parts[5]) };
 }
 
 /** Kept as long as the log it was built from, so that following a chat costs only what was added. */

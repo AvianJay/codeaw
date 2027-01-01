@@ -151,7 +151,7 @@ export class FrontendConnection implements ClientHandle {
       .onRequest("_codeaw/inbox/respond", passthrough, ctx => manager.respond(this, ctx.params))
       .onRequest("_codeaw/inbox/reconcile", passthrough, ctx => manager.reconcile(ctx.params))
       .onRequest("_codeaw/runs/get", passthrough, ctx => manager.runDetails(ctx.params))
-      .onRequest("_codeaw/runs/cancel", passthrough, ctx => manager.cancelRun(ctx.params))
+      .onRequest("_codeaw/runs/cancel", passthrough, ctx => manager.cancelRun(ctx.params, true))
       .onRequest("_codeaw/runs/list", passthrough, (ctx) => manager.listRuns(ctx.params))
       .onRequest("_codeaw/runs/events", passthrough, (ctx) => manager.runEvents(ctx.params))
       .onRequest("_codeaw/agents/list", passthrough, () => ({ agents: deps.registry.describe() }))

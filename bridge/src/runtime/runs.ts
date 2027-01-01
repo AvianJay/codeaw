@@ -1,4 +1,4 @@
-import { RuntimeDenied, reserve, hasSlot, budgetView, startAttempt, charge, recordTools, report, type Policy, type providerFailure } from "./budget.js";
+import { RuntimeDenied, reserve, changeEffort, hasSlot, budgetView, startAttempt, charge, recordTools, report, type Policy, type providerFailure } from "./budget.js";
 import { Controls, reconcileLost } from "./controls.js";
 import { Delegations, audit, type Delegation } from "./delegation.js";
 import { Deliveries } from "./deliveries.js";
@@ -172,7 +172,7 @@ export class RunLedger {
       const runId = crypto.randomUUID(), now = Date.now();
       const run: Run = {
         ...links, schemaVersion: 1, ownerRuntimeId: this.owner, runId,
-        rootRunId: parent?.rootRunId ?? (links.peerSourceSessionId ? links.parentRunId : undefined) ?? runId,
+        rootRunId: parent?.rootRunId ?? (links.peerSourceSessionId && !links.originRunId ? links.parentRunId : undefined) ?? runId,
         sessionId: session.id, agentId: session.agentId, backendId: session.backendId, promptId, kind,
         attempt: 0, revision: 0, state: "queued", createdAt: now, updatedAt: now,
       };
@@ -213,8 +213,13 @@ export class RunLedger {
   }
 
   /** Whether a waiting message may start now as far as worker slots go. */
-  hasSlot(id: string): boolean {
-    return this.access(db => { const run = this.read(db, id); return !run || hasSlot(db, run, this.policy); }) ?? true;
+  hasSlot(id: string, high: boolean): boolean {
+    return this.access(db => { const run = this.read(db, id); return !run || hasSlot(db, run, this.policy, high); }) ?? true;
+  }
+
+  /** The chat's reasoning effort may have changed since its work was admitted. */
+  effort(id: string, high: boolean): void {
+    this.access(db => transaction(db, () => { const run = this.read(db, id); if (run) changeEffort(db, run, this.policy, high); }));
   }
 
   transition(id: string | undefined, state: Exclude<State, "queued">, reason?: Reason, silent?: boolean): void {

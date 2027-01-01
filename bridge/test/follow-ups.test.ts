@@ -214,3 +214,125 @@ it("reads an answer of thousands of chunks in one call and follows it live witho
   expect(result.messages).toHaveLength(1);
   expect("I will look first." + result.messages[0].text).toBe(sent);
 });
+
+it("does not let an old promptId, or a message queued before it, hide that the user stopped the work", async () => {
+  const { c, b, queue, follow } = await pair();
+  const first = ask(c, b, "slow 8");
+  await working(c, b);
+  const known = (await follow()).activePromptId;
+  await first;
+  let length = c.text(b).length;
+  const second = ask(c, b, "slow 200");
+  await working(c, b, length);
+  await c.notify("session/cancel", { sessionId: b });
+  await second;
+  await expect(queue("echo NEVER", { promptId: known })).rejects.toThrow("stopped");
+
+  // Held message, then the turn that releases it: the message began last although it was accepted first.
+  await ask(c, b, "crash").catch(() => undefined);
+  expect((await queue("slow 200")).status).toBe("held");
+  length = c.text(b).length;
+  await ask(c, b, "echo RECOVERED");
+  await c.waitFor(() => c.text(b).slice(length).includes("RECOVERED0 1 "));
+  await c.notify("session/cancel", { sessionId: b });
+  await idle(c, b);
+  expect(await follow()).toMatchObject({ state: "idle", runState: "cancelled" });
+  await expect(queue("echo NEVER")).rejects.toThrow("stopped");
+});
+
+it("stops what took a turn's place only if it was lined up behind it, and always the turn's own work", async () => {
+  const { c, a, b, queue } = await pair();
+  const { manager } = tb!.bridge;
+  const runOf = (text: string) => manager.listRuns({ sessionId: b }).runs.find(r => r.promptId === text)!;
+  const first = ask(c, b, "slow 10");
+  await working(c, b);
+  const device = ask(c, b, "slow 30");
+  const ended = manager.listRuns({ sessionId: b }).runs.at(-1)!;
+  await first;
+  await c.request("_codeaw/runs/cancel", { sessionId: b, runId: ended.runId });
+  expect((await device as any).stopReason).toBe("end_turn");
+
+  const length = c.text(b).length, third = ask(c, b, "slow 10");
+  await working(c, b, length);
+  const before = manager.listRuns({ sessionId: b }).runs[0];
+  const follower = await queue("slow 200");
+  await third;
+  await c.request("_codeaw/runs/cancel", { sessionId: b, runId: before.runId });
+  await idle(c, b);
+  expect(runOf(follower.promptId).state).toBe("cancelled");
+  expect(a).toBeTruthy();
+});
+
+it("keeps every waiting message over a restart, except one withdrawn just before", async () => {
+  await start({ keepHome: true });
+  let c = await connect();
+  const a = (await newFakeSession(c, tb!.home)).sessionId, b = (await newFakeSession(c, tb!.home)).sessionId;
+  void ask(c, b, "slow 300").catch(() => undefined);
+  await working(c, b);
+  const sent = [];
+  for (const name of ["ONE", "TWO", "THREE"]) sent.push(await call(a, "steer_conversation", { sessionId: b, message: `echo ${name}`, delivery: "after_turn" }));
+  // The bridge stops between the two writes of a withdrawal.
+  const manager = tb!.bridge.manager as any;
+  manager.appendEvent(manager.sessions.get(b), { type: "dequeued", promptId: sent[1].promptId, cancelled: true, removed: true });
+  c = await restart({ keepHome: true });
+  await c.request("session/load", { sessionId: b, cwd: tb!.home, mcpServers: [] });
+  expect(c.events(b, "dequeued").map(e => e.event.promptId)).toEqual([sent[1].promptId]);
+  await ask(c, b, "echo GO");
+  await c.waitFor(() => c.text(b).includes("THREE"));
+  await idle(c, b);
+  expect(c.text(b)).toMatch(/GO.*ONE.*THREE/);
+  expect(c.text(b)).not.toContain("TWO");
+});
+
+it("holds messages after a turn that ended without finishing, and refuses ones whose sender lost access", async () => {
+  const { c, a, b, queue } = await pair();
+  const refused = ask(c, b, "refuse");
+  await refused;
+  const first = ask(c, b, "slow 15");
+  await working(c, b);
+  await queue("refuse");
+  await queue("echo LATER");
+  await first;
+  await c.waitFor(() => c.updates(b).some(u => u.update._meta?.codeaw?.held === "failed"));
+  await idle(c, b);
+  expect(c.text(b)).not.toContain("LATER");
+  const { manager } = tb!.bridge, chats = (manager as any).sessions;
+  chats.get(a).meta.cwd += "-elsewhere";
+  const held = manager.listRuns({ sessionId: b }).runs[0];
+  await c.request("_codeaw/session/release_prompt", { sessionId: b, promptId: held.promptId });
+  await c.waitFor(() => manager.listRuns({ sessionId: b }).runs[0].state === "failed");
+  expect(c.text(b)).not.toContain("LATER");
+  expect(c.events(b, "error").at(-1).event.message).toContain("no longer has access");
+});
+
+it("never waits for a worker slot that cannot come, and takes the one its effort needs", async () => {
+  await start({ runtime: { workers: 2, highWorkers: 0 } });
+  const c = await connect(), b = (await newFakeSession(c, tb!.home)).sessionId;
+  const { runs, sessions } = tb!.bridge.manager as any, meta = sessions.get(b).meta;
+  const bridge = "b_" + "0".repeat(32), links = { parentRunId: `${bridge}/${randomUUID()}`, peerSourceSessionId: `${bridge}/x:y` };
+  const create = (high: boolean) => runs.create(meta, randomUUID(), "delegated", links, high, links.peerSourceSessionId, undefined, { hash: "x", payload: {} });
+  expect(() => create(true)).toThrow("no such worker");
+  const id = create(false);
+  expect(runs.hasSlot(id, false)).toBe(true);
+  runs.start(id, runs.get(id).promptId);
+  expect(() => runs.effort(id, true)).toThrow("High reasoning");
+});
+
+it("waits while another app works on the idle chat, and takes in what it wrote before starting", async () => {
+  const { c, b, queue, follow } = await pair();
+  const manager = tb!.bridge.manager as any;
+  let busy = true;
+  vi.spyOn(manager, "desktopHolder").mockImplementation(() => busy ? { busy } : undefined);
+  await queue("echo AFTER_APP");
+  expect(await follow()).toMatchObject({ state: "idle", queue: [{ status: "queued" }] });
+  await new Promise(r => setTimeout(r, 2300));
+  expect(c.text(b)).toBe("");
+  // The app's turn is over, and its messages have to be read first.
+  busy = false;
+  let moved = true;
+  vi.spyOn(manager, "passive").mockReturnValue(true);
+  vi.spyOn(manager, "movedElsewhere").mockImplementation(() => moved ? { settled: true, at: new Date().toISOString() } : undefined);
+  const catchUp = vi.spyOn(manager, "catchUp").mockImplementation(async () => { expect(c.text(b)).toBe(""); moved = false; return true; });
+  await c.waitFor(() => c.text(b).includes("AFTER_APP"), 10_000);
+  expect(catchUp).toHaveBeenCalledOnce();
+});

@@ -192,3 +192,51 @@ it("accepts several choices, or text besides them, and refuses anything else", a
   await prompt(c, s, `mcp ask_user ${JSON.stringify({ question: "x", multiple: true })}`);
   expect(c.text(s)).toContain("need choices");
 });
+
+it("gives the answer to a worker's question the worker's limits, also after a quota pause or a broken turn", async () => {
+  await start();
+  const c = await connect(), { manager } = tb!.bridge, { runs } = manager as any;
+  const source = (await newFakeSession(c, tb!.home)).sessionId, worker = (await newFakeSession(c, tb!.home)).sessionId;
+  const answer = person(c);
+  await call(source, "continue_conversation", { sessionId: worker, message: `mcp ask_user ${JSON.stringify({ question: "Go?", allowBackground: true })}` });
+  await c.waitFor(() => forms(c).length === 1);
+  await idle(c, worker);
+  await answer("Go?", "yes");
+  await c.waitFor(() => c.text(worker).includes("Answer: yes"));
+  await idle(c, worker);
+  const [run, asked] = manager.listRuns({ sessionId: worker }).runs;
+  expect(run).toMatchObject({ kind: "delegated", originRunId: asked.runId, state: "completed" });
+
+  // A remote worker's answer has the ceilings of remote work, and a budget of its own.
+  const bridge = "b_" + "0".repeat(32), parentRunId = `${bridge}/${asked.runId}`, peerSourceSessionId = `${bridge}/x:y`;
+  const id = runs.create((manager as any).sessions.get(worker).meta, "later", "delegated", { originRunId: asked.runId, parentRunId, peerSourceSessionId }, false, peerSourceSessionId, undefined, { hash: "x", payload: {} });
+  expect(runs.get(id).rootRunId).toBe(id);
+  expect(runs.budget(id).limits).toMatchObject({ models: 30, minutes: 30 });
+});
+
+it("says when the turn an answer started broke off", async () => {
+  await start({ keepHome: true });
+  const { home } = tb!;
+  homes.push(home);
+  const c = await connect(), s = (await newFakeSession(c, home)).sessionId, answer = person(c);
+  await prompt(c, s, `mcp ask_user ${JSON.stringify(question)}`);
+  const agent = tb!.bridge.registry.get("fake"), request = agent.request.bind(agent);
+  let reached = false;
+  agent.request = ((method: string, params: any) => method === "session/prompt" ? (reached = true, new Promise(() => undefined)) : request(method, params)) as any;
+  await answer(question.question, "SQLite");
+  await c.waitFor(() => reached);
+  c.close(); clients.length = 0;
+  await tb!.stop();
+  await start({ home, keepHome: true });
+  expect((await call(s, "user_questions", {})).questions).toMatchObject([{ status: "answered", delivery: "uncertain" }]);
+  expect(tb!.bridge.manager.listRuns({ sessionId: s }).runs[0].state).toBe("interrupted");
+});
+
+it("takes up every open question after a restart", async () => {
+  await start();
+  const c = await connect(), s = (await newFakeSession(c, tb!.home)).sessionId;
+  await prompt(c, s, `mcp ask_user ${JSON.stringify(question)}`);
+  const { runs } = tb!.bridge.manager as any, [q] = runs.deliveries.questions();
+  for (let i = 0; i < 1005; i++) runs.deliveries.addQuestion({ ...q, id: `q_${i}` });
+  expect(runs.deliveries.questions()).toHaveLength(1006);
+});

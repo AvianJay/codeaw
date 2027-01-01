@@ -1101,12 +1101,16 @@ the message starts at once.
   budget. It starts in one transaction, so it never runs twice, and it always
   uses `permissions: "user"`: neither `review` nor `auto_approve` carries over,
   and a delegated turn cannot queue work for others.
-- A message is **held**, not started, when the turn before it failed or was
-  interrupted (`failed`), or when the bridge was restarted (`restart`). The user
+- A message is **held**, not started, when the turn before it did not end with
+  `end_turn` (`failed`), or when the bridge was restarted (`restart`). The user
   sends it with `_codeaw/session/release_prompt` `{sessionId, promptId}` →
   `{released}`, or it goes out after the next turn that ends normally. Its user
   message has `_meta.codeaw.held` (`"failed"`, `"restart"` or `null`).
-- Stopping the chat drops all of them. Nothing restarts by itself after a stop.
+- Stopping the chat drops all of them. Nothing restarts by itself after a stop,
+  and a message whose `promptId` names a turn from before the stop is refused.
+- Before it starts, the sender's access, the policy, the chat's reasoning effort
+  and worker slots are checked again. In an idle chat another app is using, it
+  waits for that app's turn and its messages.
 - Devices see them like any queued prompt, with `sourceSessionId`, and withdraw
   one with `_codeaw/session/remove_prompt`. `follow_conversation` returns the
   caller's own ones and, in `actions`, what it may do now: `steer_now`,
@@ -1126,7 +1130,8 @@ the message starts at once.
 
 - Text is verbatim, Markdown included. Thoughts, raw tool input and output,
   image bytes, subagent text and context that agents inject into user messages
-  are left out. Nothing is summarized.
+  are left out. Nothing is summarized. `withheld: true` marks an imported message
+  with an injected block that never closed.
 - `final` is the last answer of a turn that ended normally; everything before it
   is `progress`. Agents do not label their messages, so while a turn runs its
   last message has no claim to be final; text still being written has
@@ -1138,7 +1143,8 @@ the message starts at once.
   `moreCursor` on a truncated message continues its text. `waitMs` waits for the
   running turn to end.
 - `role`, `promptId` (one turn) and `finalOnly` filter; `tools: "summary"` adds
-  bounded tool titles and states.
+  tool names, the files they touched and states, but no command lines, searches
+  or addresses.
 - A cursor is valid until the log is rebuilt; then read again without one.
 
 `format: "chunks"` is the previous output: raw stream fragments from the
@@ -1171,7 +1177,9 @@ agent can take it, otherwise queued, or starts a turn in an idle chat.
 dismissing the form tells a running agent only, and never starts a turn.
 Stopping the chat withdraws its open questions, and an expired one is logged as
 `elicitation_resolved` with `expired: true`. An answer whose delivery was cut off
-by a restart is marked uncertain instead of being sent again. An answer never
+by a restart is marked uncertain instead of being sent again. An answer to a
+question from a delegated turn starts a `delegated` run with the limits of such
+work and a budget of its own; it cannot delegate either. An answer never
 approves a tool, and grants the new turn no extra permissions.
 
 **Transport.** The server listens on `127.0.0.1` on a port of its own, never on

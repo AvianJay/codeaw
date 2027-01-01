@@ -85,7 +85,7 @@ export class Questions {
 
   all(): Question[] { return [...this.open.values()].map(o => o.q); }
 
-  ask(s: BridgeSession, question: string, o: BackgroundAsk, asked: Pick<Question, "promptId" | "runId" | "worker">): Question {
+  ask(s: BridgeSession, question: string, o: BackgroundAsk, asked: Pick<Question, "promptId" | "runId" | "delegation">): Question {
     const open = this.of(s.id);
     if (open.length >= MAX_OPEN_QUESTIONS) throw new ToolError(`This chat already has ${open.length} unanswered questions. Cancel the ones you no longer need with user_questions`);
     const same = open.find(q => q.question === question);

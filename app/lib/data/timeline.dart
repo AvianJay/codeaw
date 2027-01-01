@@ -1295,7 +1295,11 @@ class Timeline extends ChangeNotifier {
           item.wakeup ??= (codeaw['wakeup'] as Map?)?.cast<String, dynamic>();
           if (codeaw['autoContinue'] == true) item.autoContinue = true;
           if (codeaw['queued'] is bool) item.queued = codeaw['queued'] as bool;
-          if (codeaw.containsKey('held')) item.held = codeaw['held'] as String?;
+          if (codeaw.containsKey('held')) {
+            item.held = codeaw['held'] as String?;
+            // It still waits, whatever a bridge that stopped in between had written.
+            if (item.held != null) item.dequeued = null;
+          }
           item.answer ??= (codeaw['answer'] as Map?)?.cast<String, dynamic>();
           if (codeaw['steered'] is bool) item.steered = codeaw['steered'] as bool;
           if (codeaw['receipt'] == 'read') item.receipt = 'read';

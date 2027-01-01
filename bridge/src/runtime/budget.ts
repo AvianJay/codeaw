@@ -113,6 +113,7 @@ export function reserve(db: Database, run: Run, parent: Run | undefined, policy:
     }
     // A message behind a running turn takes its worker slot when it starts.
     if (!waits) capacity(db, run.runId, high, policy, budget, max);
+    else if (impossible(max, policy, high)) throw new RuntimeDenied("This bridge allows no such worker; not queued");
     db.prepare("UPDATE budgets SET children=children+1 WHERE id=?").run(budget);
   }
   const kind = parent?.kind ?? run.kind;
@@ -151,11 +152,27 @@ export function startAttempt(db: Database, run: Run, policy: Policy, resumed = f
   }
 }
 
-/** False while other workers occupy the slots a waiting message needs. Other refusals surface when it starts. */
-export function hasSlot(db: Database, run: Run, policy: Policy): boolean {
+/** No worker ending would ever make room. */
+function impossible(max: BudgetLimits, policy: Policy, high: boolean) {
+  return (max.workers !== undefined && Math.min(policy.workers ?? 2, max.workers) < 1) ||
+    (high && max.highWorkers !== undefined && Math.min(policy.highWorkers ?? 1, max.highWorkers) < 1);
+}
+
+/** Called once a run is about to dispatch, with the effort the chat really has. */
+export function changeEffort(db: Database, run: Run, policy: Policy, high: boolean) {
   const row = current(db, run.runId);
-  if (!row.worker || uncappedRoot(run)) return true;
-  try { capacity(db, run.runId, !!row.high, policy, String(row.id), profile(row)); return true; }
+  if (!row.worker || !!row.high === high) return;
+  if (high && !uncappedRoot(run)) capacity(db, run.runId, true, policy, String(row.id), profile(row));
+  db.prepare("UPDATE allocations SET high=? WHERE run=?").run(Number(high), run.runId);
+}
+
+/** False while other workers occupy the slots a waiting message needs. Refusals that waiting cannot change surface when it starts. */
+export function hasSlot(db: Database, run: Run, policy: Policy, high: boolean): boolean {
+  const row = current(db, run.runId);
+  if (!row.worker) return true;
+  db.prepare("UPDATE allocations SET high=? WHERE run=?").run(Number(high), run.runId);
+  if (uncappedRoot(run) || row.cancelled || expired(row) || impossible(profile(row), policy, high)) return true;
+  try { capacity(db, run.runId, high, policy, String(row.id), profile(row)); return true; }
   catch (error) { if (error instanceof RuntimeDenied) return false; throw error; }
 }
 

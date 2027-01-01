@@ -39,7 +39,7 @@ it("joins chunks into whole messages, keeps their text exactly and leaves out ev
     { id: 3, role: "assistant", kind: "final", text: answer },
   ]);
   expect(JSON.stringify(log.read({ tools: "summary" }))).not.toMatch(/SECRET|RAW|OUT|CHILD/);
-  expect(log.read({ tools: "summary" }).messages[2]).toEqual({ role: "tools", count: 1, tools: ["Edit auth.ts"] });
+  expect(log.read({ tools: "summary" }).messages[2]).toEqual({ role: "tools", count: 1, tools: ["Tool"] });
 });
 
 it("reads the latest messages first, pages back without gaps and filters by role, turn and final answer", () => {
@@ -118,7 +118,7 @@ it("does not guess a final answer", () => {
   const imported = new Log().update({ sessionUpdate: "user_message_chunk", content: { type: "text", text: "<system-reminder>HIDDEN</system-reminder>hi" }, _meta: { codeaw: { mid: "m1" } } })
     .update({ sessionUpdate: "user_message_chunk", content: { type: "text", text: "<environment_context>HIDDEN</environment_context>" }, _meta: { codeaw: { mid: "m2" } } })
     .say(undefined, "m3", "hello");
-  expect(imported.read().messages).toEqual([{ id: 0, role: "user", text: "hi" }, { id: 1, role: "assistant", text: "hello" }]);
+  expect(imported.read().messages).toEqual([{ id: 0, role: "user", text: "hi" }, { id: 2, role: "assistant", text: "hello" }]);
 });
 
 it("cuts long messages and lets the rest be read", () => {
@@ -130,7 +130,7 @@ it("cuts long messages and lets the rest be read", () => {
   let text = last.text, cursor = last.moreCursor;
   while (cursor) { const next = log.read({ cursor, maxChars: 5000 }); text += next.messages[0].text; cursor = next.hasMore ? next.nextCursor : undefined; }
   expect(text).toBe(long);
-  for (const cursor of ["m:dead:0:0", "m:abc:999999:0", "t:abc:99:0", "b:abc:99:0", "junk"]) expect(() => log.read({ cursor })).toThrow(/cursor/);
+  for (const cursor of ["m:dead:0:0", "m:abc:999999:0", "t:abc:99:0:0", "t:abc:0:0", "b:abc:99:0", "junk"]) expect(() => log.read({ cursor })).toThrow(/cursor/);
 });
 
 it("turns thousands of chunks into one call", () => {
@@ -143,4 +143,46 @@ it("turns thousands of chunks into one call", () => {
   expect(log.entries.length).toBeGreaterThan(3500);
   expect(pages).toBeGreaterThan(50);
   expect(bytes / JSON.stringify(one).length).toBeGreaterThan(20);
+});
+
+it("hides injected context however it was cut into chunks, and says when text is withheld", () => {
+  const whole = "before <system-reminder>PRIVATE</system-reminder>question\n# AGENTS.md instructions for D:/x\n<INSTRUCTIONS>RULES</INSTRUCTIONS>end <b>";
+  const chunk = (log: Log, text: string, codeaw: object) => log.update({ sessionUpdate: "user_message_chunk", content: { type: "text", text }, _meta: { codeaw } });
+  for (const size of [1, 3, 7, 20, 500]) {
+    for (const codeaw of [{ mid: "m" }, { mid: "m", promptId: "p", replace: true }]) {
+      const log = new Log();
+      let cursor = log.read().nextCursor, live = "";
+      for (let i = 0; i < whole.length; i += size) {
+        chunk(log, whole.slice(i, i + size), { ...codeaw, partIndex: i });
+        const page = log.read({ cursor });
+        for (const m of page.messages) live += m.text;
+        cursor = page.nextCursor;
+      }
+      expect([size, live]).toEqual([size, "before question\nend <b>"]);
+      expect(log.text()).toEqual(["user: before question\nend <b>"]);
+    }
+  }
+  expect(chunk(new Log(), "hi <system-reminder>PRIVATE", { mid: "m" }).read().messages).toEqual([{ id: 0, role: "user", text: "hi ", withheld: true }]);
+  // What someone typed in Codeaw is theirs.
+  expect(new Log().user("1", "why <system-reminder>x</system-reminder>?").begin("1").text()).toEqual(["user: why <system-reminder>x</system-reminder>?"]);
+});
+
+it("names tools without their arguments", () => {
+  const log = new Log().user("1", "q").begin("1");
+  const titles: [string, string | undefined, string][] = [
+    ["curl -H 'Authorization: SECRET' x", "execute", "Run curl"], ["TOKEN=SECRET deploy", "execute", "Run a command"], ["/usr/bin/git push SECRET", "execute", "Run git"],
+    ["Search SECRET", "search", "Search"], ["https://x/?key=SECRET", "fetch", "Fetch"], ["Edit src/a.ts", "edit", "Edit src/a.ts"],
+    ["mcp.codeaw.notify", "other", "mcp.codeaw.notify"], ["run with SECRET", undefined, "Tool"],
+  ];
+  titles.forEach(([title, kind], i) => log.tool(`t${i}`, title, { kind }));
+  expect(log.read({ tools: "summary" }).messages.at(-1).tools).toEqual(titles.map(t => t[2]));
+});
+
+it("neither repeats nor skips what arrives while the rest of a message is read", () => {
+  const log = new Log().user("1", "q").begin("1").say("1", "a", "x".repeat(600));
+  const page = log.read({ maxChars: 500 }), cut = page.messages.at(-1);
+  log.say("1", "a", "y".repeat(100));
+  const rest = log.read({ cursor: cut.moreCursor }), live = log.read({ cursor: page.nextCursor });
+  expect(rest.hasMore).toBe(false);
+  expect(cut.text + rest.messages[0].text + live.messages[0].text).toBe("x".repeat(600) + "y".repeat(100));
 });
