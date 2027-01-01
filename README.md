@@ -393,7 +393,7 @@ Harness 的 [ACP server](https://github.com/deepseek-ai/deepseek-harness/blob/ma
 
 ### Google Antigravity
 
-優先使用官方 [Antigravity CLI](https://antigravity.google/docs/cli/install)。Windows 可執行 `irm https://antigravity.google/cli/install.ps1 | iex`，確認 `agy --help` 可用。bridge 新建設定時會偵測 `agy`，不再自動加入 Gemini CLI；同時安裝兩種 Antigravity 時優先使用 CLI。既有設定可將 Gemini CLI 的項目換成：
+優先使用官方 [Antigravity CLI](https://antigravity.google/docs/cli/install)。Windows 可執行 `irm https://antigravity.google/cli/install.ps1 | iex`，確認 `agy --help` 可用。bridge 新建設定時會分別偵測 `agy` 與 Gemini CLI（若已安裝）；同時安裝兩種 Antigravity 傳輸時優先使用 CLI。若要使用 Antigravity CLI，可將下列項目加入既有設定：
 
 ```yaml
 agents:
