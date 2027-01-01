@@ -54,6 +54,8 @@ export interface Question {
   delivery?: AnswerState;
   /** Preserve a scoped stop if the process exits between steering refusal and queue admission. */
   answerHold?: HoldReason;
+  /** The target of a pending or refused insertion, which need not be the turn that asked. */
+  steeringRunId?: string;
 }
 
 export function createDeliveryTables(db: Database): void {
@@ -107,6 +109,29 @@ export class Deliveries {
   /** Everything still waiting, in the order it was accepted. */
   pending(): DeliveryRow[] {
     return this.atomic(db => db.prepare(`SELECT ${COLUMNS} WHERE r.state='queued' ORDER BY r.ordinal`).all().map(delivery)) ?? [];
+  }
+
+  /** Reconstruct the late-stop chain from committed event order, including older queues
+   * that did not store parent boundaries. Only turns that actually ran and ended after
+   * admission count. A separate device/root turn breaks the chain. */
+  predecessors(row: DeliveryRow): Set<string> {
+    return this.atomic(db => {
+      const turns = db.prepare(`SELECT e.run, d.run AS follower FROM events e
+        JOIN runs r ON r.id=e.run LEFT JOIN deliveries d ON d.run=r.id
+        WHERE r.session=? AND e.rowid>(SELECT rowid FROM events WHERE run=? AND seq=1)
+          AND json_extract(e.envelope,'$.payload.attempt')>0
+          AND json_extract(e.envelope,'$.type') IN ('run.completed','run.cancelled','run.failed','run.interrupted','run.paused')
+          AND NOT EXISTS (SELECT 1 FROM events p WHERE p.run=e.run AND p.seq<e.seq
+            AND json_extract(p.envelope,'$.type')='run.paused'
+            AND json_extract(p.envelope,'$.payload.attempt')=json_extract(e.envelope,'$.payload.attempt'))
+        ORDER BY e.rowid DESC`).all(row.sessionId, row.runId);
+      const after = new Set<string>();
+      for (const turn of turns) {
+        after.add(String(turn.run));
+        if (!turn.follower) break;
+      }
+      return after;
+    }) ?? new Set();
   }
 
   get(run: string): DeliveryRow | undefined {
@@ -224,13 +249,15 @@ export class Deliveries {
     });
   }
 
-  answerDelivery(id: string, state: AnswerState, answerHold?: HoldReason): boolean {
+  answerDelivery(id: string, state: AnswerState, answerHold?: HoldReason, steeringRunId?: string): boolean {
     return this.atomic(db => {
       const row = db.prepare("SELECT value FROM questions WHERE id=?").get(id);
       if (!row) return false;
       const q: Question = JSON.parse(String(row.value));
       if (state === "attempting" && q.delivery !== "waiting" && q.reason !== "user") return false;
-      db.prepare("UPDATE questions SET value=? WHERE id=?").run(JSON.stringify({ ...q, delivery: state, answerHold }), id);
+      db.prepare("UPDATE questions SET value=? WHERE id=?").run(JSON.stringify({
+        ...q, delivery: state, answerHold, ...(steeringRunId ? { steeringRunId } : {}),
+      }), id);
       return true;
     }) ?? false;
   }

@@ -237,6 +237,21 @@ it("records a late phone stop of the latest turn before an after-turn message ha
   expect(c.text(b)).toBe("FIRSTNEWALLOWED");
 });
 
+it("records a whole-chat session/cancel even with nothing visible to stop", async () => {
+  const { c, b, queue } = await pair();
+  await ask(c, b, "echo DONE");
+  const m = tb!.bridge.manager as any, [last] = m.listRuns({ sessionId: b }).runs;
+  await c.notify("session/cancel", { sessionId: b });
+  await c.waitFor(() => m.runs.deliveries.chatStoppedSince(b, last.runId));
+  await expect(queue("echo DELAYED", { promptId: last.promptId })).rejects.toThrow("stopped");
+  await expect(queue("echo DELAYED")).rejects.toThrow("stopped");
+  await ask(c, b, "echo NEW");
+  await c.request("session/close", { sessionId: b });
+  await queue("echo ALLOWED");
+  await c.waitFor(() => c.text(b).includes("ALLOWED"));
+  expect(c.text(b)).not.toContain("DELAYED");
+});
+
 it("does not let an old promptId, or a message queued before it, hide that the user stopped the work", async () => {
   const { c, b, queue, follow } = await pair();
   const first = ask(c, b, "slow 8");
@@ -390,6 +405,21 @@ it("drops a message that waits for a worker slot when the stop of the turn befor
   expect(runs.find(b, promptId).state).toBe("cancelled");
 });
 
+it("fences a delayed phone stop before a worker slot can become available in the same tick", async () => {
+  const { c, b, queue } = await pair(), m = tb!.bridge.manager as any;
+  const first = ask(c, b, "slow 10");
+  await working(c, b);
+  const [before] = m.listRuns({ sessionId: b }).runs;
+  const slots = vi.spyOn(m.runs, "hasSlot").mockReturnValue(false);
+  const row = await queue("slow 200");
+  await first;
+  const stopping = m.cancelRun({ sessionId: b, runId: before.runId }, true);
+  slots.mockRestore();
+  m.startNext(m.sessions.get(b));
+  await stopping;
+  expect(m.runs.get(row.runId)).toMatchObject({ state: "cancelled", attempt: 0 });
+});
+
 it("does not send a message again after the start transaction committed, and keeps noticing another app after logging", async () => {
   await start({ keepHome: true });
   let c = await connect();
@@ -474,6 +504,34 @@ it("queues an explicit device prompt without opening another app's busy chat and
   manager.startNext(manager.sessions.get(b));
   expect((await device).stopReason).toBe("end_turn");
   expect(c.text(b)).toBe("DEVICE");
+});
+
+it("keeps an implicitly queued device input visible through native reload and never dispatches it into a busy writer", async () => {
+  const { c, b, queue, follow } = await pair();
+  const m = tb!.bridge.manager as any, s = m.sessions.get(b);
+  const first = ask(c, b, "slow 14");
+  await working(c, b);
+  const head = await queue("echo NEVER");
+  const promptId = randomUUID();
+  const device = c.request("session/prompt", promptText(b, "echo DEVICE", { clientPromptId: promptId }));
+  await c.waitFor(() => s.queue.length === 2);
+  let busy = true;
+  vi.spyOn(m, "desktopHolder").mockImplementation(() => busy ? { busy } : undefined);
+  await first;
+  expect(m.removePrompt({ sessionId: b, promptId: head.promptId })).toEqual({ removed: true });
+  m.startNext(s);
+  expect(s.turn).toBeUndefined();
+  expect(m.runs.find(b, promptId).attempt).toBe(0);
+  vi.spyOn(m.native, "lastTurn").mockReturnValue({ at: new Date(Date.now() + 2_000).toISOString(), settled: true });
+  const reload = vi.spyOn(m, "catchUp");
+  busy = false;
+  m.startNext(s);
+  expect((await device).stopReason).toBe("end_turn");
+  expect(reload).toHaveBeenCalledOnce();
+  expect(rawLog(tb!, b).filter(e => e.params.update?._meta?.codeaw?.promptId === promptId)
+    .map(e => e.params.update.content.text)).toEqual(["echo DEVICE"]);
+  expect((await follow({ promptId })).messages.map((item: any) => item.text)).toEqual(["echo DEVICE", "DEVICE"]);
+  expect(c.text(b)).not.toContain("NEVER");
 });
 
 it("limits a delegator's stop to its own work and preserves other senders, questions and the user's answer", async () => {
@@ -678,6 +736,33 @@ it("the same late stop still reaches a refused answer that started just before t
   expect(manager.mcpListQuestions(b).questions[0]).toMatchObject({ delivery: "cancelled", answer: "LATE" });
 });
 
+it("withdraws the original turn's refused answer from behind an independent replacement without stopping the replacement", async () => {
+  const { c, b, queue } = await pair({ steering: true });
+  const { manager, registry } = tb!.bridge;
+  const first = ask(c, b, "slow 8");
+  await working(c, b);
+  const [target] = manager.listRuns({ sessionId: b }).runs;
+  const agent = registry.get("fake"), request = agent.request.bind(agent);
+  let refuse!: () => void;
+  vi.spyOn(agent, "request").mockImplementation(((method: string, params: any) => method === "_session/steering"
+    ? new Promise(resolve => { refuse = () => resolve({ outcome: "promptRequired" }); }) : request(method, params)) as any);
+  const { questionId } = manager.mcpAskLater(b, "From A?", { responseDelivery: "auto", expiresInMinutes: 30 });
+  manager.answerQuestion({ id: "x", deviceName: "test" } as any, { questionId, action: "accept", answer: "LATE" });
+  await first;
+  const length = c.text(b).length;
+  const next = ask(c, b, "slow 20");
+  await working(c, b, length);
+  refuse();
+  await c.waitFor(() => manager.mcpListQuestions(b).questions[0].delivery === "queued");
+  const independent = await queue("echo OTHER");
+  await c.request("_codeaw/runs/cancel", { sessionId: b, runId: target.runId });
+  expect(manager.mcpListQuestions(b).questions[0]).toMatchObject({ delivery: "cancelled", answer: "LATE" });
+  expect(manager.runDetails(independent).run.state).toBe("queued");
+  expect(await next).toMatchObject({ stopReason: "end_turn" });
+  await c.waitFor(() => c.text(b).includes("OTHER"));
+  expect(c.text(b)).not.toContain("LATE");
+});
+
 it("an explicit user stop during provider timeout cancellation still withdraws every applicable delivery and question", async () => {
   const { c, a, b, queue } = await pair();
   const { manager, registry } = tb!.bridge, m = manager as any;
@@ -783,21 +868,22 @@ it("a live but stale backend waits for a terminal turn and reloads before dispat
   expect(m.store.readMeta(b).unread).toBeUndefined();
 });
 
-it.each([false, true])("detects an external turn starting inside the queue timestamp slack (prior transcript: %s)", async existed => {
+it.each(["at admission", "after admission", "after existing transcript"])("detects an external turn inside the queue timestamp slack: %s", async timing => {
   const { c, b, queue } = await pair();
   const { manager } = tb!.bridge, m = manager as any, s = m.sessions.get(b);
-  let position = existed ? { at: new Date(Date.now() - 20_000).toISOString(), settled: true } : undefined;
+  let position = timing === "at admission" ? { at: new Date(Date.now() + 200).toISOString(), settled: false }
+    : timing === "after existing transcript" ? { at: new Date(Date.now() - 20_000).toISOString(), settled: true } : undefined;
   vi.spyOn(m.native, "lastTurn").mockImplementation(() => position);
   vi.spyOn(m, "desktopWroteSince").mockReturnValue(false);
-  const slots = vi.spyOn(m.runs, "hasSlot").mockReturnValue(false);
+  const slots = timing === "at admission" ? undefined : vi.spyOn(m.runs, "hasSlot").mockReturnValue(false);
   const row = await queue("echo ONLY_AFTER");
   expect(row.status).toBe("queued");
-  position = { at: new Date(Date.parse(s.meta.updatedAt) + 300).toISOString(), settled: false };
-  slots.mockRestore();
+  if (slots) position = { at: new Date(Date.parse(s.meta.updatedAt) + 300).toISOString(), settled: false };
+  slots?.mockRestore();
   m.startNext(s);
   expect(s.turn).toBeUndefined();
   expect(manager.runDetails(row).run.attempt).toBe(0);
-  position = { ...position, settled: true };
+  position = { ...position!, settled: true };
   const reload = vi.spyOn(m, "catchUp");
   m.startNext(s);
   await c.waitFor(() => c.text(b).includes("ONLY_AFTER"));

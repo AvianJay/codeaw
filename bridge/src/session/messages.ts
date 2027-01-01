@@ -388,10 +388,10 @@ export class MessageIndex {
   }
 
   /** The requested turn (otherwise the latest turn), not the latest turn that happened to have an answer. */
-  lastFinal(promptId = this.current ?? this.lastEnded, since = 0): number | undefined {
+  lastFinal(promptId = this.current ?? this.lastEnded, since = 0, before = this.next): number | undefined {
     if (!promptId || promptId === this.current) return;
     const turn = this.turns.get(promptId);
-    return turn?.finalAt !== undefined && turn.finalAt >= since ? turn.final?.ordinal : undefined;
+    return turn?.finalAt !== undefined && turn.finalAt >= since && turn.finalAt < before ? turn.final?.ordinal : undefined;
   }
 
   read(query: MessageQuery, epoch: string) {
@@ -416,10 +416,10 @@ export class MessageIndex {
     if (cursor?.kind === "before" || (!cursor && query.order !== "oldest")) {
       return this.latest(wanted, limit, room, epoch, cursor?.at ?? this.messages.length, !cursor);
     }
-    const page = this.forward(wanted, limit, room, epoch, cursor?.at ?? 0, cursor?.offset ?? 0, finalOnly ? this.finals : this.units);
+    const { before, ...page } = this.forward(wanted, limit, room, epoch, cursor?.at ?? 0, cursor?.offset ?? 0, finalOnly ? this.finals : this.units);
     // A follower may have already received every character while it was streaming.
     // Report the final only on reaching the end event, even if no new text came with it.
-    const final = cursor && !page.hasMore && query.role !== "user" ? this.lastFinal(query.promptId, cursor.at) : undefined;
+    const final = cursor && query.role !== "user" ? this.lastFinal(query.promptId, cursor.at, before) : undefined;
     return { ...page, ...(final === undefined ? {} : { finalMessageId: final }) };
   }
 
@@ -456,7 +456,7 @@ export class MessageIndex {
     const items = [...found].filter(([, p]) => p.text || p.tools.size || p.attachment)
       .map(([message, part]) => ({ message, ...part, tools: [...part.tools.values()] }));
     return {
-      messages: this.render(items),
+      messages: this.render(items), before: end[0],
       hasMore: i < units.length, nextCursor: `${units === this.finals && i < units.length ? "f" : "m"}:${epoch}:${end[0]}:${end[1]}`,
     };
   }

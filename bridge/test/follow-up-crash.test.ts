@@ -332,8 +332,8 @@ it("recovers a proven normal completion and its final before emitState", async (
   expect((await manager.mcpFollowConversation(a, b, { cursor: page.nextCursor, promptId, finalOnly: true }) as any).messages).toEqual([]);
 });
 
-it("recovers a committed optimistic device insertion without replaying it to the agent", async () => {
-  const { a, b, target, promptId } = crash("steering-device");
+it.each(["steering-device", "steering-bubble"])("recovers a committed device insertion without replaying it: %s", async point => {
+  const { a, b, target, promptId } = crash(point);
   const { manager, c, load } = await restart();
   await load(b);
   const page = await manager.mcpFollowConversation(a, b, { promptId: target, role: "user" }) as any;
@@ -341,6 +341,23 @@ it("recovers a committed optimistic device insertion without replaying it to the
   expect(c.events(b, "prompt_receipt").findLast(e => e.event.promptId === promptId)?.event.status).toBe("read");
   expect(c.events(b, "dequeued").some(e => e.event.promptId === promptId)).toBe(false);
   expect(manager.listRuns({ sessionId: b }).runs).toHaveLength(1);
+});
+
+it.each(["waiting", "chain", "replacement"])("rebuilds applicable phone stop boundaries from SQLite, stopping at independent work: %s", async point => {
+  const { b, first, waiting } = crash(point);
+  const { c, manager, load } = await restart();
+  await load(b);
+  expect(manager.runDetails(waiting).run).toMatchObject({ attempt: 0, state: "queued" });
+  await c.request("_codeaw/runs/cancel", { sessionId: b, runId: first });
+  if (point === "replacement") {
+    expect(manager.runDetails(waiting).run.state).toBe("queued");
+    expect(manager.releasePrompt({ sessionId: b, promptId: waiting.promptId })).toEqual({ released: true });
+    await c.waitFor(() => c.text(b).includes("WAITING"));
+  } else {
+    expect(manager.runDetails(waiting).run).toMatchObject({ attempt: 0, state: "cancelled" });
+    await c.request("session/prompt", promptText(b, "echo NEXT"));
+    expect(c.text(b)).not.toContain("WAITING");
+  }
 });
 
 it.each(["unread", "unread-live"])("remembers external history across logging and exit, and clears it after import: %s", async point => {

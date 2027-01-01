@@ -197,6 +197,20 @@ it("keeps late insertion acknowledgements with the original target even if a new
   expect(log.text({ promptId: "A", finalOnly: true })).toEqual(["assistant: first final"]);
 });
 
+it("reports a final once on the page crossing completion, even when later insertions still need paging", () => {
+  const log = new Log().user("A", "go").begin("A").user("i", "one", { queued: true }).user("j", "two", { queued: true })
+    .say("A", "a", "already streamed");
+  const before = log.read();
+  log.end("A").user("i", "", { queued: false, steered: true }).user("j", "", { queued: false, steered: true });
+  const first = log.read({ cursor: before.nextCursor, limit: 1 });
+  expect(first.hasMore).toBe(true);
+  expect(first.messages.map((m: any) => m.text)).toEqual(["one"]);
+  expect(first.finalMessageId).toBe(before.messages.at(-1).id);
+  const last = log.read({ cursor: first.nextCursor, limit: 1 });
+  expect(last.messages.map((m: any) => m.text)).toEqual(["two"]);
+  expect(last.finalMessageId).toBeUndefined();
+});
+
 it("returns attachment-only answers through forward and final-only cursors, without bytes", () => {
   const log = new Log().user("p", "picture").begin("p");
   const cursor = log.read().nextCursor;

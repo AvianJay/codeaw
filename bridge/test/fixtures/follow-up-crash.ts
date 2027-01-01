@@ -65,7 +65,7 @@ if (point === "no-running" || point === "only-dequeued") {
   await queue("NOT_SENT");
 }
 
-if (point === "steering-device") {
+if (point === "steering-device" || point === "steering-bubble") {
   const c = await TestClient.connect(tb.url, tb.tokenFor("phone"));
   await c.request("session/load", { sessionId: b, cwd: home, mcpServers: [] });
   void c.request("session/prompt", promptText(b, "slow 300"));
@@ -73,9 +73,31 @@ if (point === "steering-device") {
   const steer = runs.steer.bind(runs);
   runs.steer = (run: string, promptId: string) => {
     steer(run, promptId);
-    crash({ promptId, target: s.turn.promptId });
+    if (point === "steering-device") crash({ promptId, target: s.turn.promptId });
+  };
+  const log = internal.logUserMessage.bind(internal);
+  internal.logUserMessage = (chat: unknown, blocks: unknown, promptId: string, flags: any) => {
+    log(chat, blocks, promptId, flags);
+    if (flags.queued === false && flags.steered === true) crash({ promptId, target: s.turn.promptId });
   };
   await c.request("session/prompt", promptText(b, "DEVICE"));
+}
+
+if (["waiting", "chain", "replacement"].includes(point)) {
+  const first = await manager.startDelegatedConversation(a, b, "slow 10");
+  let fast: { runId: string } | undefined;
+  if (point === "chain") fast = await queue("FAST");
+  runs.hasSlot = (runId: string) => fast?.runId === runId;
+  const waiting = await queue("WAITING");
+  await first.done;
+  if (fast) {
+    while (runs.get(fast.runId).state !== "completed") await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  if (point === "replacement") {
+    await manager.externalPrompt({} as any, b, "echo INDEPENDENT", crypto.randomUUID(), () => undefined, "auto");
+  }
+  assert.equal(runs.get(waiting.runId).attempt, 0);
+  crash({ first: first.runId, waiting });
 }
 
 if (point === "reload") {
@@ -156,10 +178,10 @@ if (point === "reload") {
       runs.steer = (run: string, prompt: string) => { steer(run, prompt); crash({ answered }); };
     }
     const mark = runs.deliveries.answerDelivery.bind(runs.deliveries);
-    runs.deliveries.answerDelivery = (id: string, state: string, held?: string) => {
-      const ok = mark(id, state, held);
+    runs.deliveries.answerDelivery = (...args: unknown[]) => {
+      const ok = mark(...args);
       // A definite refusal was saved, but the fallback run was not created yet.
-      if (point === "steering-refused" && state === "waiting") crash({ answered });
+      if (point === "steering-refused" && args[1] === "waiting") crash({ answered });
       return ok;
     };
     agent.request = (async (method: string, params: any) => {
