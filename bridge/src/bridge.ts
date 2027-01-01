@@ -1,7 +1,7 @@
 import { chmod } from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
-import type { AddressInfo } from "node:net";
+import { listenHttp } from "./util/http-listen.js";
 import type { LoadedConfig } from "./config.js";
 import { AgentRegistry } from "./backend/registry.js";
 import { PushNotifier } from "./notify/ntfy.js";
@@ -235,23 +235,22 @@ export async function startBridge(loaded: LoadedConfig, opts: BridgeOptions = {}
   let retry: NodeJS.Timeout | undefined;
   let port = opts.port ?? config.listen.port;
 
-  const listen = (host: string, target = servers) =>
-    new Promise<void>((resolve, reject) => {
-      binding.add(host);
+  const listen = async (host: string, target = servers) => {
+    binding.add(host);
+    try {
       const server = http.createServer({ requestTimeout: UPLOAD_TIMEOUT_MS }, handlers.onRequest);
       server.on("upgrade", handlers.onUpgrade);
-      server.once("error", (err) => { binding.delete(host); reject(err); });
-      server.listen(port, host, () => {
-        server.removeAllListeners("error");
-        server.on("error", (err) => log.warn(`listener ${host}: ${err.message}`));
-        binding.delete(host);
-        if (stopping) { server.close(() => reject(new Error("Bridge is stopping"))); return; }
-        port = (server.address() as AddressInfo).port;
-        target.set(host, server);
-        log.info(`listening on ${host}:${port}`);
-        resolve();
-      });
-    });
+      const bound = await listenHttp(server, host, port);
+      server.on("error", (err) => log.warn(`listener ${host}: ${err.message}`));
+      if (stopping) {
+        await new Promise<void>(resolve => server.close(() => resolve()));
+        throw new Error("Bridge is stopping");
+      }
+      port = bound;
+      target.set(host, server);
+      log.info(`listening on ${host}:${port}`);
+    } finally { binding.delete(host); }
+  };
 
   const wanted = (): string[] => {
     if (opts.hosts) return opts.hosts;

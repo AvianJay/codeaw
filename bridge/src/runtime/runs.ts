@@ -1,6 +1,7 @@
-import { RuntimeDenied, reserve, budgetView, startAttempt, charge, recordTools, report, type Policy, type providerFailure } from "./budget.js";
+import { RuntimeDenied, reserve, changeEffort, hasSlot, budgetView, startAttempt, charge, recordTools, report, type Policy, type providerFailure } from "./budget.js";
 import { Controls, reconcileLost } from "./controls.js";
-import { Delegations, audit, type Delegation } from "./delegation.js";
+import { Delegations, PEER_SLOT, audit, type Delegation } from "./delegation.js";
+import { Deliveries, type HoldReason, type LimitedStop, type StopPlan, type StopResult } from "./deliveries.js";
 import { logger } from "../util/log.js";
 import type { SessionMeta } from "../session/types.js";
 import { migrate, openDatabase, transaction, type Database } from "./sqlite.js";
@@ -10,7 +11,7 @@ const PEER_CHILD_PAGE_SIZE = 64;
 export interface PeerChildCursor { after: number; through: number }
 type Kind = "interactive" | "scheduled" | "background" | "delegated" | "observed";
 type State = "queued" | "running" | "waiting" | "paused" | "cancelling" | "completed" | "failed" | "cancelled" | "interrupted";
-type Reason = ReturnType<typeof providerFailure> | "budget" | "timeout" | "approval" | "input" | "quota" | "blocked" | "superseded" | "shutdown" | "restart" | "disconnected";
+type Reason = ReturnType<typeof providerFailure> | LimitedStop | "budget" | "approval" | "input" | "quota" | "blocked" | "superseded" | "shutdown" | "restart" | "disconnected" | "incomplete";
 type Session = Pick<SessionMeta, "id" | "agentId" | "backendId">;
 interface Links {
   parentRunId?: string;
@@ -38,6 +39,8 @@ export interface Run extends Links {
   attempt: number;
   state: State;
   reason?: Reason;
+  /** Terminal transcript reason, committed with the run before publishing the end event. */
+  stopReason?: string;
   revision: number;
   delivery?: "silent";
   createdAt: number;
@@ -80,6 +83,8 @@ export class RunLedger {
   readonly controls = new Controls(fn => this.access(db => transaction(db, () => fn(db))));
   readonly delegations = new Delegations(fn => this.access(db => transaction(db, () => fn(db))));
 
+  readonly deliveries = new Deliveries(fn => this.access(db => transaction(db, () => fn(db))));
+
   constructor(dataDir: string, private readonly policy: Policy = {}) {
     try {
       const db = this.db = openDatabase(dataDir);
@@ -108,7 +113,9 @@ export class RunLedger {
   private interrupt(reason: "restart" | "shutdown"): void {
     this.access(db => transaction(db, () => {
       reconcileLost(db);
-      const active = db.prepare("SELECT snapshot FROM runs WHERE state IN ('queued','running','waiting','cancelling')").all();
+      // A message that had not started keeps waiting; nothing of it ran.
+      const active = db.prepare(`SELECT snapshot FROM runs WHERE state IN ('queued','running','waiting','cancelling')
+        AND NOT (state='queued' AND id IN (SELECT run FROM deliveries))`).all();
       for (const row of active) {
         const run: Run = JSON.parse(String(row.snapshot));
         this.change(db, run, "interrupted", reason);
@@ -154,7 +161,7 @@ export class RunLedger {
   }
 
   create(session: Session, promptId: string, kind: Kind, links: Links = {}, high?: boolean, source?: string,
-    peer?: { bridgeId: string; key: string }): string | undefined {
+    peer?: { bridgeId: string; key: string }, delivery?: { hash: string; payload: object; held?: HoldReason }): string | undefined {
     return this.access(db => transaction(db, () => {
       const existing = this.input(db, session.id, promptId);
       if (existing) return existing.runId;
@@ -167,12 +174,14 @@ export class RunLedger {
       const runId = crypto.randomUUID(), now = Date.now();
       const run: Run = {
         ...links, schemaVersion: 1, ownerRuntimeId: this.owner, runId,
-        rootRunId: parent?.rootRunId ?? (links.peerSourceSessionId ? links.parentRunId : undefined) ?? runId,
+        rootRunId: parent?.rootRunId ?? (links.peerSourceSessionId && !links.originRunId ? links.parentRunId : undefined) ?? runId,
         sessionId: session.id, agentId: session.agentId, backendId: session.backendId, promptId, kind,
         attempt: 0, revision: 0, state: "queued", createdAt: now, updatedAt: now,
       };
       this.write(db, run, "run.created", promptId);
-      reserve(db, run, parent, this.policy, high, source);
+      reserve(db, run, parent, this.policy, high, source, !!delivery);
+      if (delivery) db.prepare("INSERT INTO deliveries(run,session,source,hash,payload,held) VALUES (?,?,?,?,?,?)")
+        .run(runId, session.id, source ?? "", delivery.hash, JSON.stringify(delivery.payload), delivery.held ?? "");
       if (peer) {
         // The admission receipt and the run commit together. A crash before the
         // transcript cursor is written must never lose proof of execution.
@@ -201,15 +210,39 @@ export class RunLedger {
     if (!transitions[state].length || state === "paused") reconcileLost(db, run.runId);
     if (!transitions[state].length) run.endedAt = now;
     if (silent) run.delivery = "silent";
+    if (previous === "queued") db.prepare("UPDATE deliveries SET payload='',held='' WHERE run=?").run(run.runId);
     this.write(db, run, state === "running" ? previous === "queued" ? "run.started" : "run.resumed" : `run.${state}`, retry);
   }
 
-  transition(id: string | undefined, state: Exclude<State, "queued">, reason?: Reason, silent?: boolean): void {
+  private stopInTransaction(db: Database, session: string, plan: StopPlan) {
+    return this.deliveries.stopInTransaction(db, session, plan, run =>
+      this.change(db, run, "cancelled", plan.scope && run.state === "paused" ? "delegator" : undefined));
+  }
+
+  /** An idle or observed chat has no managed root to cancel. */
+  stop(session: string) {
+    return this.access(db => transaction(db, () => this.stopInTransaction(db, session, {})));
+  }
+
+  /** Whether a waiting message may start now as far as worker slots go. */
+  hasSlot(id: string, high: boolean): boolean {
+    return this.access(db => { const run = this.read(db, id); return !run || hasSlot(db, run, this.policy, high); }) ?? true;
+  }
+
+  /** The chat's reasoning effort may have changed since its work was admitted. */
+  effort(id: string, high: boolean): void {
+    this.access(db => transaction(db, () => { const run = this.read(db, id); if (run) changeEffort(db, run, this.policy, high); }));
+  }
+
+  transition(id: string | undefined, state: Exclude<State, "queued">, reason?: Reason, silent?: boolean, stopReason?: string): void {
     if (!id) return;
     this.access(db => transaction(db, () => {
       const run = this.read(db, id);
       if (state === "running" && run?.state !== "waiting") return;
-      if (run) this.change(db, run, state, reason, silent);
+      if (run) {
+        if (stopReason && !transitions[state].length) run.stopReason = stopReason;
+        this.change(db, run, state, reason, silent);
+      }
     }));
   }
 
@@ -246,6 +279,8 @@ export class RunLedger {
       db.prepare("DELETE FROM operations WHERE sessionId=? AND status!='unknown'").run(session);
       const expired = db.prepare("UPDATE delegation_policies SET revoked=1 WHERE source=? AND revoked=0 RETURNING id").all(session);
       for (const p of expired) audit(db, { event: "source-deleted", policyId: String(p.id), sourceSessionId: session });
+      db.prepare("DELETE FROM questions WHERE session=?").run(session);
+      db.prepare("DELETE FROM stops WHERE session=?").run(session);
       db.prepare("DELETE FROM runs WHERE session=?").run(session);
       db.exec("DELETE FROM budgets WHERE id NOT LIKE 'legacy:%' AND NOT EXISTS (SELECT 1 FROM allocations WHERE budget=budgets.id)");
     }));
@@ -316,7 +351,7 @@ export class RunLedger {
 
   /** Charge the initiating root for a child even if contact is lost during admission.
    * Concurrency, time and actual model/tool consumption belong to the executing node. */
-  reservePeerChild(parent: string, id: string, hash: string, fingerprint?: string, policy?: Delegation, generation = "legacy") {
+  reservePeerChild(parent: string, id: string, hash: string, fingerprint?: string, policy?: Delegation, generation = "legacy", behind?: string) {
     return this.access(db => transaction(db, () => {
       const prior = db.prepare("SELECT parent,digest,status,policy,generation FROM peer_children WHERE id=?").get(id);
       if (prior) {
@@ -331,8 +366,12 @@ export class RunLedger {
         throw new RuntimeDenied("Expected an active interactive root");
       }
       if (policy) {
-        const counts = db.prepare(`SELECT COUNT(*) AS used, SUM(status IN ('uncertain','admitted')) AS active
-          FROM peer_children WHERE policy=? AND status!='rejected'`).get(policy.id)!;
+        // All work in one known chat is serialized. Each unconfirmed admission still
+        // occupies a separate slot until its destination is known.
+        const counts = db.prepare(`SELECT COUNT(*) AS used, COUNT(DISTINCT CASE
+          WHEN status IN ('uncertain','admitted') AND (session IS NULL OR session<>?)
+          THEN ${PEER_SLOT} END) AS active
+          FROM peer_children c WHERE policy=? AND status!='rejected'`).get(behind ?? "", policy.id)!;
         if (Number(counts.used) >= policy.maxTasks) throw new RuntimeDenied("Delegation policy task limit reached");
         if (Number(counts.active) >= policy.maxConcurrency) throw new RuntimeDenied("Delegation policy concurrency limit reached");
       }
@@ -387,13 +426,36 @@ export class RunLedger {
   /** Provider events describe work already in progress, not requests to authorize it. */
   reportTool(id: string) { this.access(db => recordTools(db, id, 1)); }
 
-  cancelTree(id: string) {
+  /** Mark all root budgets, queues and forms in one commit. The selector reads
+   * in-memory ownership only. No transcript, network or provider effects here. */
+  cancelTree(id: string, options?: { successor?: string; select(run: Run): StopPlan | undefined }) {
     return this.access(db => transaction(db, () => {
-      const run = this.read(db, id);
-      if (!run) return [];
-      if (run.kind !== "delegated") db.prepare("UPDATE budgets SET cancelled=1 WHERE id=?").run(id);
-      const children = db.prepare("SELECT snapshot FROM runs JOIN allocations ON allocations.run=runs.id WHERE parent=?").all(id);
-      return [run, ...children.map((r): Run => JSON.parse(String(r.snapshot)))];
+      const tree = new Map<string, Run & { stopped?: StopResult; scope?: StopPlan["scope"] }>();
+      for (const root of options?.successor ? [id, options.successor] : [id]) {
+        const run = this.read(db, root);
+        if (!run) continue;
+        if (run.kind !== "delegated") db.prepare("UPDATE budgets SET cancelled=1 WHERE id=?").run(root);
+        tree.set(root, run);
+        const children = db.prepare("SELECT snapshot FROM runs JOIN allocations ON allocations.run=runs.id WHERE parent=?").all(root);
+        for (const row of children) {
+          const child: Run = JSON.parse(String(row.snapshot));
+          tree.set(child.runId, child);
+        }
+      }
+      if (options) {
+        for (const run of tree.values()) {
+          const plan = options.select(run);
+          if (!plan) continue;
+          run.scope = plan.scope;
+          run.stopped = this.stopInTransaction(db, run.sessionId, plan);
+        }
+        // A queued child can be on a chat with no active child turn of this tree.
+        for (const run of tree.values()) if (run.state === "queued" || run.state === "paused") {
+          const pending = this.read(db, run.runId);
+          if (pending?.state === run.state) this.change(db, pending, "cancelled");
+        }
+      }
+      return [...tree.values()];
     }));
   }
 

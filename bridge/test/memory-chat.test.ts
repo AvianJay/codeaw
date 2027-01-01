@@ -76,6 +76,27 @@ it("adds nothing to commands, nothing when turned off, and only what the user pi
   expect(c.text(id)).toMatch(/Memory is turned off|not found|Unknown tool/i);
 });
 
+it("keeps an explicitly queued device prompt's memory attachment in FIFO order", async () => {
+  const { tb, repo, c } = await setup();
+  const m = tb.bridge.memory!;
+  m.configure({ ...m.settings, recall: { ...m.settings.recall, mode: "off" } });
+  const { saved } = await m.write({ kind: "user", id: "x" }, { scope: "shared", title: "Deployment", body: "Use the Tuesday deployment window" });
+  const id = await chat(c, repo);
+  const active = say(c, id, "slow 30");
+  await c.waitFor(() => c.text(id).includes("0 "));
+  const first = say(c, id, "echo FIRST", { delivery: "queue", memoryRefs: [saved!.id] });
+  await c.waitFor(() => c.events(id, "state").at(-1)?.event.queued === 1);
+  const second = say(c, id, "echo SECOND", { delivery: "queue" });
+  await Promise.all([active, first, second]);
+  const history = sent(id);
+  expect(history).toHaveLength(3);
+  expect(history[1]).toMatch(/^echo FIRST/);
+  expect(history[1]).toContain("Use the Tuesday deployment window");
+  expect(history[2]).toBe("echo SECOND");
+  await c.waitFor(() => cards(c, id, "memory_use").length === 1);
+  expect(cards(c, id, "memory_use")[0].items).toEqual([expect.objectContaining({ ref: saved!.id, how: "picked" })]);
+});
+
 it("does not hold up a message when recall is slow, and survives its failure", async () => {
   const { tb, repo, c } = await setup();
   const id = await chat(c, repo);

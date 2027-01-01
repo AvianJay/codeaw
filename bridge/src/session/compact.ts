@@ -58,7 +58,7 @@ export function compactGroups(entries: LogEntry[]): CompactGroup[] {
     if (sample) sample.throughSeq = e.seq;
     if (e.kind === "event") {
       if (e.event.type === "state") {
-        const active = e.event.state !== "idle";
+        const active = e.event.state !== "idle" && !e.event.completedTurn;
         const start = active && (!inTurn || (e.event.turnStartedAt !== undefined && e.event.turnStartedAt !== turnStartedAt));
         const end = !active && (e.event.stopReason || e.event.completedTurn);
         inTurn = active;

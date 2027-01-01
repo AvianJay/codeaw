@@ -58,7 +58,20 @@ network: the existing per-chat MCP token stays on the originating machine.
 5. With the exact `activePromptId` as `promptId`, use `steer_conversation`
    (`message`, only if `canSteer`) or `cancel_conversation`. Both take the
    qualified `sessionId` and a fresh `mutationId`. These operations cannot
-   target a different source's turn or a device-authored replacement.
+   target a different source's turn, a device-authored replacement or a
+   turn started by a user's answer. Cancelling a delegated turn drops the
+   sender's queued messages but holds other senders' work and user answers.
+6. To line up the next step while the target works, use `steer_conversation`
+   with `delivery: "after_turn"`. The **executor** queues it, so it runs even
+   if this Bridge goes offline. Withdraw it with `cancel_conversation` and the
+   queued message's `promptId`. Under a policy this needs the
+   `continue_conversation` operation and `user` permission, and counts as a task.
+
+`follow_conversation` returns whole messages (see
+[the protocol](protocol.md#reading-a-conversation)). An executor advertising
+neither `conversationQueue` nor `conversationMessages` is older: queueing is
+refused with an explanation, and reading falls back to `chunks` with a `note`.
+Initiators that do not ask for a format keep receiving `chunks`.
 
 ## Authorizing repeated work
 
@@ -153,8 +166,10 @@ configuration, workspace checks, or the executor's own worker limits.
   request is ambiguous, leave it to the user on the executing Bridge.
 - There is one delegation hop. Workers cannot redelegate. Each remote send
   records a child on the interactive root on the initiating Bridge (and counts
-  against any delegation policy's `maxTasks` and `maxConcurrency`), including
-  uncertain deliveries. The executor applies its own limits on concurrent
+  against any delegation policy's `maxTasks`), including uncertain deliveries.
+  `maxConcurrency` counts distinct active destination chats, since a chat runs
+  one turn at a time. Each unresolved admission with no known destination
+  reserves a separate slot. The executor applies its own limits on concurrent
   workers, high-effort workers, time and model calls. Tool calls are counted
   but uncapped. These limits apply per Bridge, not across the network. The
   caller's `_codeaw/runs/get` records `peerChildren` references. The executor's

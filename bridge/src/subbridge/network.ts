@@ -98,7 +98,7 @@ export class Subbridges extends Identity {
       versions: [1], version: VERSION, agents: agents.map(({ id, name }) => ({ id, name })), activeSessions,
       cpuPercent: this.usage, ramTotalBytes: os.totalmem(), ramUsedBytes: os.totalmem() - os.freemem(),
       capabilities: ["acp", ...(termux ? [] : ["terminal"]), "files", "git", ...(devices ? ["devices"] : []),
-        ...(delegate && peer.scopes.includes("delegate") ? ["delegate", "delegatePolicy"] : []),
+        ...(delegate && peer.scopes.includes("delegate") ? ["delegate", "delegatePolicy", "conversationQueue", "conversationMessages"] : []),
         ...(terminalGrantId ? ["agentTerminal"] : []), ...(this.runtime.memory?.serves(peer.bridgeId) ? ["memory"] : [])],
       terminalGrantId,
       members: devices ? this.store.list().filter(d => !d.issuer).map(d => d.id) : undefined,

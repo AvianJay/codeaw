@@ -87,6 +87,40 @@ void main() {
     expect(groups.first.sessions.map((s) => s.title), ['noon', 'morning']);
   });
 
+  for (final sidebar in [false, true]) {
+    testWidgets('idle questions appear on the real ${sidebar ? 'sidebar' : 'session list'} tile without making it busy', (tester) async {
+      tester.view.physicalSize = Size(sidebar ? 320 : 390, 844);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final client = _Client([
+        {
+          'sessionId': 'claude:q', 'cwd': '/p', 'title': '已完成的對話', 'updatedAt': DateTime.now().toUtc().toIso8601String(),
+          '_meta': {'codeaw': {'state': 'idle', 'questions': 2}},
+        },
+      ]);
+      final cache = HistoryCache(client.host, storage: _Storage());
+      final app = AppState(HostStore(), openSession: (_) {})
+        ..client = client
+        ..host = client.host
+        ..hub = SessionHub(client, cache: cache)
+        ..sessions = SessionsModel(client, cache: cache);
+      addTearDown(app.dispose);
+      await app.sessions!.refresh();
+      await tester.pumpWidget(AppScope(state: app, child: MaterialApp(home: SessionsPage(sidebar: sidebar))));
+      await tester.pump();
+      expect(find.text('已完成的對話'), findsOneWidget);
+      expect(find.text('待回答 ×2'), findsOneWidget);
+      expect(find.text('進行中'), findsNothing);
+      expect(tester.takeException(), isNull);
+      client.events.add({'sessionId': 'claude:q', 'state': 'idle', 'questions': 0});
+      await tester.pump();
+      expect(find.text('待回答 ×2'), findsNothing);
+      expect(find.text('已完成的對話'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+      await app.sessions!.persist();
+    });
+  }
+
   testWidgets('session list shows a heading per day instead of one recent list', (tester) async {
     tester.view.physicalSize = const Size(390, 844);
     tester.view.devicePixelRatio = 1;

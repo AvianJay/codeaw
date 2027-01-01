@@ -3,6 +3,7 @@ import type { AutoAcceptMode } from "./auto-accept.js";
 import type { GenerationCheckpoint } from "./generation.js";
 
 export type TurnState = "idle" | "running" | "requires_action";
+export type PromptReceipt = "received" | "read" | "failed" | "unknown";
 
 export interface CompletedTurn {
   promptId: string;
@@ -41,11 +42,11 @@ export type CodeawEvent =
   | { type: "permission_request"; requestId: string; toolCall: acp.ToolCallUpdate; options: acp.PermissionOption[] }
   | { type: "permission_resolved"; requestId: string; outcome: acp.RequestPermissionOutcome; optionName?: string; by?: string }
   | { type: "elicitation_request"; requestId: string; request: acp.CreateElicitationRequest }
-  | { type: "elicitation_resolved"; requestId: string; action: string; by?: string }
+  | { type: "elicitation_resolved"; requestId: string; action: string; by?: string; answer?: string | string[]; expired?: boolean }
   | { type: "dequeued"; promptId: string; cancelled?: boolean; removed?: boolean }
   /** A companion check-in ended with nothing to say: clients hide its wake-up message. */
   | { type: "wakeup_silent"; promptId: string }
-  | { type: "prompt_receipt"; promptId: string; status: "received" | "read" | "failed" }
+  | { type: "prompt_receipt"; promptId: string; status: PromptReceipt }
   | { type: "error"; message: string; code?: number };
 
 export interface UpdateEntry {
@@ -66,6 +67,12 @@ export type LogEntry = UpdateEntry | EventEntry;
 
 /** Persisted per-session metadata (`meta.json`). */
 export interface SessionMeta {
+  /** Another app wrote to the chat and that was not read yet; `updatedAt` no longer tells. */
+  unread?: boolean;
+  /** Last native position known to the backend, independent of bookkeeping writes. */
+  nativeThrough?: string;
+  /** Native position when the queue started waiting. Null means no transcript existed yet. */
+  queuedNative?: { at: string; settled: boolean } | null;
   id: string;
   agentId: string;
   backendId: string;

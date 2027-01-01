@@ -78,6 +78,7 @@ class SessionsModel extends ChangeNotifier {
                       'state': s.state,
                       'pending': s.pending,
                       'queued': s.queued,
+                      'questions': s.questions,
                       'known': s.known,
                       'projectless': s.projectless,
                       if (s.desktopSync) 'connection': 'desktop',
@@ -214,6 +215,7 @@ class SessionsModel extends ChangeNotifier {
     s.state = a['state'] as String? ?? s.state;
     s.pending = (a['pending'] as num?)?.toInt() ?? s.pending;
     s.queued = (a['queued'] as num?)?.toInt() ?? s.queued;
+    s.questions = (a['questions'] as num?)?.toInt() ?? s.questions;
     if (a['title'] is String) s.title = a['title'] as String;
     final updated = DateTime.tryParse(a['updatedAt'] as String? ?? '');
     if (updated != null) s.updatedAt = updated;

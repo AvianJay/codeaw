@@ -369,6 +369,10 @@ it("answers permission requests for its own tools without asking the user", asyn
 
   // As Claude Code, Kimi and DeepSeek Harness report their MCP calls.
   expect(isOwnToolCall({ title: "mcp__codeaw__notify" })).toBe(true);
+  for (const tool of ["ask_user", "user_questions", "memory_search", "memory_read", "memory_write", "memory_handoff", "memory_sources"]) {
+    expect(isOwnToolCall({ title: `mcp__codeaw__${tool}` }), tool).toBe(true);
+  }
+  expect(isOwnToolCall({ title: "mcp__codeaw__steer_conversation" })).toBe(false);
   expect(isOwnToolCall({ title: "Notify", _meta: { claudeCode: { toolName: "mcp__codeaw__show_files" } } })).toBe(true);
   // As codex-acp reports them: an `execute` call with the server and tool in its input.
   const codex = { title: "mcp.codeaw.suggest_replies", kind: "execute", rawInput: { server: "codeaw", tool: "suggest_replies", arguments: {} } };
@@ -582,7 +586,7 @@ it("creates, follows and continues another ACP agent without crossing working di
   };
   const tools = (await rpc(s.sessionId, "tools/list")).result.tools;
   expect(tools.map((t: any) => t.name)).toEqual(c.init._meta.codeaw.agentTools);
-  expect(tools.some((t: any) => t.name === "cancel_conversation" || t.inputSchema.properties?.bridgeId)).toBe(false);
+  expect(tools.some((t: any) => t.inputSchema.properties?.bridgeId)).toBe(false);
   expect(tb.bridge.manager.mcp!.instructions).not.toContain("mutationId");
   expect((await invoke("create_conversation", { bridgeId: `b_${"1".repeat(32)}`, mutationId: randomUUID(), agentId: "reviewer" }))
     .result.isError).toBe(true);
@@ -603,7 +607,7 @@ it("creates, follows and continues another ACP agent without crossing working di
   expect((await success("list_conversations", {})).conversations).toEqual([{ sessionId, agentId: "reviewer", state: "idle" }]);
   await c.waitFor(() => c.events(s.sessionId, "card").length === 1);
   expect(c.events(s.sessionId, "card")[0].event.card).toEqual({ kind: "conversation", sessionId, title: "reviewer" });
-  expect((await success("follow_conversation", { sessionId })).chunks).toEqual([]);
+  expect((await success("follow_conversation", { sessionId })).messages).toEqual([]);
 
   // The target keeps running independently; its approval is not auto-granted.
   const started = await success("continue_conversation", { sessionId, message: "perm" });
@@ -615,7 +619,7 @@ it("creates, follows and continues another ACP agent without crossing working di
   await c.waitFor(() => c.events(sessionId, "state").some((e) => e.event.stopReason === "end_turn"));
   expect(c.received.some(r => r.method === "session/request_permission" && r.params.sessionId === sessionId)).toBe(true);
   expect(c.updates(sessionId).find(({ update }) => update.sessionUpdate === "user_message_chunk").update._meta.codeaw.sourceSessionId).toBe(s.sessionId);
-  const result = await success("follow_conversation", { sessionId, cursor: started.cursor });
+  const result = await success("follow_conversation", { sessionId, cursor: started.cursor, format: "chunks" });
   expect(result).toMatchObject({ state: "idle", stopReason: "end_turn", hasMore: false, chunks: [{ role: "assistant", promptId: started.promptId, text: "rejected" }] });
   expect((await success("follow_conversation", { sessionId, cursor: result.nextCursor })).chunks).toEqual([]);
   expect((await invoke("follow_conversation", { sessionId, cursor: "dead:0:0" })).result.isError).toBe(true);
@@ -639,7 +643,7 @@ it("inserts one message into the original delegated run, without waiting for com
   const started = JSON.parse((await callTool(source, "continue_conversation", { sessionId, message: "slow 40" })).result.content[0].text);
   await c.waitFor(() => c.text(sessionId).length > 0);
   const follow = async (id: string, cursor?: string) =>
-    JSON.parse((await callTool(id, "follow_conversation", { sessionId, cursor })).result.content[0].text);
+    JSON.parse((await callTool(id, "follow_conversation", { sessionId, cursor, format: "chunks" })).result.content[0].text);
   expect(await follow(source)).toMatchObject({ activePromptId: started.promptId, canSteer: true });
   expect((await follow(stranger)).canSteer).toBe(false);
   expect((await steer(stranger)).isError).toBe(true);

@@ -10,6 +10,7 @@ import { portraitPng, PortraitJobs } from "../src/companion/portraits.js";
 import { ArtInbox, creativeTools } from "../src/companion/skills.js";
 import { toolRegistry } from "../src/companion/registry.js";
 import { promptText, startTestBridge, TestClient, type TestBridge } from "./helpers.js";
+import { withoutHints } from "../src/companion/backend.js";
 
 const baseUrl = "https://studio.example.test/tenant/v1";
 const apiKey = "saved-private-key";
@@ -335,6 +336,13 @@ describe("instruction-only companion skills", () => {
 });
 
 describe("creative tools on small context windows", () => {
+  it("drops hints on arguments, not the arguments", () => {
+    expect(withoutHints({ type: "object", required: ["description"], properties: {
+      description: { type: "string", maxLength: 9, description: "hint" }, list: { type: "array", items: { type: "object", description: "hint", properties: {} } },
+    } })).toEqual({ type: "object", required: ["description"], properties: {
+      description: { type: "string", maxLength: 9 }, list: { type: "array", items: { type: "object", properties: {} } },
+    } });
+  });
   it("can still run a recipe and make a proposal in the minimum-size home chat", async () => {
     const turns: any[] = [];
     const { c, sessionId } = await setup(async (url, init) => {

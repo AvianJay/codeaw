@@ -59,6 +59,33 @@ afterEach(async () => {
 });
 
 describe("runtime storage", () => {
+  it("counts distinct remote chats toward concurrency, unknown requests separately, and every task toward the total", () => {
+    const ledger = open(home()), id = ledger.create(session, "root", "interactive")!;
+    ledger.start(id, "root");
+    const policy = {
+      id: randomUUID(), bridgeId: `b_${"f".repeat(32)}`, sourceSessionId: session.id, createdAt: Date.now(), scope: "persistent" as const,
+      agents: ["fake"], workspaces: ["@projectless"], models: ["@default"], reasoning: ["@default"],
+      operations: ["continue_conversation" as const], permissions: ["user" as const], maxTasks: 5, maxConcurrency: 2, maxMinutes: 1,
+    };
+    ledger.delegations.grant(policy, "generation", "device");
+    const reserve = (key: string, behind?: string) => ledger.reservePeerChild(id, key, key, key, policy, "generation", behind);
+    reserve("one");
+    ledger.acceptPeerChild("one", "run1", "peer/A");
+    reserve("two", "peer/A");
+    ledger.acceptPeerChild("two", "run2", "peer/A");
+    expect(ledger.delegations.history()?.policies[0]).toMatchObject({ active: 1, used: 2 });
+    expect(reserve("three")).toBe(id);
+    expect(ledger.delegations.history()?.policies[0]).toMatchObject({ active: 2, used: 3 });
+    expect(() => reserve("four")).toThrow("concurrency");
+    ledger.acceptPeerChild("three", "run3", "peer/B");
+    expect(() => reserve("four")).toThrow("concurrency");
+    expect(reserve("four", "peer/A")).toBe(id);
+    expect(() => reserve("five", "peer/B")).toThrow("concurrency");
+    ledger.acceptPeerChild("four", "run4", "peer/A");
+    expect(reserve("five", "peer/B")).toBe(id);
+    expect(() => reserve("six", "peer/A")).toThrow("task limit");
+  });
+
   it("persists scoped policy authority, revocation and negative receipts, not original payloads", () => {
     const dir = home(), ledger = open(dir);
     const bridgeId = `b_${"f".repeat(32)}`, id = randomUUID();
@@ -295,6 +322,19 @@ describe("bridge run recording", () => {
     expect(runs).toMatchObject([{ runId: paused.runId, state: "completed", attempt: 2 }]);
     expect(runs[0].turnId).not.toBe(paused.turnId);
     expect(manager.runDetails({ ...paused }).budget).toMatchObject({ models: 2 });
+  });
+
+  it.each(["session", "legacy-marker"])("never resumes a quota pause across a user stop: %s", async kind => {
+    const { client, sessionId, manager } = await connect({ agentId: "claude-acp" });
+    await expect(client.request("session/prompt", promptText(sessionId, "quota-failure"))).rejects.toThrow();
+    const [paused] = manager.listRuns({ sessionId }).runs;
+    expect(paused.state).toBe("paused");
+    if (kind === "session") await manager.cancel({} as any, { sessionId });
+    else (manager as any).runs.stop(sessionId); // Before the pause was covered by the same transaction.
+    await manager.continueQuotaBlocked("claude");
+    expect(manager.listRuns({ sessionId }).runs).toMatchObject([{ runId: paused.runId, state: "cancelled", attempt: 1 }]);
+    expect((manager as any).store.readMeta(sessionId).quotaBlocked).toBeUndefined();
+    expect(client.text(sessionId, "user_message_chunk")).not.toContain("繼續");
   });
 
   it("does not spend a fresh allowance when a background quota attempt already consumed the limit", async () => {
@@ -671,7 +711,7 @@ describe("durable decisions and budgets", () => {
     const child = results[0];
     await expect(manager.mcpContinueConversation(child.sessionId, targets[4], "echo no")).rejects.toThrow(/delegated/);
     for (const started of results) {
-      expect(await manager.mcpFollowConversation(sessionId, started.sessionId, started.cursor, 3000)).toMatchObject({ state: "idle" });
+      expect(await manager.mcpFollowConversation(sessionId, started.sessionId, { cursor: started.cursor, waitMs: 3000 })).toMatchObject({ state: "idle" });
     }
     await client.waitFor(() => client.received.some(r => r.method === "_codeaw/runs/child" && r.params.runId === child.runId));
     await manager.mcpContinueConversation(sessionId, targets[4], "echo ok");

@@ -131,10 +131,12 @@ class StateBadge extends StatelessWidget {
     required this.state,
     this.pending = 0,
     this.queued = 0,
+    this.questions = 0,
   });
   final String state;
   final int pending;
   final int queued;
+  final int questions;
 
   @override
   Widget build(BuildContext context) {
@@ -144,7 +146,8 @@ class StateBadge extends StatelessWidget {
         scheme.warning,
         '待批准${pending > 1 ? ' ×$pending' : ''}',
       ),
-      'running' => (scheme.primary, queued > 0 ? '執行中 · 排隊 $queued' : '執行中'),
+      'running' => (scheme.primary, ['執行中', if (queued > 0) '排隊 $queued', if (questions > 0) '待回答 $questions'].join(' · ')),
+      _ when questions > 0 => (scheme.tertiary, '待回答${questions > 1 ? ' ×$questions' : ''}'),
       _ => (scheme.outline, ''),
     };
     if (label.isEmpty) return const SizedBox.shrink();

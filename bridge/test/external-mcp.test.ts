@@ -155,6 +155,17 @@ it("negotiates with the user-facing CLI over stdio", async () => {
   } finally { await client.close(); }
 });
 
+it("cancel_session fences delayed agent work even just after an empty queue becomes idle", async () => {
+  await start({ mcpHttp: true, mcp: { conversations: true } });
+  const create = () => value("create_session", { agentId: "fake", cwd: tb.home });
+  const { sessionId } = await create(), source = await create();
+  const promptId = randomUUID();
+  expect(await value("send_message", { sessionId, promptId, message: "echo DONE", waitMs: 3000 })).toMatchObject({ status: "completed" });
+  expect(await value("cancel_session", { sessionId })).toEqual({ cancelled: true });
+  await expect(tb.bridge.manager.mcpQueueMessage(source.sessionId, sessionId, "echo NEVER", { promptId })).rejects.toThrow("stopped");
+  expect(tb.bridge.manager.listRuns({ sessionId }).runs).toHaveLength(1);
+});
+
 it("starts one turn, follows cursor pages, edits settings, closes, and deletes an idle chat", async () => {
   await start();
   const { sessionId } = await value("create_session", { agentId: "fake", cwd: tb.home });

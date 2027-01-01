@@ -73,8 +73,16 @@ class MessageItem extends TimelineItem {
   /// `started` / `cancelled` once a queued prompt left the queue.
   String? dequeued;
 
+  /// Why the bridge does not start this queued prompt by itself: the turn it waited for
+  /// `failed`, or the bridge was `restart`ed.
+  String? held;
+
+  /// This carries the user's answer to a background question: `{questionId, question, action, answer?}`.
+  Map<String, dynamic>? answer;
+  String get answerText => switch (answer?['answer']) { List l => l.join('、'), final Object v => '$v', _ => '' };
+
   /// A sent prompt whose turn has started; the bridge confirms it can branch there.
-  bool get canEdit => role == MessageRole.user && !removed && !steered && !optimistic &&
+  bool get canEdit => role == MessageRole.user && answer == null && !removed && !steered && !optimistic &&
       dequeued != 'cancelled' && (promptId == null || !queued || dequeued == 'started' || receipt == 'read');
 
   String get text => parts.where((p) => p['type'] == 'text').map((p) => p['text'] as String? ?? '').join();
@@ -235,7 +243,14 @@ class ElicitationItem extends TimelineItem {
   Map<String, dynamic>? request;
   String? action;
   String? by;
+
+  /// What the user answered a background question with.
+  Object? answer;
+  bool expired = false;
   bool get resolved => action != null;
+
+  /// The agent works on while this is open; see `ask_user` with `allowBackground`.
+  bool get background => ((request?['_meta'] as Map?)?['codeaw'] as Map?)?['background'] == true;
 }
 
 class NoticeItem extends TimelineItem {
@@ -835,6 +850,8 @@ class Timeline extends ChangeNotifier {
                 'optimistic': m.optimistic,
                 'removed': m.removed,
                 'dequeued': m.dequeued,
+                'held': ?m.held,
+                'answer': ?m.answer,
               },
               ToolItem t => {
                 'type': 'tool',
@@ -873,6 +890,8 @@ class Timeline extends ChangeNotifier {
                 'request': e.request,
                 'action': e.action,
                 'by': e.by,
+                'answer': ?e.answer,
+                if (e.expired) 'expired': true,
               },
               NoticeItem n => {
                 'type': 'notice',
@@ -959,7 +978,9 @@ class Timeline extends ChangeNotifier {
                 ..receipt = j['receipt'] as String?
                 ..optimistic = j['optimistic'] == true
                 ..removed = j['removed'] == true
-                ..dequeued = j['dequeued'] as String?;
+                ..dequeued = j['dequeued'] as String?
+                ..held = j['held'] as String?
+                ..answer = map(j['answer']);
         case 'tool':
           final kind = j['kind'] as String?;
           final rawTitle = j['title'] as String?;
@@ -993,7 +1014,9 @@ class Timeline extends ChangeNotifier {
           item = ElicitationItem(key, j['id'] as String)
             ..request = map(j['request'])
             ..action = j['action'] as String?
-            ..by = j['by'] as String?;
+            ..by = j['by'] as String?
+            ..answer = j['answer']
+            ..expired = j['expired'] == true;
         case 'notice':
           item = NoticeItem(
             key,
@@ -1117,6 +1140,7 @@ class Timeline extends ChangeNotifier {
       if (existing is MessageItem && item is MessageItem) {
         item.removed = item.removed || existing.removed;
         item.dequeued = existing.dequeued ?? item.dequeued;
+        item.held = existing.held;
         if (existing.receipt == 'read' || item.receipt != 'read') item.receipt = existing.receipt ?? item.receipt;
       } else if (existing is PermissionItem && item is PermissionItem) {
         item.toolCall ??= existing.toolCall;
@@ -1132,7 +1156,9 @@ class Timeline extends ChangeNotifier {
         if (existing.resolved) {
           item
             ..action = existing.action
-            ..by = existing.by;
+            ..by = existing.by
+            ..answer = existing.answer
+            ..expired = existing.expired;
         }
       }
       if (existing != null) replaced[existing] = item;
@@ -1269,6 +1295,12 @@ class Timeline extends ChangeNotifier {
           item.wakeup ??= (codeaw['wakeup'] as Map?)?.cast<String, dynamic>();
           if (codeaw['autoContinue'] == true) item.autoContinue = true;
           if (codeaw['queued'] is bool) item.queued = codeaw['queued'] as bool;
+          if (codeaw.containsKey('held')) {
+            item.held = codeaw['held'] as String?;
+            // It still waits, whatever a bridge that stopped in between had written.
+            if (item.held != null) item.dequeued = null;
+          }
+          item.answer ??= (codeaw['answer'] as Map?)?.cast<String, dynamic>();
           if (codeaw['steered'] is bool) item.steered = codeaw['steered'] as bool;
           if (codeaw['receipt'] == 'read') item.receipt = 'read';
           if (codeaw['replace'] == true && codeaw['partIndex'] == 0) item.parts.clear();
@@ -1444,6 +1476,8 @@ class Timeline extends ChangeNotifier {
         final item = _upsert('elicit:$id', () => ElicitationItem('elicit:$id', id));
         item.action = '${e['action'] ?? 'cancel'}';
         item.by = e['by'] as String?;
+        item.answer = e['answer'];
+        item.expired = e['expired'] == true;
         _touch(item);
       case 'error':
         _add(ErrorItem('error:$anonScope${_anon++}', '${e['message'] ?? 'Error'}'));

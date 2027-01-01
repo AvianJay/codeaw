@@ -77,6 +77,17 @@ function textOf(blocks: acp.ContentBlock[]): string {
 }
 
 /** Preserve routes as values, never turn a display label into an API id. */
+/** A JSON schema without the descriptions of its fields; a field that is itself called `description` stays. */
+export function withoutHints(schema: Record<string, unknown>): Record<string, unknown> {
+  const strip = (value: unknown, names: boolean): unknown => {
+    if (Array.isArray(value)) return value.map(v => strip(v, false));
+    if (!value || typeof value !== "object") return value;
+    return Object.fromEntries(Object.entries(value).flatMap(([key, v]) =>
+      !names && key === "description" && typeof v === "string" ? [] : [[key, strip(v, !names && key === "properties")]]));
+  };
+  return strip(schema, false) as Record<string, unknown>;
+}
+
 function modelLabel(id: string): string {
   const leaf = id.split("/").pop() || id;
   if (!/^(claude|gpt|gemini|grok|deepseek)-/i.test(leaf)) return id;
@@ -887,6 +898,9 @@ export class CompanionBackend implements AgentBackend {
           entries = new Map([...entries].filter(([, entry]) =>
             !["native:data_script", "native:python", "native:node", "native:search_web"].includes(entry.descriptor.id)));
           list = list.filter(tool => tool.type !== "function" || entries.has(tool.name));
+          if (tryFitContext(items, instructions, list, window, scale())) return;
+          // Hints on single arguments go before whole abilities do; the descriptions and limits of the tools stay.
+          list = list.map(tool => tool.type === "function" ? { ...tool, parameters: withoutHints(tool.parameters) } : tool);
           if (tryFitContext(items, instructions, list, window, scale())) return;
           entries = new Map([...entries].filter(([, entry]) => !entry.descriptor.capability.startsWith("companion.art.")));
           list = list.filter(tool => tool.type !== "function" || entries.has(tool.name));

@@ -3,6 +3,8 @@ import type { HistoryOptions } from "./history.js";
 
 /** A device leaving a chat only withdraws that device's live request. */
 export class ClientRegistry {
+  constructor(private readonly onDetach?: (s: BridgeSession, c: ClientHandle) => void) {}
+
   readonly attachedTo = new Map<ClientHandle, Set<BridgeSession>>();
   readonly history = new Map<ClientHandle, Map<string, HistoryOptions>>();
   get size() { return this.attachedTo.size; }
@@ -17,6 +19,7 @@ export class ClientRegistry {
   }
 
   detach(c: ClientHandle, s: BridgeSession) {
+    this.onDetach?.(s, c);
     s.subscribers.delete(c);
     this.attachedTo.get(c)?.delete(s);
     this.history.get(c)?.delete(s.id);

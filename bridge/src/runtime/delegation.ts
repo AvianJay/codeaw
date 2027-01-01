@@ -30,8 +30,11 @@ export type Delegation = z.infer<typeof peerPolicy>;
 /** These are delegation constraints, never agent sandbox or tool permission overrides. */
 export function authorizeCommand(policy: Delegation, cmd: PeerCommand) {
   if (policy.expiresAt !== undefined && policy.expiresAt <= Date.now()) throw new RuntimeDenied("Delegation policy expired");
-  if (!policy.operations.includes(cmd.name)) throw new RuntimeDenied("Operation outside delegation policy");
+  // Sending a message ahead starts a turn of its own, which is what continuing a conversation does.
+  const ahead = cmd.name === "steer_conversation" && cmd.delivery === "after_turn";
+  if (!policy.operations.includes(ahead ? "continue_conversation" : cmd.name)) throw new RuntimeDenied("Operation outside delegation policy");
   if (cmd.name === "create_conversation" && !policy.agents.includes(cmd.agentId)) throw new RuntimeDenied("Agent outside delegation policy");
+  if (ahead && !policy.permissions.includes("user")) throw new RuntimeDenied("Permission mode outside delegation policy");
   if (cmd.name === "continue_conversation" && !policy.permissions.includes(cmd.permissions)) {
     throw new RuntimeDenied("Permission mode outside delegation policy");
   }
@@ -79,6 +82,9 @@ export function audit(db: Database, event: DelegationEvent) {
 
 const decode = (row: Record<string, unknown>) => peerPolicy.parse(JSON.parse(String(row.policy)));
 
+/** One concurrent slot per serialized destination; admissions of unknown outcome cannot share a slot. */
+export const PEER_SLOT = "COALESCE('session:' || c.session, 'request:' || c.id)";
+
 /** Stored only on the initiating Bridge under the runtime's exclusive writer.
  * No provider, network or user interactions inside these transactions. */
 export class Delegations {
@@ -88,7 +94,7 @@ export class Delegations {
     return this.atomic(db => ({
       policies: db.prepare(`SELECT p.policy,
         (SELECT COUNT(*) FROM peer_children c WHERE c.policy=p.id AND c.status!='rejected') AS used,
-        (SELECT COUNT(*) FROM peer_children c WHERE c.policy=p.id AND c.status IN ('uncertain','admitted')) AS active
+        (SELECT COUNT(DISTINCT ${PEER_SLOT}) FROM peer_children c WHERE c.policy=p.id AND c.status IN ('uncertain','admitted')) AS active
         FROM delegation_policies p WHERE p.revoked=0 ORDER BY p.rowid DESC`).all()
         .map(row => ({ ...decode(row), active: Number(row.active), used: Number(row.used) })),
       audit: db.prepare("SELECT entry FROM delegation_events ORDER BY rowid DESC LIMIT 200").all()

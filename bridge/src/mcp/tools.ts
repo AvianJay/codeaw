@@ -6,6 +6,8 @@ import { mimeFor } from "../server/ext.js";
 import type { Card, CardFile } from "../session/types.js";
 import type { ConversationPeers, PeerCommand } from "./peers.js";
 import type { AgentTerminalCommand } from "./terminal.js";
+import type { FollowQuery } from "../session/manager.js";
+import type { AskOptions, BackgroundAsk } from "../session/questions.js";
 import { expandHome, normalizeWindowsDrivePath, realPath } from "../util/paths.js";
 
 /** The name agents see; their tool ids become e.g. `mcp__codeaw__show_files`. */
@@ -29,12 +31,16 @@ export interface McpHost {
   mcpCreateConversation(source: string, agentId?: string, cwd?: string): Promise<unknown>;
   mcpContinueConversation(source: string, target: string, message: string, permissions: DelegatedPermissions): Promise<unknown>;
   mcpSteerConversation(source: string, target: string, message: string, promptId?: string): Promise<unknown>;
+  mcpQueueMessage(source: string, target: string, message: string, opts: { promptId?: string; requestId?: string }): Promise<unknown>;
   mcpCancelConversation(source: string, target: string, promptId: string): Promise<unknown>;
   mcpRespondPermission(source: string, target: string, promptId: string, requestId: string, decision: "allow" | "reject"): unknown;
-  mcpAskUser(source: string, question: string, choices?: string[]): Promise<unknown>;
+  mcpAskUser(source: string, question: string, choices?: string[], options?: Omit<AskOptions, "choices">): Promise<unknown>;
+  mcpAskLater(source: string, question: string, options: BackgroundAsk): unknown;
+  mcpListQuestions(source: string): unknown;
+  mcpCancelQuestion(source: string, questionId: string): unknown;
   mcpGetSettings(source: string, target?: string): unknown;
   mcpSetSetting(source: string, id: string, value: string | boolean, target?: string): Promise<unknown>;
-  mcpFollowConversation(source: string, target: string, cursor?: string, waitMs?: number): unknown;
+  mcpFollowConversation(source: string, target: string, query?: FollowQuery): unknown;
   notifyUser(sessionId: string, notice: { title?: string; message: string; urgent: boolean }): Promise<NotifyDelivery>;
   /** Replaces the task list shown above the composer. */
   showPlan(sessionId: string, entries: acp.PlanEntry[]): void;
@@ -290,9 +296,9 @@ export const MCP_TOOLS: McpTool[] = [
   },
 ];
 
-// Only the presentation tools, the read-only CPA quota and the memory tools may bypass ACP permission prompts.
-// The user's memory policy decides about those on every call; asking again for each search would only train people to tap "allow".
-const TOOL_NAMES = new Set([...MCP_TOOLS.map((tool) => tool.name), "memory_search", "memory_read", "memory_write", "memory_handoff", "memory_sources"]);
+// Only presentation tools, the read-only CPA quota, policy-governed memory tools and the chat's own user questions may bypass ACP permission prompts.
+// Asking the user is itself the prompt; the memory policy decides access on every call.
+const TOOL_NAMES = new Set([...MCP_TOOLS.map((tool) => tool.name), "ask_user", "user_questions", "memory_search", "memory_read", "memory_write", "memory_handoff", "memory_sources"]);
 /**
  * Every MCP server the bridge answers, with its tools. `ccd_turn` stands in for the Claude
  * desktop app's server of that name (see desktop-compat.ts, whose tool list a test compares).

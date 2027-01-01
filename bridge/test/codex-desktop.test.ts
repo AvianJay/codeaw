@@ -258,6 +258,28 @@ describe("Codex desktop synchronization", () => {
     expect(a.text(nativeId)).toBe("earlier desktop replyhello desktopphone reply");
   });
 
+  it("attributes desktop tools after progress to the managed prompt rather than reporting a false final", async () => {
+    const { a, desktop, bridge } = await setup(); await load(a);
+    const promptId = randomUUID();
+    const prompt = a.request("session/prompt", { sessionId: nativeId, prompt: [{ type: "text", text: "Inspect" }], _meta: { codeaw: { clientPromptId: promptId } } });
+    await a.waitFor(() => desktop.requests.some(message => message.method === "thread-follower-start-turn"));
+    desktop.text("Checking");
+    await a.waitFor(() => a.text(nativeId).includes("Checking"));
+    const index = desktop.conversation.turns.length - 1;
+    desktop.patch([{ op: "add", path: ["turns", index, "items", 1], value: { type: "webSearch", id: "search", query: "example" } }]);
+    await a.waitFor(() => a.updates(nativeId).some(e => e.update.sessionUpdate === "tool_call" && e.update.toolCallId.endsWith(":search")));
+    desktop.finish();
+    expect(await prompt).toMatchObject({ stopReason: "end_turn" });
+    const query = { format: "messages" as const, promptId, tools: "summary" as const };
+    const page = await bridge.bridge.manager.externalTranscript(nativeId, query) as any;
+    expect(page.messages).toMatchObject([
+      { role: "user", promptId, text: "Inspect" },
+      { role: "assistant", kind: "progress", text: "Checking" },
+      { role: "tools", count: 1 },
+    ]);
+    expect(await bridge.bridge.manager.externalTranscript(nativeId, { ...query, finalOnly: true })).toMatchObject({ messages: [] });
+  });
+
   it("finishes statusless desktop searches as work advances and retains completion on replay", async () => {
     const { a, desktop, bridge } = await setup(); await load(a);
     desktop.begin();

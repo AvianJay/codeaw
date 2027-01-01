@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { normalizeSessionCwd, readJson, safeName, writeFileAtomic } from "../util/paths.js";
 import { logger } from "../util/log.js";
-import { isActivity, type LogEntry, type SessionMeta } from "./types.js";
+import { codeawMeta, isActivity, type LogEntry, type SessionMeta } from "./types.js";
 
 const log = logger("store");
 
@@ -86,16 +86,30 @@ export class SessionStore {
       return [];
     }
     const out: LogEntry[] = [];
+    const requeued = new Map<string, number>();
     for (const line of text.split("\n")) {
       if (!line) continue;
       try {
-        out.push(JSON.parse(line) as LogEntry);
+        const entry = JSON.parse(line) as LogEntry;
+        if (entry.kind === "update" && entry.update.sessionUpdate === "user_message_chunk") {
+          const meta = codeawMeta(entry.update);
+          if (meta.requeued === true && meta.held && meta.promptId) requeued.set(meta.promptId, out.length);
+        }
+        out.push(entry);
       } catch {
         // A crash can leave a torn last line; everything before it is still valid.
         log.warn(`skipping corrupt log line in ${id}`);
       }
     }
-    return out;
+    if (!requeued.size) return out;
+    // A repair is append-only. Hide just the premature start from older Bridges, never a
+    // withdrawal or a real start after the repair. This also keeps compact replay consistent.
+    return out.filter((entry, index) => {
+      if (entry.kind !== "event") return true;
+      const e = entry.event;
+      const id = e.type === "dequeued" && !e.cancelled ? e.promptId : e.type === "state" ? e.turnPromptId : undefined;
+      return !id || index >= (requeued.get(id) ?? 0);
+    });
   }
 
   /** Time of the newest conversation entry, for sessions saved before `activityAt` existed. */
@@ -127,10 +141,42 @@ export class SessionStore {
     let fd = this.fds.get(id);
     if (fd === undefined) {
       fs.mkdirSync(this.dir(id), { recursive: true });
-      fd = fs.openSync(path.join(this.dir(id), "events.jsonl"), "a");
+      fd = fs.openSync(path.join(this.dir(id), "events.jsonl"), "a+");
+      try {
+        // Leave a torn final line intact, but never concatenate the first recovery
+        // record to it. Otherwise the next read loses that valid record too.
+        const size = fs.fstatSync(fd).size;
+        if (size) {
+          const last = Buffer.alloc(1);
+          fs.readSync(fd, last, 0, 1, size - 1);
+          if (last[0] !== 10) fs.writeSync(fd, "\n");
+        }
+      } catch (error) {
+        fs.closeSync(fd);
+        throw error;
+      }
       this.fds.set(id, fd);
     }
     fs.writeSync(fd, JSON.stringify(entry) + "\n");
+  }
+
+  /** Publish a complete native replay without destroying the readable log on a failed load or write. */
+  replaceEntries(id: string, entries: LogEntry[]): void {
+    if (this.isDeleted(id)) throw new Error("Cannot replace a deleted session");
+    const file = path.join(this.dir(id), "events.jsonl");
+    const tmp = `${file}.${crypto.randomUUID()}.tmp`;
+    try {
+      const fd = fs.openSync(tmp, "wx");
+      try {
+        for (const entry of entries) fs.writeFileSync(fd, JSON.stringify(entry) + "\n");
+        fs.fsyncSync(fd);
+      } finally { fs.closeSync(fd); }
+      this.close(id);
+      fs.renameSync(tmp, file);
+    } catch (error) {
+      fs.rmSync(tmp, { force: true });
+      throw error;
+    }
   }
 
   /** Drops the log (used when re-importing a session). */

@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import http from "node:http";
-import type { AddressInfo } from "node:net";
+import { listenHttp } from "../util/http-listen.js";
 import type * as acp from "@agentclientprotocol/sdk";
 import { bridgeInvocation } from "../desktop/process.js";
 import { logger } from "../util/log.js";
@@ -122,16 +122,9 @@ export class McpServer {
         else res.destroy();
       });
     });
-    await new Promise<void>((resolve, reject) => {
-      server.once("error", reject);
-      server.listen(0, "127.0.0.1", () => {
-        server.removeListener("error", reject);
-        resolve();
-      });
-    });
+    this.port = await listenHttp(server, "127.0.0.1", 0);
     server.on("error", (error) => log.warn(`listener: ${error.message}`));
     this.server = server;
-    this.port = (server.address() as AddressInfo).port;
     log.info(`tools for agents on 127.0.0.1:${this.port}`);
   }
 
