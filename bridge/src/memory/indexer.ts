@@ -52,12 +52,13 @@ export function referencesIn(doc: TranscriptDoc): Reference[] {
 class Pacer {
   private started = performance.now();
   constructor(private readonly signal: AbortSignal, private readonly fast: boolean) {}
+  check(): void { this.signal.throwIfAborted(); }
   async rest(): Promise<void> {
-    if (this.signal.aborted) throw new Error("stopped");
+    this.check();
     if (performance.now() - this.started < SLICE_MS) return;
     await new Promise<void>(r => this.fast ? setImmediate(r) : setTimeout(r, REST_MS));
     this.started = performance.now();
-    if (this.signal.aborted) throw new Error("stopped");
+    this.check();
   }
 }
 
@@ -79,7 +80,8 @@ export class Indexer {
   private readonly checked = new Map<string, number>();
   private running?: Promise<void>;
   private again = false;
-  private readonly stopping = new AbortController();
+  private work = new AbortController();
+  private stopped = false;
   private timer?: NodeJS.Timeout;
   private readonly dirty = new Map<string, string>();
   private flushing?: Promise<void>;
@@ -103,22 +105,44 @@ export class Indexer {
     this.checked.clear();
   }
 
+  /** One signal per enabled period, so a quick off/on cannot revive old work. */
+  get signal(): AbortSignal { return this.work.signal; }
+
+  setEnabled(enabled: boolean): void {
+    if (enabled && !this.stopped) {
+      if (this.signal.aborted) {
+        this.work = new AbortController();
+        this.state.phase = "idle";
+      }
+    } else {
+      this.work.abort();
+      this.again = false;
+      clearTimeout(this.timer);
+      this.timer = undefined;
+      this.state.phase = "off";
+      this.state.pending = 0;
+      this.state.current = undefined;
+    }
+  }
+
   start(delayMs = 5000, everyMs = 5 * 60_000): void {
+    const signal = this.signal;
+    if (signal.aborted || this.timer) return;
     const next = (wait: number) => {
-      this.timer = setTimeout(() => { void this.pass().finally(() => { if (!this.stopping.signal.aborted) next(everyMs); }); }, wait);
+      this.timer = setTimeout(() => { void this.pass().finally(() => { if (!signal.aborted) next(everyMs); }); }, wait);
       this.timer.unref();
     };
     next(delayMs);
   }
 
   async stop(): Promise<void> {
-    this.stopping.abort();
-    clearTimeout(this.timer);
+    this.stopped = true;
+    this.setEnabled(false);
     await Promise.allSettled([this.running, this.flushing]);
   }
 
   /** A chat that just changed; indexed before the next search and by the next pass at the latest. */
-  touch(sessionId: string): void { this.dirty.set(sessionId, sessionId); }
+  touch(sessionId: string): void { if (!this.signal.aborted) this.dirty.set(sessionId, sessionId); }
 
   private exclusive(key: string, job: () => Promise<void>): Promise<void> {
     const run = (this.queue.get(key) ?? Promise.resolve()).then(job, job);
@@ -138,12 +162,14 @@ export class Indexer {
 
   /** Brings the chats that changed since the last pass up to date, for a search that is about to run. */
   async flush(maxMs = 1500): Promise<void> {
-    if (!this.dirty.size) return;
+    const signal = this.signal;
+    if (signal.aborted || !this.dirty.size) return;
     this.flushing ??= (async () => {
-      const pacer = new Pacer(this.stopping.signal, true);
+      const pacer = new Pacer(signal, true);
       for (const id of [...this.dirty.keys()]) {
+        if (signal.aborted) break;
         this.dirty.delete(id);
-        try { await this.codeawSession(id, pacer); } catch (error) { this.failed(id, error); }
+        try { await this.codeawSession(id, pacer); } catch (error) { if (!signal.aborted) this.failed(id, error); }
       }
     })().finally(() => { this.flushing = undefined; });
     await Promise.race([this.flushing, new Promise(r => setTimeout(r, maxMs).unref())]);
@@ -151,47 +177,55 @@ export class Indexer {
 
   /** One look at every source. A call during a pass makes it run once more afterwards. */
   async pass(fast = false): Promise<void> {
+    if (this.signal.aborted) return;
     if (this.running) { this.again = true; return this.running; }
     this.running = (async () => {
       do {
         this.again = false;
-        try { await this.once(fast); }
+        const signal = this.signal;
+        try { await this.once(fast, signal); }
         catch (error) {
-          if (this.stopping.signal.aborted) return;
-          this.failed("pass", error);
-          if (isCorrupt(error)) { this.index.rebuild("damaged"); this.signatures.clear(); this.again = true; }
+          if (!signal.aborted) {
+            this.failed("pass", error);
+            if (isCorrupt(error)) { this.index.rebuild("damaged"); this.signatures.clear(); this.again = true; }
+          }
         }
-      } while (this.again && !this.stopping.signal.aborted);
-    })().finally(() => { this.running = undefined; this.state.phase = "idle"; this.state.pending = 0; this.state.current = undefined; this.onProgress?.(); });
+      } while (this.again && !this.signal.aborted);
+    })().finally(() => { this.running = undefined; this.state.phase = this.signal.aborted ? "off" : "idle"; this.state.pending = 0; this.state.current = undefined; this.onProgress?.(); });
     return this.running;
   }
 
   private failed(what: string, error: unknown): void {
-    if (this.stopping.signal.aborted) return;
+    if (this.signal.aborted) return;
     this.state.errors++;
     log.warn(`${what}: ${(error as Error).message}`);
     if (isCorrupt(error) && what !== "pass") { this.index.rebuild("damaged"); this.signatures.clear(); this.again = true; }
   }
 
   async rebuild(): Promise<void> {
+    const signal = this.signal;
+    if (signal.aborted) return;
     if (this.running) await this.running;
+    if (signal.aborted) return;
     this.index.rebuild("requested");
     this.signatures.clear();
     this.state.errors = 0;
     void this.pass();
   }
 
-  private async once(fast: boolean): Promise<void> {
-    const pacer = new Pacer(this.stopping.signal, fast);
+  private async once(fast: boolean, signal: AbortSignal): Promise<void> {
+    const pacer = new Pacer(signal, fast);
     this.state.phase = "scanning";
     this.onProgress?.();
-    await this.memories(true);
+    await this.memories(true, signal);
+    pacer.check();
 
     type Job = { at: number; key: string; run: () => Promise<void> };
     const jobs: Job[] = [];
     const seen = new Set<string>();
     const metas = new Map<string, SessionMeta>();
     for (const meta of await this.listMetas(pacer)) metas.set(meta.id, meta);
+    pacer.check();
 
     // A chat known to Codeaw is read from its own log, unless the agent went on elsewhere since.
     const natives = new Map<string, { provider: MemoryProvider; c: NativeConversation; agent: string }>();
@@ -199,7 +233,8 @@ export class Indexer {
       if (!provider.conversations || !provider.capabilities.conversations || !this.enabled(provider.id) || !provider.installed()) continue;
       let found: NativeConversation[];
       try { found = await provider.conversations(); }
-      catch (error) { this.note(provider, { error: (error as Error).message }); this.keep(provider.id, seen); continue; }
+      catch (error) { pacer.check(); this.note(provider, { error: (error as Error).message }); this.keep(provider.id, seen); continue; }
+      pacer.check();
       const byId = new Map(found.map(c => [c.backendId, c]));
       for (const c of found) {
         const agent = provider.agents.find(a => metas.has(`${a}:${c.backendId}`)) ?? provider.agents[0];
@@ -244,7 +279,7 @@ export class Indexer {
       this.state.current = job.key;
       try { await job.run(); }
       catch (error) {
-        if (this.stopping.signal.aborted) throw error;
+        pacer.check();
         this.failed(job.key, error);
       }
       await pacer.rest();
@@ -262,6 +297,7 @@ export class Indexer {
   private async listMetas(pacer: Pacer): Promise<SessionMeta[]> {
     const root = path.join(this.sessions.dataDir, "sessions"), out: SessionMeta[] = [];
     for (const name of await fsp.readdir(root).catch(() => [] as string[])) {
+      pacer.check();
       try {
         const meta = JSON.parse(await fsp.readFile(path.join(root, name, "meta.json"), "utf8")) as SessionMeta;
         if (meta?.id && !this.sessions.isDeleted(meta.id)) out.push(this.live(meta.id) ?? meta);
@@ -281,8 +317,9 @@ export class Indexer {
   }
 
   /** Reads memory files again where their fingerprint changed. Cheap enough to run before a search. */
-  async memories(force = false): Promise<void> {
+  async memories(force = false, signal = this.signal): Promise<void> {
     for (const provider of this.providers) {
+      if (signal.aborted) return;
       if (!provider.memories) { this.note(provider, {}); continue; }
       if (!force && Date.now() - (this.checked.get(provider.id) ?? 0) < 5000) continue;
       this.checked.set(provider.id, Date.now());
@@ -296,8 +333,11 @@ export class Indexer {
       }
       try {
         const signature = await provider.signature!();
+        if (signal.aborted) return;
         if (signature === this.signatures.get(provider.id)) continue;
-        const entries = (await provider.memories()).map(m => {
+        const memories = await provider.memories();
+        if (signal.aborted) return;
+        const entries = memories.map(m => {
           const unknown = m.cwd?.startsWith("unknown:");
           const project = m.scope === "project" ? unknown ? { key: m.cwd!, name: m.cwd!.slice(8) } : this.projects.of(m.cwd) : NO_PROJECT;
           return { ref: nativeRef(provider.id, m.locator), agent: provider.agents[0], title: redact(m.title), body: redact(m.body), form: m.form,
@@ -308,6 +348,7 @@ export class Indexer {
         this.signatures.set(provider.id, signature);
         this.note(provider, { entries: entries.length });
       } catch (error) {
+        if (signal.aborted) return;
         if (isCorrupt(error)) throw error;
         // Keep what was read before; a locked file is usually back a moment later.
         this.note(provider, { error: (error as Error).message });
@@ -321,6 +362,7 @@ export class Indexer {
   private native(...args: Parameters<Indexer["nativeLog"]>): Promise<void> { return this.exclusive(args[0], () => this.nativeLog(...args)); }
 
   private async ownLog(id: string, pacer: Pacer, known?: SessionMeta): Promise<void> {
+    pacer.check();
     const meta = this.live(id) ?? known ?? this.sessions.readMeta(id);
     if (!meta || this.sessions.isDeleted(id)) { this.index.removeConversation(id); return; }
     const file = path.join(this.sessions.dataDir, "sessions", safeName(id), "events.jsonl");
@@ -331,6 +373,7 @@ export class Indexer {
   }
 
   private async nativeLog(key: string, agent: string, provider: MemoryProvider, c: NativeConversation, pacer: Pacer): Promise<void> {
+    pacer.check();
     const project = this.projects.of(c.cwd);
     const base = { key, agent, provider: provider.id, source: "native" as const, file: c.file, title: redact(c.title ?? ""), cwd: c.cwd ?? "", project: project.key, projectName: project.name,
       archived: c.archived === true, parent: c.parent ? `${agent}:${c.parent}` : "", created: 0, updated: c.mtime };
@@ -343,6 +386,7 @@ export class Indexer {
     if (conv && c.size < conv.size) { this.index.removeConversation(key); conv = undefined; }
     for (;;) {
       const page = await provider.read(c, conv?.offset ?? 0);
+      pacer.check();
       if (page.reset) { this.index.removeConversation(key); conv = undefined; continue; }
       const more = page.next > (conv?.offset ?? 0);
       this.index.tx(() => {
@@ -360,7 +404,8 @@ export class Indexer {
   /** Indexes a line file from where the last look ended; starts over when the file was rewritten. */
   private async lines(base: Omit<Conversation, "id" | "docs" | "branch" | "offset" | "line" | "tail" | "size" | "mtime" | "sig">, makeParser: () => LineParser, pacer: Pacer, epoch = ""): Promise<void> {
     let stat;
-    try { stat = await fsp.stat(base.file); } catch { this.index.removeConversation(base.key); return; }
+    try { stat = await fsp.stat(base.file); } catch { pacer.check(); this.index.removeConversation(base.key); return; }
+    pacer.check();
     let conv = this.index.conversation(base.key);
     const packed = /\.zst(d)?$/.test(base.file);
     const same = conv && conv.file === base.file && conv.source === base.source;
@@ -372,9 +417,12 @@ export class Indexer {
     }
     const handle = packed ? undefined : await fsp.open(base.file, "r");
     try {
+      pacer.check();
       const unpacked = packed ? await unzstd(base.file, stat.size) : undefined;
+      pacer.check();
       const size = unpacked?.length ?? stat.size;
       const start = unpacked ? unpacked.subarray(0, HEAD) : await readAt(handle!, 0, Math.min(HEAD, size));
+      pacer.check();
       // The first line never changes while a file only grows. Hash only as much as was there before.
       const sigOf = (length: number) => hash(epoch + "|" + start.subarray(0, length).toString("latin1")).slice(0, 24) + `:${length}`;
       const before = Number(conv?.sig.split(":")[1] ?? 0);
@@ -414,6 +462,7 @@ export class Indexer {
       let rest: Buffer = Buffer.alloc(0), skipped = 0, position = offset;
       while (position < size) {
         const chunk = unpacked ? unpacked.subarray(position, Math.min(size, position + CHUNK)) : await readAt(handle!, position, Math.min(CHUNK, size - position));
+        pacer.check();
         if (!chunk.length) break;
         position += chunk.length;
         let from = 0;
@@ -438,6 +487,7 @@ export class Indexer {
         else if (tail.length) rest = rest.length ? Buffer.concat([rest, tail]) : Buffer.from(tail);
         await pacer.rest();
       }
+      pacer.check();
       commit(true);
     } finally { await handle?.close(); }
   }

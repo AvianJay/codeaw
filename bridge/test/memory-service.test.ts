@@ -4,12 +4,13 @@ import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
 import { DatabaseSync } from "node:sqlite";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MemoryStore } from "../src/companion/memory.js";
 import { MemoryService, type MemoryServiceOptions } from "../src/memory/service.js";
 import { Recall } from "../src/memory/recall.js";
 import type { Actor, Policy } from "../src/memory/policy.js";
 import { runMemoryTool } from "../src/memory/tools.js";
+import type { NativeMemory } from "../src/memory/types.js";
 import { SessionStore } from "../src/session/store.js";
 import type { LogEntry, SessionMeta } from "../src/session/types.js";
 import { setLogSilent } from "../src/util/log.js";
@@ -172,6 +173,130 @@ describe("native memories and histories", () => {
   });
 });
 
+describe("indexing lifecycle", () => {
+  it("starts recurring indexing when enabled after a disabled startup, and cancels it when disabled", async () => {
+    const seed = service();
+    seed.configure({ ...seed.settings, enabled: false });
+    await seed.stop();
+    services.length = 0;
+
+    const m = service({ autoStart: true });
+    vi.useFakeTimers();
+    try {
+      const pass = vi.spyOn(m.indexer, "pass").mockResolvedValue(undefined);
+      m.start();
+      expect(m.status().index.phase).toBe("off");
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      expect(pass).not.toHaveBeenCalled();
+
+      m.configure({ ...m.settings, enabled: true });
+      expect(pass).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(pass).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(5 * 60_000);
+      expect(pass).toHaveBeenCalledTimes(3);
+
+      m.configure({ ...m.settings, enabled: false });
+      expect(m.status().index.phase).toBe("off");
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      expect(pass).toHaveBeenCalledTimes(3);
+
+      m.configure({ ...m.settings, enabled: true });
+      m.configure({ ...m.settings, enabled: true });
+      await vi.advanceTimersByTimeAsync(5000 + 5 * 60_000);
+      expect(pass).toHaveBeenCalledTimes(6);
+    } finally {
+      await m.stop();
+      services.length = 0;
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not reschedule a timer from an earlier enabled period", async () => {
+    const m = service({ autoStart: true });
+    vi.useFakeTimers();
+    try {
+      let finish!: () => void;
+      const pass = vi.spyOn(m.indexer, "pass").mockResolvedValue(undefined)
+        .mockImplementationOnce(() => new Promise<void>(r => { finish = r; }));
+      m.start();
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(pass).toHaveBeenCalledTimes(1);
+      m.configure({ ...m.settings, enabled: false });
+      m.configure({ ...m.settings, enabled: true });
+      finish();
+      await vi.advanceTimersByTimeAsync(5000 + 5 * 60_000);
+      expect(pass).toHaveBeenCalledTimes(4);
+    } finally {
+      await m.stop();
+      services.length = 0;
+      vi.useRealTimers();
+    }
+  });
+
+  it("cancels an in-flight embedding refresh and does not store its response while off", async () => {
+    let finish!: (response: Response) => void;
+    let entered!: () => void;
+    let signal: AbortSignal | null | undefined;
+    const started = new Promise<void>(r => { entered = r; });
+    const response = () => Response.json({ data: [{ embedding: [1, 0] }] });
+    const fetchImpl = vi.fn<typeof fetch>(async () => response()).mockImplementationOnce(async (_url, init) => {
+      signal = init?.signal;
+      entered();
+      return new Promise<Response>(r => { finish = r; });
+    });
+    const m = await ready({ fetchImpl });
+    await m.write(user, { scope: "shared", title: "Example", body: "Remember this" });
+    const refresh = vi.spyOn(m.semantic, "refresh");
+    m.configure({ ...m.settings, semantic: { ...m.settings.semantic, enabled: true } });
+    await started;
+
+    m.configure({ ...m.settings, enabled: false });
+    expect(signal?.aborted).toBe(true);
+    finish(response());
+    await refresh.mock.results[0].value;
+    expect(m.index.vectorCount()).toBe(0);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+
+    m.configure({ ...m.settings, enabled: true });
+    await m.indexer.pass(true);
+    await vi.waitFor(() => expect(m.index.vectorCount()).toBe(1));
+  });
+
+  it("does not index while off, including reads finishing after the switch, and resumes on enable", async () => {
+    const m = service();
+    let finish!: (entries: NativeMemory[]) => void;
+    let entered!: () => void;
+    const started = new Promise<void>(r => { entered = r; });
+    const entry: NativeMemory = { locator: "note", title: "Native note", body: "new native fact", form: "memory", scope: "project", cwd: repo, file: "note.md", updated: Date.now() };
+    const memories = vi.fn(async () => [entry]).mockImplementationOnce(() => {
+      entered();
+      return new Promise<NativeMemory[]>(r => { finish = r; });
+    });
+    m.indexer.setProviders([{ id: "codex", name: "Codex", agents: ["codex"], installed: () => true, root: () => home,
+      capabilities: { memory: true, conversations: false, summaries: false }, signature: async () => "new", memories }]);
+    const indexing = m.indexer.pass(true);
+    await started;
+    m.configure({ ...m.settings, enabled: false });
+    finish([entry]);
+    await indexing;
+    chat("codex:off", repo, [["user_message", "new conversation while off"]]);
+    await m.indexer.pass(true);
+    await m.indexer.memories(true);
+    await m.indexer.flush();
+    expect(memories).toHaveBeenCalledTimes(1);
+    expect(m.index.memories()).toEqual([]);
+    expect(m.index.conversation("codex:off")).toBeUndefined();
+    expect(m.status().index.phase).toBe("off");
+
+    m.configure({ ...m.settings, enabled: true });
+    await m.indexer.pass(true);
+    expect(m.index.memories()).toHaveLength(1);
+    expect(m.index.conversation("codex:off")?.docs).toBe(1);
+    expect(m.status().index.phase).toBe("idle");
+  });
+});
+
 describe("search", () => {
   it("answers the questions people actually ask", async () => {
     claudeHome(home, repo); codexHome(home, repo); hermesHome(path.join(home, "hermes"), repo);
@@ -232,6 +357,27 @@ describe("permissions", () => {
     m.setPolicy({ ...m.store.policy, hiddenSources: ["claude"] });
     expect((await call(m, as(m, "codex", other), "memory_search", { query: "APNs" })).results).toBeUndefined();
     expect((await call(m, as(m, "claude", other), "memory_search", { query: "APNs", kind: "memory" })).results).toHaveLength(1);
+  });
+
+  it("keeps native memories tied to private sessions, even with a session-specific allow rule", async () => {
+    claudeHome(home, repo); codexHome(home, repo);
+    const m = await ready();
+    const memories = m.index.memories().filter(x => x.session);
+    expect(memories.map(x => x.session).sort()).toEqual([`claude:${CLAUDE_ID}`, `codex:${CODEX_ID}`]);
+    for (const native of memories) {
+      const reader = as(m, native.agent === "codex" ? "claude" : "codex");
+      expect((await m.read(reader, { id: native.ref }))).toMatchObject({ content: native.body });
+      expect((await m.search(reader, { query: native.title, kind: "memory" })).results.some(x => x.ref === native.ref)).toBe(true);
+      const before = m.store.policy;
+      m.setPolicy({ ...before, privateSessions: [native.session], rules: [
+        { id: "allow-session", effect: "allow", reader: reader.agentId, source: native.agent, project: "*", session: native.session, access: "all" },
+      ] });
+      expect((await m.search(reader, { query: native.title, kind: "memory" })).results.some(x => x.ref === native.ref)).toBe(false);
+      await expect(m.read(reader, { id: native.ref })).rejects.toThrow(/not shared/);
+      expect(await m.read(user, { id: native.ref })).toMatchObject({ content: native.body });
+      expect(await m.read(as(m, native.agent), { id: native.ref })).toMatchObject({ content: native.body });
+      m.setPolicy(before);
+    }
   });
 
   it("spends a one-time grant and lets time-limited ones lapse", async () => {

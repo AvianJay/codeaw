@@ -24,11 +24,11 @@ export class Semantic {
 
   get enabled(): boolean { return this.settings().enabled; }
 
-  async embed(input: string[], timeoutMs = 20_000): Promise<Float32Array[]> {
+  async embed(input: string[], timeoutMs = 20_000, signal?: AbortSignal): Promise<Float32Array[]> {
     const s = this.settings();
     if (!s.allowRemote && !isLoopback(s.baseUrl)) throw new Error("The embeddings endpoint is not on this computer; allow it first");
     const res = await this.fetchImpl(`${s.baseUrl.replace(/\/+$/, "")}/embeddings`, {
-      method: "POST", redirect: "error", signal: AbortSignal.timeout(timeoutMs),
+      method: "POST", redirect: "error", signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs),
       headers: { "Content-Type": "application/json", ...(s.apiKey ? { Authorization: `Bearer ${s.apiKey}` } : {}) },
       body: JSON.stringify({ model: s.model, input: input.map(t => t.slice(0, INPUT)) }),
     });
@@ -45,7 +45,7 @@ export class Semantic {
 
   /** Embeds memories and conversation openings that changed. Whole histories would cost far more than they add. */
   async refresh(signal: AbortSignal, limit = 400): Promise<number> {
-    if (!this.enabled) return 0;
+    if (!this.enabled || signal.aborted) return 0;
     const index = this.index(), { model } = this.settings();
     const due: { ref: string; text: string; digest: string }[] = [];
     const consider = (ref: string, text: string) => {
@@ -62,11 +62,12 @@ export class Semantic {
     try {
       for (let i = 0; i < due.length && !signal.aborted; i += BATCH) {
         const batch = due.slice(i, i + BATCH);
-        const values = await this.embed(batch.map(b => b.text), 60_000);
+        const values = await this.embed(batch.map(b => b.text), 60_000, signal);
+        if (signal.aborted) break;
         index.tx(() => batch.forEach((b, n) => index.putVector(b.ref, model, b.digest, values[n])));
       }
       this.error = undefined;
-    } catch (error) { this.error = (error as Error).message; }
+    } catch (error) { if (!signal.aborted) this.error = (error as Error).message; }
     if (due.length) this.vectors = undefined;
     return due.length;
   }

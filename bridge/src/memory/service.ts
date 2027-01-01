@@ -159,7 +159,8 @@ export class MemoryService {
       const { index } = this.store.settings;
       return { native: opts.native !== false && index.native, disabled: index.disabled, maxBytes: index.maxMb * 1024 * 1024 };
     }, opts.live);
-    this.semantic = new Semantic(() => this.index, () => this.store.settings.semantic, opts.fetchImpl);
+    this.indexer.setEnabled(this.enabled);
+    this.semantic = new Semantic(() => this.index, () => ({ ...this.settings.semantic, enabled: this.enabled && this.settings.semantic.enabled }), opts.fetchImpl);
     this.store.onChange = memory => { this.indexShared(memory); this.onChanged?.("memories"); };
     this.syncShared();
     this.indexer.onProgress = () => {
@@ -245,7 +246,7 @@ export class MemoryService {
     return { kind: "memory", agent: m.owner, project: m.project, scope: m.scope, session: m.session, shared: true, audience: m.audience };
   }
   private nativeResource(m: IndexedMemory): Resource {
-    return { kind: "memory", agent: m.agent, project: m.project, scope: m.project ? "project" : "agent" };
+    return { kind: "memory", agent: m.agent, project: m.project, scope: m.project ? "project" : "agent", session: m.session || undefined };
   }
   private conversationResource(c: Conversation): Resource {
     return { kind: "conversation", agent: c.agent, project: c.project, scope: c.project ? "project" : "agent", session: c.key };
@@ -312,9 +313,14 @@ export class MemoryService {
     catch (error) { log.warn(`cannot index shared memories: ${(error as Error).message}`); }
   }
   private refreshVectors(): void {
-    if (!this.semantic.enabled || this.semanticRun || this.stopping.signal.aborted) return;
-    this.semanticRun = (async () => { while (await this.semantic.refresh(this.stopping.signal) === 400 && !this.semantic.error && !this.stopping.signal.aborted); })()
-      .catch(() => undefined).finally(() => { this.semanticRun = undefined; });
+    const signal = this.indexer.signal;
+    if (!this.semantic.enabled || this.semanticRun || signal.aborted || this.stopping.signal.aborted) return;
+    this.semanticRun = (async () => { while (await this.semantic.refresh(signal) === 400 && !this.semantic.error && !signal.aborted); })()
+      .catch(() => undefined).finally(() => {
+        this.semanticRun = undefined;
+        // A new enabled period may have begun while the old request was winding down.
+        if (signal.aborted) this.refreshVectors();
+      });
   }
 
   /** The files of a chat changed (a turn ended, a title was set). */
@@ -965,6 +971,10 @@ export class MemoryService {
     // The app never receives the key, so leaving it out means keeping it.
     if (next.semantic.apiKey === undefined && next.semantic.baseUrl === before.semantic.baseUrl) next.semantic.apiKey = before.semantic.apiKey;
     this.store.setSettings(next);
+    if (before.enabled !== next.enabled) {
+      this.indexer.setEnabled(next.enabled);
+      if (next.enabled && this.opts.autoStart !== false) this.indexer.start();
+    }
     if (JSON.stringify(before.sources) !== JSON.stringify(next.sources)) this.indexer.setProviders(this.providers());
     if (before.semantic.model !== next.semantic.model || (before.semantic.enabled && !next.semantic.enabled)) this.index.dropVectors();
     if (JSON.stringify([before.index, before.sources, before.enabled]) !== JSON.stringify([next.index, next.sources, next.enabled]) && next.enabled) void this.indexer.pass();
