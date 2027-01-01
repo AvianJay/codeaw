@@ -240,3 +240,25 @@ it("takes up every open question after a restart", async () => {
   for (let i = 0; i < 1005; i++) runs.deliveries.addQuestion({ ...q, id: `q_${i}` });
   expect(runs.deliveries.questions()).toHaveLength(1006);
 });
+
+it("keeps a worker's answer out of the user's own turn and out of the sender's queue", async () => {
+  await start({ steering: true });
+  const c = await connect(), { manager } = tb!.bridge;
+  const source = (await newFakeSession(c, tb!.home)).sessionId, worker = (await newFakeSession(c, tb!.home)).sessionId;
+  const answer = person(c);
+  await call(source, "continue_conversation", { sessionId: worker, message: `mcp ask_user ${JSON.stringify({ question: "Go?", allowBackground: true })}` });
+  await c.waitFor(() => forms(c).length === 1);
+  await idle(c, worker);
+  const length = c.text(worker).length, own = prompt(c, worker, "slow 20");
+  await c.waitFor(() => c.text(worker).slice(length).includes("2 "));
+  await answer("Go?", "MY_ANSWER");
+  await c.waitFor(() => c.events(worker, "state").at(-1).event.queued === 1);
+  expect(JSON.stringify(await call(source, "follow_conversation", { sessionId: worker }))).not.toContain("MY_ANSWER");
+  await own;
+  await c.waitFor(() => c.text(worker).includes("Answer: MY_ANSWER"));
+  expect(c.text(worker)).not.toContain("[steer:");
+  await idle(c, worker);
+  const [run] = manager.listRuns({ sessionId: worker }).runs;
+  expect(run.kind).toBe("delegated");
+  expect((manager as any).runs.db.prepare("SELECT budget FROM allocations WHERE run=?").get(run.runId).budget).toBe(run.runId);
+});

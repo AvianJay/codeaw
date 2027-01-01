@@ -265,6 +265,7 @@ export class RunLedger {
       const expired = db.prepare("UPDATE delegation_policies SET revoked=1 WHERE source=? AND revoked=0 RETURNING id").all(session);
       for (const p of expired) audit(db, { event: "source-deleted", policyId: String(p.id), sourceSessionId: session });
       db.prepare("DELETE FROM questions WHERE session=?").run(session);
+      db.prepare("DELETE FROM stops WHERE session=?").run(session);
       db.prepare("DELETE FROM runs WHERE session=?").run(session);
       db.exec("DELETE FROM budgets WHERE id NOT LIKE 'legacy:%' AND NOT EXISTS (SELECT 1 FROM allocations WHERE budget=budgets.id)");
     }));

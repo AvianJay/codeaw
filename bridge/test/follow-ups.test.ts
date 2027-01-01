@@ -336,3 +336,53 @@ it("waits while another app works on the idle chat, and takes in what it wrote b
   await c.waitFor(() => c.text(b).includes("AFTER_APP"), 10_000);
   expect(catchUp).toHaveBeenCalledOnce();
 });
+
+it("remembers a stop whatever the turn then reports, and holds work sent after a turn that was refused", async () => {
+  const { c, b, queue } = await pair();
+  const { runs } = tb!.bridge.manager as any;
+  const first = ask(c, b, "slow 200");
+  await working(c, b);
+  await c.notify("session/cancel", { sessionId: b });
+  await first;
+  const [run] = tb!.bridge.manager.listRuns({ sessionId: b }).runs;
+  for (const state of ["interrupted", "failed", "completed"]) expect(runs.deliveries.stoppedSince({ ...run, state })).toBe(true);
+  await ask(c, b, "refuse");
+  expect(runs.deliveries.stoppedSince(tb!.bridge.manager.listRuns({ sessionId: b }).runs[0])).toBe(false);
+  expect(await queue("echo LATER")).toMatchObject({ status: "held" });
+});
+
+it("drops a message that waits for a worker slot when the stop of the turn before it arrives late", async () => {
+  const { c, b, queue } = await pair();
+  const { runs } = tb!.bridge.manager as any;
+  const first = ask(c, b, "slow 15");
+  await working(c, b);
+  const [before] = tb!.bridge.manager.listRuns({ sessionId: b }).runs;
+  const { promptId } = await queue("echo NEVER");
+  let free = false;
+  vi.spyOn(runs, "hasSlot").mockImplementation(() => free);
+  await first;
+  await c.request("_codeaw/runs/cancel", { sessionId: b, runId: before.runId });
+  free = true;
+  await new Promise(r => setTimeout(r, 2300));
+  expect(c.text(b)).not.toContain("NEVER");
+  expect(runs.find(b, promptId).state).toBe("cancelled");
+});
+
+it("does not send a message again whose start was cut off, and keeps noticing another app after logging", async () => {
+  await start({ keepHome: true });
+  let c = await connect();
+  const a = (await newFakeSession(c, tb!.home)).sessionId, b = (await newFakeSession(c, tb!.home)).sessionId;
+  void ask(c, b, "slow 300").catch(() => undefined);
+  await working(c, b);
+  const { promptId } = await call(a, "steer_conversation", { sessionId: b, message: "echo TWICE", delivery: "after_turn" });
+  (tb!.bridge.manager as any).appendEvent((tb!.bridge.manager as any).sessions.get(b), { type: "dequeued", promptId });
+  c = await restart({ keepHome: true });
+  const manager = tb!.bridge.manager as any;
+  expect(manager.runs.find(b, promptId).state).toBe("interrupted");
+  const s = manager.sessions.get(b) ?? manager.requireLoaded(b), at = new Date(Date.parse(s.meta.updatedAt) + 3_600_000).toISOString();
+  vi.spyOn(manager, "passive").mockReturnValue(true);
+  vi.spyOn(manager.native, "lastTurn").mockReturnValue({ at, settled: true });
+  manager.noteUnread(s);
+  s.meta.updatedAt = new Date(Date.parse(at) + 1).toISOString();
+  expect(manager.movedElsewhere(s)).toBeTruthy();
+});

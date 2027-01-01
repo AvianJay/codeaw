@@ -1179,7 +1179,8 @@ Stopping the chat withdraws its open questions, and an expired one is logged as
 `elicitation_resolved` with `expired: true`. An answer whose delivery was cut off
 by a restart is marked uncertain instead of being sent again. An answer to a
 question from a delegated turn starts a `delegated` run with the limits of such
-work and a budget of its own; it cannot delegate either. An answer never
+work and a budget of its own; it cannot delegate either, and is not counted
+against a remote initiator's delegation policy. An answer never
 approves a tool, and grants the new turn no extra permissions.
 
 **Transport.** The server listens on `127.0.0.1` on a port of its own, never on

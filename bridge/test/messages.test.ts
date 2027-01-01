@@ -163,19 +163,28 @@ it("hides injected context however it was cut into chunks, and says when text is
     }
   }
   expect(chunk(new Log(), "hi <system-reminder>PRIVATE", { mid: "m" }).read().messages).toEqual([{ id: 0, role: "user", text: "hi ", withheld: true }]);
+  const text = (...parts: string[]) => { const log = new Log(); for (const part of parts) chunk(log, part, { mid: "m" }); return log.say(undefined, "a", "ok").text()[0]; };
+  expect(text("<system-reminder>a <system-reminder>b</system-reminder> PRIVATE</system-reminder>", "hi")).toBe("user: hi");
+  expect(text("is 1 ", "<")).toBe("user: is 1 <");
+  expect(text("visible\r# AGENTS.md instructions for D:/x", "\nactual question")).toContain("actual question");
   // What someone typed in Codeaw is theirs.
   expect(new Log().user("1", "why <system-reminder>x</system-reminder>?").begin("1").text()).toEqual(["user: why <system-reminder>x</system-reminder>?"]);
 });
 
 it("names tools without their arguments", () => {
   const log = new Log().user("1", "q").begin("1");
-  const titles: [string, string | undefined, string][] = [
-    ["curl -H 'Authorization: SECRET' x", "execute", "Run curl"], ["TOKEN=SECRET deploy", "execute", "Run a command"], ["/usr/bin/git push SECRET", "execute", "Run git"],
-    ["Search SECRET", "search", "Search"], ["https://x/?key=SECRET", "fetch", "Fetch"], ["Edit src/a.ts", "edit", "Edit src/a.ts"],
-    ["mcp.codeaw.notify", "other", "mcp.codeaw.notify"], ["run with SECRET", undefined, "Tool"],
+  const command = (command: string) => ({ kind: "execute", rawInput: { command } });
+  const titles: [string, object, string][] = [
+    ["curl SECRET", command("curl -H 'Authorization: SECRET' x"), "Run curl"], ["deploy", command("TOKEN=SECRET deploy"), "Run a command"],
+    ["SECRET", { kind: "execute", rawInput: { Input: "SECRET" } }, "Run a command"], ["Search SECRET", { kind: "search" }, "Search"],
+    ["Edit SECRET", { kind: "edit", locations: [{ path: "src/a.ts" }] }, "Edit src/a.ts"], ["Remember SECRET", { kind: "edit" }, "Edit"],
+    ["mcp.codeaw.notify", { kind: "other" }, "mcp.codeaw.notify"], ["SECRET", { kind: "other" }, "Tool"],
   ];
-  titles.forEach(([title, kind], i) => log.tool(`t${i}`, title, { kind }));
-  expect(log.read({ tools: "summary" }).messages.at(-1).tools).toEqual(titles.map(t => t[2]));
+  for (const part of [titles.slice(0, 8)]) {
+    part.forEach(([title, extra], i) => log.tool(`t${i}`, title, extra));
+    log.update({ sessionUpdate: "tool_call_update", toolCallId: "t4", kind: "edit", status: "completed" });
+    expect(log.read({ tools: "summary" }).messages.at(-1).tools).toEqual(part.map(t => t[2]));
+  }
 });
 
 it("neither repeats nor skips what arrives while the rest of a message is read", () => {

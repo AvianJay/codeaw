@@ -29,7 +29,7 @@ const OLDER_SHARE = 4;
 const MIN_PART = 400;
 const MAX_TOOLS = 8;
 
-interface Tool { title?: string; kind?: string; status?: string }
+interface Tool { label: string; kind?: string; status?: string }
 
 interface Message {
   ordinal: number;
@@ -43,6 +43,8 @@ interface Message {
   raw?: string;
   /** Text of it that is not shown, because it is, or may turn out to be, such an addition. */
   withheld?: boolean;
+  /** The part of that which is harmless if nothing follows. */
+  tail?: string;
   /** Half a character that arrived at the end of a chunk; it is shown with its other half. */
   half?: string;
   from?: "agent" | "schedule" | "bridge";
@@ -69,46 +71,56 @@ const AGENTS = "# AGENTS.md instructions for ";
  * Text without `<tag …>…</tag>` blocks. A block may still be arriving, so what follows an open tag, or
  * could be the beginning of one, is `withheld`; what is returned only ever grows as `text` does.
  */
-export function withoutHidden(text: string): { text: string; withheld: boolean } {
+export function withoutHidden(text: string): { text: string; withheld: boolean; tail?: string } {
   const open = new RegExp(`<(${HIDDEN.join("|")})(?![\\w-])[^<>]{0,2000}>`, "g");
-  let out = "", from = 0, withheld = false;
+  let out = "", from = 0, withheld = false, harmless: string | undefined;
   for (let m = open.exec(text); m; m = open.exec(text)) {
     out += text.slice(from, m.index);
-    const close = `</${m[1]}>`, end = text.indexOf(close, open.lastIndex);
-    from = end < 0 ? text.length : end + close.length;
-    if (end < 0) { withheld = true; break; }
-    open.lastIndex = from;
+    // The block ends where as many of its kind were closed as opened.
+    const edge = new RegExp(`<(/?)${m[1]}(?![\\w-])[^<>]{0,2000}>`, "g");
+    edge.lastIndex = open.lastIndex;
+    let depth = 1;
+    for (let e = edge.exec(text); e; e = edge.exec(text)) if ((depth += e[1] ? -1 : 1) === 0) break;
+    if (depth) { from = text.length; withheld = true; break; }
+    from = open.lastIndex = edge.lastIndex;
   }
   let rest = text.slice(from);
   const start = rest.lastIndexOf("<"), tail = start < 0 ? "" : rest.slice(start);
   if (tail && !tail.includes(">") && tail.length < 2100 && HIDDEN.some(tag => `<${tag}`.startsWith(tail) || (tail.startsWith(`<${tag}`) && !/[\w-]/.test(tail[tag.length + 1])))) {
     rest = rest.slice(0, start);
     withheld = true;
+    harmless = tail;
   }
-  out = (out + rest).replace(/^# AGENTS\.md instructions for [^\n]*\n/gm, "");
+  out = (out + rest).replace(/(?<=^|\n)# AGENTS\.md instructions for [^\n]*\n/g, "");
   const line = out.slice(out.lastIndexOf("\n") + 1);
   if (line && (AGENTS.startsWith(line) || line.startsWith(AGENTS))) {
     out = out.slice(0, out.length - line.length);
     withheld = true;
+    harmless = line.startsWith(AGENTS) ? undefined : line + (harmless ?? "");
   }
-  return { text: out, withheld };
+  return { text: out, withheld, tail: harmless };
 }
 
+const VERBS: Record<string, string> = { read: "Read", edit: "Edit", delete: "Delete", move: "Move", search: "Search", fetch: "Fetch", think: "Think" };
+
 /**
- * What a tool call was about. A title is the provider's own text and may hold a whole command line, a search
- * or an address, so only file paths and tool names are taken from it.
+ * What a tool call was about. A title is free text that may hold a whole command line, a search or a
+ * password being typed, so this uses only what is known to be a file, a program or the name of a tool.
  */
-function toolLabel({ title = "", kind }: Tool): string {
-  switch (kind) {
-    case "read": case "edit": case "delete": case "move": return title || kind;
-    case "execute": {
-      const program = /^(?:\[[^\]]*\] )?["'`]?(?:[^\s"'`=]*[\\/])?([\w.+-]{1,40})["'`]?(?=\s|$)/.exec(title)?.[1];
-      return program ? `Run ${program}` : "Run a command";
-    }
-    case "search": return "Search";
-    case "fetch": return "Fetch";
+function toolLabel(u: any): string | undefined {
+  const input = u.rawInput, kind = u.kind;
+  if (kind === "execute") {
+    const command = Array.isArray(input?.command) ? input.command[0] : input?.command;
+    const program = typeof command === "string" ? /^["']?(?:[^\s"'=]*[\\/])?([\w.+-]{1,40})["']?(?=\s|$)/.exec(command)?.[1] : undefined;
+    return program ? `Run ${program}` : "Run a command";
   }
-  return /^[\w.:/-]{1,80}$/.test(title) && !title.includes("//") ? title : kind && kind !== "other" ? kind : "Tool";
+  if (["read", "edit", "delete", "move"].includes(kind)) {
+    const files = (Array.isArray(u.locations) ? u.locations : []).map((l: any) => l?.path).filter((p: unknown): p is string => typeof p === "string");
+    return [VERBS[kind], files[0]?.slice(-120), files.length > 1 ? `+${files.length - 1}` : ""].filter(Boolean).join(" ");
+  }
+  const name = [u._meta?.claudeCode?.toolName, input?.server && input?.tool ? `${input.server}.${input.tool}` : undefined, /^mcp(?:__|\.)/.test(u.title ?? "") ? u.title : undefined]
+    .find(n => typeof n === "string" && /^[\w.:-]{1,80}$/.test(n));
+  return name ?? VERBS[kind];
 }
 
 /** Codeaw's own tools that only present something; a call after the answer does not make it a progress note. */
@@ -131,6 +143,8 @@ export class MessageIndex {
   /** The assistant message being written now, if the latest activity of the turn is its text. */
   private writing?: Message;
   private next = 0;
+  /** The message last read back from an agent's history; more of it may follow. */
+  private importing?: Message;
 
   /** Takes in what was appended since the last call. */
   feed(entries: LogEntry[]): this {
@@ -149,6 +163,8 @@ export class MessageIndex {
       message.raw += text;
       const shown = withoutHidden(message.raw);
       message.withheld = shown.withheld || undefined;
+      message.tail = shown.tail;
+      this.importing = message;
       text = shown.text.slice(message.length + (message.half?.length ?? 0));
     }
     if (message.half) { text = message.half + text; message.half = undefined; }
@@ -159,6 +175,19 @@ export class MessageIndex {
     message.length += text.length;
   }
 
+  /** Nothing more of a message comes, so the beginning of a tag in it was none. */
+  private finish(at: number, next?: Message): void {
+    const message = this.importing;
+    if (!message || message === next) return;
+    this.importing = undefined;
+    const { tail } = message;
+    if (!tail) return;
+    const { raw } = message;
+    message.raw = message.tail = message.withheld = undefined;
+    this.add(message, at, tail);
+    message.raw = raw;
+  }
+
   private turn(id: string): Turn {
     let turn = this.turns.get(id);
     if (!turn) this.turns.set(id, turn = { toolAfter: false });
@@ -166,6 +195,7 @@ export class MessageIndex {
   }
 
   private entry(e: LogEntry, at: number): void {
+    if (this.importing && (e.kind === "event" || e.update.sessionUpdate !== "user_message_chunk")) this.finish(at);
     if (e.kind === "event") {
       const event = e.event;
       if (event.type === "dequeued") {
@@ -210,14 +240,15 @@ export class MessageIndex {
       case "tool_call":
       case "tool_call_update": {
         const known = this.toolsById.get(u.toolCallId);
-        const title = typeof u.title === "string" && u.title.trim() ? u.title.replace(/\s+/g, " ").trim().slice(0, 120) : undefined;
+        const label = toolLabel(known ? { kind: known.kind, ...u } : u);
         if (known) {
-          if (title) known.title = title;
+          // An update may hold less than the call itself did.
+          if (label && !known.label.startsWith(label) && (u.rawInput || u.locations?.length || u.kind)) known.label = label;
           if (typeof u.kind === "string") known.kind = u.kind;
           if (u.status) known.status = u.status;
           return;
         }
-        const tool: Tool = { title, kind: u.kind ?? undefined, status: u.status ?? undefined };
+        const tool: Tool = { label: label ?? "Tool", kind: u.kind ?? undefined, status: u.status ?? undefined };
         this.toolsById.set(u.toolCallId, tool);
         this.writing = undefined;
         const input = u.rawInput;
@@ -245,17 +276,19 @@ export class MessageIndex {
         this.byKey.set(key, message = this.push("user", undefined));
         message.raw = "";
       }
+      this.finish(at, message);
       message.attachments += attachment;
       this.add(message, at, text);
       this.writing = undefined;
       return;
     }
     const shown = this.byKey.get(`u:${promptId}`);
+    this.finish(at, shown);
     if (shown) {
       if (meta.replace === true && meta.partIndex === 0) {
         for (const unit of this.units) if (unit.message === shown) unit.text = "";
         shown.parts = []; shown.length = 0; shown.half = undefined;
-        shown.raw = ""; // The agent's own copy of it.
+        shown.tail = undefined; shown.raw = ""; // The agent's own copy of it.
       }
       if (meta.steered === true) shown.uncertain = undefined;
       shown.attachments += attachment;
@@ -414,7 +447,7 @@ export class MessageIndex {
       const named = m.turn && m.turn !== turn ? { promptId: m.turn } : {};
       turn = m.turn;
       if (m.role === "activity") {
-        const shown = tools.slice(-MAX_TOOLS).map(t => t.status && /^(pending|in_progress|failed)$/.test(t.status) ? `${toolLabel(t)} [${t.status}]` : toolLabel(t));
+        const shown = tools.slice(-MAX_TOOLS).map(t => t.status && /^(pending|in_progress|failed)$/.test(t.status) ? `${t.label} [${t.status}]` : t.label);
         return { role: "tools" as const, ...named, count: tools.length, tools: shown };
       }
       const info = m.role === "assistant" && m.turn ? this.turns.get(m.turn) : undefined;

@@ -63,6 +63,7 @@ export function createDeliveryTables(db: Database): void {
       id TEXT PRIMARY KEY, session TEXT NOT NULL, state TEXT NOT NULL, value TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS session_questions ON questions(session, state);
+    CREATE TABLE IF NOT EXISTS stops (session TEXT PRIMARY KEY, turn INTEGER NOT NULL);
   `);
 }
 
@@ -76,7 +77,7 @@ const delivery = (row: Record<string, unknown>): DeliveryRow => {
 };
 
 /** Running out of time is not a decision to stop. */
-export const stopped = (run: Run) => run.reason !== "timeout" && (run.state === "cancelled" || run.state === "cancelling");
+const stopped = (run: Run) => run.reason !== "timeout" && (run.state === "cancelled" || run.state === "cancelling");
 
 const COLUMNS = "d.source,d.hash,d.held,d.payload,r.snapshot FROM deliveries d JOIN runs r ON r.id=d.run";
 
@@ -108,21 +109,28 @@ export class Deliveries {
     this.atomic(db => { db.prepare("UPDATE deliveries SET held=? WHERE run=?").run(reason ?? "", run); });
   }
 
-  /** The turns of a chat in the order they began, the latest first. What still waits or was withdrawn is not among them. */
-  private began(db: Database, session: string, limit: number, since = ""): Run[] {
-    return db.prepare(`SELECT r.snapshot FROM events e JOIN runs r ON r.id=e.run
-      WHERE r.session=? AND json_extract(e.envelope,'$.type') IN ('run.started','run.resumed')
-        AND (?='' OR e.rowid>=(SELECT MIN(rowid) FROM events WHERE run=? AND json_extract(envelope,'$.type')='run.started'))
-      ORDER BY e.rowid DESC LIMIT ?`).all(session, since, since, limit).map(row => JSON.parse(String(row.snapshot)) as Run);
+  /** The turn of a chat that began last, which is not always the one accepted last. What still waits or was withdrawn never began. */
+  private began(db: Database, session: string) {
+    return db.prepare(`SELECT e.rowid AS at, r.snapshot FROM events e JOIN runs r ON r.id=e.run
+      WHERE r.session=? AND json_extract(e.envelope,'$.type') IN ('run.started','run.resumed') ORDER BY e.rowid DESC LIMIT 1`).get(session);
   }
 
   lastTurn(session: string): Run | undefined {
-    return this.atomic(db => this.began(db, session, 1)[0]);
+    return this.atomic(db => { const row = this.began(db, session); return row ? JSON.parse(String(row.snapshot)) as Run : undefined; });
+  }
+
+  /** Remembers that the work so far was stopped, however the provider then reports its end. */
+  stop(session: string): void {
+    this.atomic(db => {
+      const row = this.began(db, session);
+      if (row) db.prepare("INSERT INTO stops VALUES (?,?) ON CONFLICT(session) DO UPDATE SET turn=excluded.turn").run(session, Number(row.at));
+    });
   }
 
   /** Whether someone stopped this turn, or one that began after it. */
   stoppedSince(run: Run): boolean {
-    return this.atomic(db => this.began(db, run.sessionId, 1000, run.runId).some(stopped)) ?? false;
+    return stopped(run) || (this.atomic(db => !!db.prepare(`SELECT 1 FROM stops WHERE session=? AND turn>=
+      (SELECT MIN(rowid) FROM events WHERE run=? AND json_extract(envelope,'$.type')='run.started')`).get(run.sessionId, run.runId)) ?? false);
   }
 
   addQuestion(q: Question): boolean {
