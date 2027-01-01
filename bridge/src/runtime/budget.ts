@@ -61,6 +61,7 @@ function capacity(db: Database, id: string, high: boolean, policy: Policy, budge
   if (max.workers === undefined && max.highWorkers === undefined) return;
   const active = db.prepare(`SELECT a.high,a.budget FROM allocations a JOIN runs r ON r.id=a.run
     JOIN budgets b ON a.budget=b.id WHERE a.worker=1 AND a.run<>? AND
+    NOT (r.state='queued' AND a.run IN (SELECT run FROM deliveries)) AND
     (r.state IN ('queued','running','waiting','cancelling') OR (r.state='interrupted' AND b.deadline>?))`).all(id, Date.now());
   const own = active.filter(r => r.budget === budget);
   if (max.workers !== undefined && (active.length >= (policy.workers ?? 2) || own.length >= max.workers)) {
@@ -78,7 +79,7 @@ function reserved(db: Database, budget: string, except: string) {
 }
 
 /** Called in the SAME transaction as run.created. No waiting list on denial. */
-export function reserve(db: Database, run: Run, parent: Run | undefined, policy: Policy, high = true, source?: string) {
+export function reserve(db: Database, run: Run, parent: Run | undefined, policy: Policy, high = true, source?: string, waits = false) {
   const child = run.kind === "delegated";
   if (run.parentRunId && !run.peerSourceSessionId && (!parent || !["running", "waiting"].includes(parent.state) || parent.kind === "delegated")) {
     throw new RuntimeDenied("Parent no longer active or delegation depth exceeded");
@@ -110,7 +111,8 @@ export function reserve(db: Database, run: Run, parent: Run | undefined, policy:
     if (max.children !== undefined && (Number(row.children) >= max.children || (policy.children !== undefined && Number(row.children) >= policy.children))) {
       throw new RuntimeDenied("Root child budget exhausted; not queued");
     }
-    capacity(db, run.runId, high, policy, budget, max);
+    // A message behind a running turn takes its worker slot when it starts.
+    if (!waits) capacity(db, run.runId, high, policy, budget, max);
     db.prepare("UPDATE budgets SET children=children+1 WHERE id=?").run(budget);
   }
   const kind = parent?.kind ?? run.kind;
@@ -147,6 +149,14 @@ export function startAttempt(db: Database, run: Run, policy: Policy, resumed = f
   } else if (max.minutes !== undefined && (renew || !row.deadline)) {
     db.prepare("UPDATE budgets SET deadline=? WHERE id=?").run(Date.now() + max.minutes * 60_000, String(row.id));
   }
+}
+
+/** False while other workers occupy the slots a waiting message needs. Other refusals surface when it starts. */
+export function hasSlot(db: Database, run: Run, policy: Policy): boolean {
+  const row = current(db, run.runId);
+  if (!row.worker || uncappedRoot(run)) return true;
+  try { capacity(db, run.runId, !!row.high, policy, String(row.id), profile(row)); return true; }
+  catch (error) { if (error instanceof RuntimeDenied) return false; throw error; }
 }
 
 /** Called immediately before each observable model dispatch or native tool invocation. */

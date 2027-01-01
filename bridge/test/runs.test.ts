@@ -671,7 +671,7 @@ describe("durable decisions and budgets", () => {
     const child = results[0];
     await expect(manager.mcpContinueConversation(child.sessionId, targets[4], "echo no")).rejects.toThrow(/delegated/);
     for (const started of results) {
-      expect(await manager.mcpFollowConversation(sessionId, started.sessionId, started.cursor, 3000)).toMatchObject({ state: "idle" });
+      expect(await manager.mcpFollowConversation(sessionId, started.sessionId, { cursor: started.cursor, waitMs: 3000 })).toMatchObject({ state: "idle" });
     }
     await client.waitFor(() => client.received.some(r => r.method === "_codeaw/runs/child" && r.params.runId === child.runId));
     await manager.mcpContinueConversation(sessionId, targets[4], "echo ok");

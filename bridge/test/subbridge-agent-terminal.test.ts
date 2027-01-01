@@ -103,7 +103,7 @@ it("requires an explicit directional grant by a directly paired device, a curren
   const child = await invoke("create_conversation", {});
   const started = await invoke("continue_conversation", { sessionId: child.sessionId, message, permissions: "auto_approve" });
   const page = await invoke("follow_conversation", { sessionId: child.sessionId, cursor: started.cursor, waitMs: 5000 });
-  expect(page.chunks[0].text).toMatch(/^(tool|rpc)-error:/);
+  expect(page.messages[0].text).toMatch(/^(tool|rpc)-error:/);
   expect((await list()).terminals).toEqual([]);
   await a.forget(bridgeId);
   expect((await catalog()).filter(name => tools.includes(name))).toEqual([]);

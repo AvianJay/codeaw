@@ -117,7 +117,7 @@ it("confirms a saved no-project chat by ID without workspaces or native discover
   bridge = await startTestBridge({ ...options, home: retainedHome });
   bridge.loaded.config.workspaces = [];
   const result = await bridge.bridge.manager.mcpFollowConversation(source, target.sessionId);
-  expect(result.chunks.map(c => c.text).join("")).toContain("from disk");
+  expect(JSON.stringify(result)).toContain("from disk");
   expect(bridge.bridge.registry.get("fake").running).toBe(false);
 });
 

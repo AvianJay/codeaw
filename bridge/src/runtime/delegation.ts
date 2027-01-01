@@ -30,8 +30,11 @@ export type Delegation = z.infer<typeof peerPolicy>;
 /** These are delegation constraints, never agent sandbox or tool permission overrides. */
 export function authorizeCommand(policy: Delegation, cmd: PeerCommand) {
   if (policy.expiresAt !== undefined && policy.expiresAt <= Date.now()) throw new RuntimeDenied("Delegation policy expired");
-  if (!policy.operations.includes(cmd.name)) throw new RuntimeDenied("Operation outside delegation policy");
+  // Sending a message ahead starts a turn of its own, which is what continuing a conversation does.
+  const ahead = cmd.name === "steer_conversation" && cmd.delivery === "after_turn";
+  if (!policy.operations.includes(ahead ? "continue_conversation" : cmd.name)) throw new RuntimeDenied("Operation outside delegation policy");
   if (cmd.name === "create_conversation" && !policy.agents.includes(cmd.agentId)) throw new RuntimeDenied("Agent outside delegation policy");
+  if (ahead && !policy.permissions.includes("user")) throw new RuntimeDenied("Permission mode outside delegation policy");
   if (cmd.name === "continue_conversation" && !policy.permissions.includes(cmd.permissions)) {
     throw new RuntimeDenied("Permission mode outside delegation policy");
   }

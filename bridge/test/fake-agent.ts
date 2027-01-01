@@ -7,6 +7,8 @@
  *   perm          tool call that asks for permission
  *   elicit        ask a form question (AskUserQuestion style)
  *   slow <n>      n chunks, 40 ms apart; honours cancel and steering
+ *   ramble <n>    n small chunks as fast as possible, split anywhere, with a tool call in the middle
+ *   mcp-slow <n> <tool> <json>  call a codeaw tool, then go on like slow <n>
  *   title <text>  session_info_update
  *   crash         exit the process mid-turn
  *   stderr <text> write a line to stderr
@@ -118,6 +120,9 @@ async function mcpRequest(server: any, method: string, params: unknown): Promise
     child.stdin!.end();
   }
 }
+
+/** Markdown with code, blank lines and emoji, 3 characters per chunk. */
+const ramble = (n: number) => "## 標題 🎉\n\n- 項目 `code`\n\n```ts\nconst a = 1;\n```\n\n".repeat(Math.ceil(n * 3 / 40)).slice(0, n * 3);
 
 const app = acp
   .agent({ name: "fake-agent" })
@@ -376,6 +381,27 @@ const app = acp
             await sleep(40);
           }
           if (l.cancelled) return { stopReason: "cancelled" };
+          break;
+        }
+        case "ramble": {
+          const n = Number(arg), id = "ramble" + crypto.randomBytes(3).toString("hex");
+          await say("I will look first.");
+          await send({ sessionUpdate: "tool_call", toolCallId: id, title: "Read file", kind: "read", status: "pending" });
+          await send({ sessionUpdate: "tool_call_update", toolCallId: id, status: "completed" });
+          const full = ramble(n);
+          for (let i = 0; i < n; i++) await say(full.slice(i * 3, i * 3 + 3), id);
+          break;
+        }
+        case "mcp-slow": {
+          const server = (s.mcp?.at(-1)?.servers as any[]).find((candidate) => candidate.name === "codeaw");
+          const reply = await mcpRequest(server, "tools/call", { name: rest[1], arguments: JSON.parse(rest.slice(2).join(" ")) });
+          await say(`tool: ${reply.result.content[0].text}\n`);
+          for (let i = 0; i < Number(rest[0]); i++) {
+            if (l.cancelled) return { stopReason: "cancelled" };
+            while (l.steer.length) await say(`[steer:${l.steer.shift()}]`);
+            await say(`${i} `, "work");
+            await sleep(40);
+          }
           break;
         }
         case "title": {

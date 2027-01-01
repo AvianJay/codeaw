@@ -1,6 +1,7 @@
-import { RuntimeDenied, reserve, budgetView, startAttempt, charge, recordTools, report, type Policy, type providerFailure } from "./budget.js";
+import { RuntimeDenied, reserve, hasSlot, budgetView, startAttempt, charge, recordTools, report, type Policy, type providerFailure } from "./budget.js";
 import { Controls, reconcileLost } from "./controls.js";
 import { Delegations, audit, type Delegation } from "./delegation.js";
+import { Deliveries } from "./deliveries.js";
 import { logger } from "../util/log.js";
 import type { SessionMeta } from "../session/types.js";
 import { migrate, openDatabase, transaction, type Database } from "./sqlite.js";
@@ -80,6 +81,8 @@ export class RunLedger {
   readonly controls = new Controls(fn => this.access(db => transaction(db, () => fn(db))));
   readonly delegations = new Delegations(fn => this.access(db => transaction(db, () => fn(db))));
 
+  readonly deliveries = new Deliveries(fn => this.access(db => transaction(db, () => fn(db))));
+
   constructor(dataDir: string, private readonly policy: Policy = {}) {
     try {
       const db = this.db = openDatabase(dataDir);
@@ -108,7 +111,9 @@ export class RunLedger {
   private interrupt(reason: "restart" | "shutdown"): void {
     this.access(db => transaction(db, () => {
       reconcileLost(db);
-      const active = db.prepare("SELECT snapshot FROM runs WHERE state IN ('queued','running','waiting','cancelling')").all();
+      // A message that had not started keeps waiting; nothing of it ran.
+      const active = db.prepare(`SELECT snapshot FROM runs WHERE state IN ('queued','running','waiting','cancelling')
+        AND NOT (state='queued' AND id IN (SELECT run FROM deliveries))`).all();
       for (const row of active) {
         const run: Run = JSON.parse(String(row.snapshot));
         this.change(db, run, "interrupted", reason);
@@ -154,7 +159,7 @@ export class RunLedger {
   }
 
   create(session: Session, promptId: string, kind: Kind, links: Links = {}, high?: boolean, source?: string,
-    peer?: { bridgeId: string; key: string }): string | undefined {
+    peer?: { bridgeId: string; key: string }, delivery?: { hash: string; payload: object }): string | undefined {
     return this.access(db => transaction(db, () => {
       const existing = this.input(db, session.id, promptId);
       if (existing) return existing.runId;
@@ -172,7 +177,9 @@ export class RunLedger {
         attempt: 0, revision: 0, state: "queued", createdAt: now, updatedAt: now,
       };
       this.write(db, run, "run.created", promptId);
-      reserve(db, run, parent, this.policy, high, source);
+      reserve(db, run, parent, this.policy, high, source, !!delivery);
+      if (delivery) db.prepare("INSERT INTO deliveries(run,session,source,hash,payload) VALUES (?,?,?,?,?)")
+        .run(runId, session.id, source ?? "", delivery.hash, JSON.stringify(delivery.payload));
       if (peer) {
         // The admission receipt and the run commit together. A crash before the
         // transcript cursor is written must never lose proof of execution.
@@ -201,7 +208,13 @@ export class RunLedger {
     if (!transitions[state].length || state === "paused") reconcileLost(db, run.runId);
     if (!transitions[state].length) run.endedAt = now;
     if (silent) run.delivery = "silent";
+    if (previous === "queued") db.prepare("UPDATE deliveries SET payload='',held='' WHERE run=?").run(run.runId);
     this.write(db, run, state === "running" ? previous === "queued" ? "run.started" : "run.resumed" : `run.${state}`, retry);
+  }
+
+  /** Whether a waiting message may start now as far as worker slots go. */
+  hasSlot(id: string): boolean {
+    return this.access(db => { const run = this.read(db, id); return !run || hasSlot(db, run, this.policy); }) ?? true;
   }
 
   transition(id: string | undefined, state: Exclude<State, "queued">, reason?: Reason, silent?: boolean): void {
@@ -246,6 +259,7 @@ export class RunLedger {
       db.prepare("DELETE FROM operations WHERE sessionId=? AND status!='unknown'").run(session);
       const expired = db.prepare("UPDATE delegation_policies SET revoked=1 WHERE source=? AND revoked=0 RETURNING id").all(session);
       for (const p of expired) audit(db, { event: "source-deleted", policyId: String(p.id), sourceSessionId: session });
+      db.prepare("DELETE FROM questions WHERE session=?").run(session);
       db.prepare("DELETE FROM runs WHERE session=?").run(session);
       db.exec("DELETE FROM budgets WHERE id NOT LIKE 'legacy:%' AND NOT EXISTS (SELECT 1 FROM allocations WHERE budget=budgets.id)");
     }));
@@ -316,7 +330,7 @@ export class RunLedger {
 
   /** Charge the initiating root for a child even if contact is lost during admission.
    * Concurrency, time and actual model/tool consumption belong to the executing node. */
-  reservePeerChild(parent: string, id: string, hash: string, fingerprint?: string, policy?: Delegation, generation = "legacy") {
+  reservePeerChild(parent: string, id: string, hash: string, fingerprint?: string, policy?: Delegation, generation = "legacy", behind?: string) {
     return this.access(db => transaction(db, () => {
       const prior = db.prepare("SELECT parent,digest,status,policy,generation FROM peer_children WHERE id=?").get(id);
       if (prior) {
@@ -331,8 +345,9 @@ export class RunLedger {
         throw new RuntimeDenied("Expected an active interactive root");
       }
       if (policy) {
-        const counts = db.prepare(`SELECT COUNT(*) AS used, SUM(status IN ('uncertain','admitted')) AS active
-          FROM peer_children WHERE policy=? AND status!='rejected'`).get(policy.id)!;
+        // What waits behind a turn in the same chat never runs beside it.
+        const counts = db.prepare(`SELECT COUNT(*) AS used, SUM(status IN ('uncertain','admitted') AND (session IS NULL OR session<>?)) AS active
+          FROM peer_children WHERE policy=? AND status!='rejected'`).get(behind ?? "", policy.id)!;
         if (Number(counts.used) >= policy.maxTasks) throw new RuntimeDenied("Delegation policy task limit reached");
         if (Number(counts.active) >= policy.maxConcurrency) throw new RuntimeDenied("Delegation policy concurrency limit reached");
       }

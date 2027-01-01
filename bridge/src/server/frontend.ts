@@ -347,6 +347,7 @@ export class FrontendConnection implements ClientHandle {
       .onRequest("_codeaw/terminal/detach", passthrough, (ctx) => deps.terminals.detach(this.deviceId, this, ctx.params.terminalId))
       .onRequest("_codeaw/session/reimport", passthrough, (ctx) => this.flushed(manager.reimport(String(ctx.params.sessionId))))
       .onRequest("_codeaw/session/remove_prompt", passthrough, (ctx) => this.flushed(Promise.resolve(manager.removePrompt(ctx.params))))
+      .onRequest("_codeaw/session/release_prompt", passthrough, (ctx) => this.flushed(Promise.resolve(manager.releasePrompt(ctx.params))))
       .onRequest("_codeaw/session/fork", passthrough, (ctx) => this.flushed(manager.forkFromMessage(ctx.params)))
       .onRequest("_codeaw/session/auto_accept", passthrough, (ctx) => this.flushed(Promise.resolve(manager.setSessionAutoAccept(ctx.params))))
       .onRequest("_codeaw/auto_accept/get", passthrough, () => manager.autoAcceptState())

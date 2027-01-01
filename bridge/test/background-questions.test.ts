@@ -1,0 +1,194 @@
+import fs from "node:fs";
+import { afterEach, expect, it } from "vitest";
+import { newFakeSession, promptText, startTestBridge, TestClient, type TestBridge, type TestBridgeOptions } from "./helpers.js";
+
+let tb: TestBridge | undefined;
+const clients: TestClient[] = [];
+const homes: string[] = [];
+afterEach(async () => {
+  for (const client of clients.splice(0)) client.close();
+  await tb?.stop(); tb = undefined;
+  for (const home of homes.splice(0)) fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+});
+async function start(extra: TestBridgeOptions = {}) { tb = await startTestBridge({ mcpHttp: true, mcp: { conversations: true }, ...extra }); }
+async function connect(name = "phone") {
+  const client = await TestClient.connect(tb!.url, tb!.tokenFor(name));
+  clients.push(client);
+  return client;
+}
+async function call(chat: string, name: string, args: unknown): Promise<any> {
+  const mcp = tb!.bridge.manager.mcp!;
+  const response = await fetch(mcp.url, { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${mcp.tokenFor(chat)}` },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }) });
+  const { result } = await response.json() as any;
+  if (result.isError) throw new Error(result.content[0].text);
+  return JSON.parse(result.content[0].text);
+}
+const prompt = (c: TestClient, sessionId: string, text: string) => c.request("session/prompt", promptText(sessionId, text));
+const question = { question: "SQLite or PostgreSQL?", choices: ["SQLite", "PostgreSQL", "You decide"], allowBackground: true };
+const idle = (c: TestClient, id: string) => c.waitFor(() => c.events(id, "state").at(-1)?.event.state === "idle");
+const forms = (c: TestClient) => c.received.filter(r => r.method === "elicitation/create").map(r => r.params);
+/** Answers forms when told to, like a person. */
+function person(c: TestClient) {
+  const open = new Map<string, (answer: unknown) => void>();
+  c.elicitationAnswer = (params) => new Promise(resolve => open.set(params.message, resolve));
+  return async (message: string, answer: unknown) => {
+    await c.waitFor(() => open.has(message));
+    open.get(message)!(typeof answer === "string" ? { action: "accept", content: { answer } } : answer);
+  };
+}
+
+it("returns at once, lets the agent work on, and inserts the answer into the running turn", async () => {
+  await start({ steering: true });
+  const c = await connect(), s = (await newFakeSession(c, tb!.home)).sessionId, answer = person(c);
+  const running = prompt(c, s, `mcp-slow 40 ask_user ${JSON.stringify(question)}`);
+  await c.waitFor(() => c.text(s).includes("5 "));
+  const reply = JSON.parse(/tool: (.*)/.exec(c.text(s))![1]);
+  expect(reply).toMatchObject({ status: "pending", questionId: expect.stringMatching(/^q_/), delivery: "auto" });
+  expect(c.events(s, "state").at(-1).event.state).toBe("running");
+  expect(forms(c)[0]._meta.codeaw).toMatchObject({ requestId: reply.questionId, background: true, async: true });
+  expect(tb!.bridge.manager.inbox().pending).toMatchObject([{ requestId: reply.questionId, kind: "elicitation", background: true }]);
+  await answer(question.question, "PostgreSQL");
+  await running;
+  expect(c.text(s)).toContain(`[steer:[User answered a previous question]\nQuestion: ${question.question}\nAnswer: PostgreSQL\nQuestion ID: ${reply.questionId}]`);
+  expect(tb!.bridge.manager.listRuns({ sessionId: s }).runs).toHaveLength(1);
+  const bubble = c.updates(s).find(u => u.update._meta?.codeaw?.answer)!.update;
+  expect(bubble._meta.codeaw.answer).toEqual({ questionId: reply.questionId, question: question.question, action: "accept", answer: "PostgreSQL" });
+  expect((await call(s, "user_questions", {})).questions).toMatchObject([{ status: "answered", answer: "PostgreSQL", delivery: "sent" }]);
+});
+
+it("queues the answer behind a turn that cannot be steered, and starts a new turn when the agent had finished", async () => {
+  await start();
+  const c = await connect(), s = (await newFakeSession(c, tb!.home)).sessionId, answer = person(c);
+  const running = prompt(c, s, `mcp-slow 20 ask_user ${JSON.stringify(question)}`);
+  await c.waitFor(() => c.text(s).includes("3 "));
+  await answer(question.question, "SQLite");
+  await c.waitFor(() => c.events(s, "state").at(-1).event.queued === 1);
+  await running;
+  await c.waitFor(() => c.text(s).includes("unknown command: [User answered"));
+  await idle(c, s);
+
+  await prompt(c, s, `mcp ask_user ${JSON.stringify({ question: "Free text?", allowBackground: true })}`);
+  expect(c.events(s, "state").at(-1).event.state).toBe("idle"); // An open question keeps nothing busy.
+  // The chat went on to something else; the answer still names its question.
+  await prompt(c, s, "echo unrelated");
+  await answer("Free text?", "多行\n回答");
+  await c.waitFor(() => c.text(s).includes("Question: Free text? Answer: 多行 回答") || c.text(s).includes("Question: Free text?\nAnswer: 多行\n回答"));
+  expect(tb!.bridge.manager.listRuns({ sessionId: s }).runs.map(r => r.state)).toEqual(Array(5).fill("completed"));
+});
+
+it("keeps several questions apart, next to blocking ones and permissions, and takes only the first answer to each", async () => {
+  await start();
+  const c = await connect(), tablet = await connect("tablet"), s = (await newFakeSession(c, tb!.home)).sessionId;
+  await tablet.request("session/load", { sessionId: s, cwd: tb!.home, mcpServers: [] });
+  const answer = person(c), other = person(tablet);
+  for (const q of ["One?", "Two?", "Three?"]) await prompt(c, s, `mcp ask_user ${JSON.stringify({ question: q, choices: ["a", "b"], allowBackground: true })}`);
+  await prompt(c, s, `mcp ask_user ${JSON.stringify({ question: "One?", allowBackground: true })}`);
+  expect(c.text(s)).toContain("already asked");
+  const blocking = prompt(c, s, `mcp ask_user ${JSON.stringify({ question: "Now?" })}`);
+  await answer("Now?", "yes");
+  await blocking;
+  expect(c.text(s)).toContain('{"action":"accept","answer":"yes"}');
+  c.permissionAnswer = () => ({ outcome: { outcome: "selected", optionId: "allow" } });
+  await prompt(c, s, "perm");
+  expect(c.text(s)).toContain("allowed");
+
+  await Promise.all([answer("Two?", "a"), other("Two?", "b")]);
+  await c.waitFor(() => c.text(s).includes("Question: Two?"));
+  await idle(c, s);
+  await answer("One?", { action: "decline" });
+  await c.waitFor(() => c.text(s).includes("[User declined"));
+  await idle(c, s);
+  const runs = tb!.bridge.manager.listRuns({ sessionId: s }).runs.length;
+  await answer("Three?", { action: "cancel" });
+  await c.waitFor(() => c.events(s, "elicitation_resolved").length === 4);
+  await new Promise(r => setTimeout(r, 200));
+  expect(tb!.bridge.manager.listRuns({ sessionId: s }).runs).toHaveLength(runs); // Dismissing starts nothing.
+  const { questions } = await call(s, "user_questions", {});
+  expect(Object.fromEntries(questions.map((q: any) => [q.question, q.status]))).toEqual({ "One?": "declined", "Two?": "answered", "Three?": "cancelled" });
+  expect(c.text(s).match(/Question: Two\?/g)).toHaveLength(1);
+});
+
+it("withdraws questions when the user stops the work, the agent takes them back or they expire", async () => {
+  await start();
+  const c = await connect(), s = (await newFakeSession(c, tb!.home)).sessionId;
+  person(c);
+  const running = prompt(c, s, `mcp-slow 200 ask_user ${JSON.stringify(question)}`);
+  await c.waitFor(() => c.text(s).includes("2 "));
+  await c.notify("session/cancel", { sessionId: s });
+  await running;
+  const list = async () => (await call(s, "user_questions", {})).questions;
+  expect(await list()).toMatchObject([{ status: "cancelled", reason: "stopped" }]);
+  const { questionId } = (await list())[0];
+  expect(() => tb!.bridge.manager.answerQuestion({ id: "x", deviceName: "x" } as any, { questionId, action: "accept", answer: "SQLite" })).toThrow("no longer open");
+
+  await prompt(c, s, `mcp ask_user ${JSON.stringify({ ...question, question: "Back?" })}`);
+  await call(s, "user_questions", { action: "cancel", questionId: (await list())[0].questionId });
+  await prompt(c, s, `mcp ask_user ${JSON.stringify({ ...question, question: "Late?", expiresInMinutes: 5 })}`);
+  await tb!.bridge.manager.sweep(Date.now() + 6 * 60_000);
+  expect((await list()).map((q: any) => q.status)).toEqual(["expired", "cancelled", "cancelled"]);
+  expect(c.events(s, "elicitation_resolved").at(-1).event.expired).toBe(true);
+  expect(tb!.bridge.manager.inbox().pending).toEqual([]);
+});
+
+it("keeps questions over a restart, shows them to a phone that comes back, and delivers the answer once", async () => {
+  await start({ keepHome: true });
+  const { home } = tb!;
+  homes.push(home);
+  let c = await connect();
+  const s = (await newFakeSession(c, home)).sessionId;
+  await prompt(c, s, `mcp ask_user ${JSON.stringify(question)}`);
+  c.close(); clients.length = 0;
+  await tb!.stop();
+  await start({ home, keepHome: true });
+  c = await connect();
+  const answer = person(c);
+  await c.request("session/load", { sessionId: s, cwd: home, mcpServers: [] });
+  await answer(question.question, "You decide");
+  await c.waitFor(() => c.text(s).includes("Answer: You decide"));
+  await idle(c, s);
+  c.close(); clients.length = 0;
+  await tb!.stop();
+  await start({ home, keepHome: true });
+  c = await connect();
+  await c.request("session/load", { sessionId: s, cwd: home, mcpServers: [] });
+  await new Promise(r => setTimeout(r, 300));
+  expect(c.text(s).match(/Answer: You decide/g)).toHaveLength(1);
+  expect(forms(c)).toEqual([]);
+});
+
+it("does not let a worker gain the right to delegate by asking the user", async () => {
+  await start();
+  const c = await connect();
+  const source = (await newFakeSession(c, tb!.home)).sessionId, worker = (await newFakeSession(c, tb!.home)).sessionId;
+  const answer = person(c);
+  await call(source, "continue_conversation", { sessionId: worker, message: `mcp ask_user ${JSON.stringify({ question: "Go?", allowBackground: true })}` });
+  await c.waitFor(() => forms(c).length === 1);
+  await idle(c, worker);
+  // The agent acts on the answer in the turn it starts.
+  const request = tb!.bridge.registry.get("fake").request.bind(tb!.bridge.registry.get("fake"));
+  tb!.bridge.registry.get("fake").request = (async (method: string, params: any) => request(method, method === "session/prompt" && params.prompt[0].text.startsWith("[User answered")
+    ? { ...params, prompt: [{ type: "text", text: "mcp create_conversation {}" }] } : params)) as any;
+  await answer("Go?", "yes");
+  await c.waitFor(() => c.text(worker).includes("tool-error"));
+  expect(c.text(worker)).toContain("delegated turn cannot");
+  await idle(c, worker);
+  await expect(call(worker, "create_conversation", {})).rejects.toThrow("new source turn");
+});
+
+it("accepts several choices, or text besides them, and refuses anything else", async () => {
+  await start();
+  const c = await connect(), s = (await newFakeSession(c, tb!.home)).sessionId;
+  await prompt(c, s, `mcp ask_user ${JSON.stringify({ ...question, multiple: true })}`);
+  const device = { id: "x", deviceName: "x" } as any, { manager } = tb!.bridge;
+  const { questionId } = (await call(s, "user_questions", {})).questions[0];
+  for (const answer of ["SQLite", ["Oracle"], [], ["SQLite", "SQLite"]]) expect(() => manager.answerQuestion(device, { questionId, action: "accept", answer })).toThrow("offered");
+  manager.answerQuestion(device, { questionId, action: "accept", answer: ["SQLite", "PostgreSQL"] });
+  await c.waitFor(() => c.text(s).includes("Answer: SQLite, PostgreSQL"));
+  await idle(c, s);
+  c.elicitationAnswer = () => ({ action: "accept", content: { answer: "MongoDB" } });
+  await prompt(c, s, `mcp ask_user ${JSON.stringify({ question: "Which?", choices: ["a", "b"], allowCustom: true })}`);
+  expect(c.text(s)).toContain('"answer":"MongoDB"');
+  await prompt(c, s, `mcp ask_user ${JSON.stringify({ question: "x", multiple: true })}`);
+  expect(c.text(s)).toContain("need choices");
+});

@@ -68,6 +68,7 @@ const scheduled = new Set(["now", "memory_read", "memory_search", "schedule_list
 export const unavailableScripts = new Set<string>();
 const trusted = new Map([
   ["ask_user", "communication.ask"], ["suggest_replies", "communication.suggest"], ["notify", "communication.notify"],
+  ["user_questions", "communication.questions"],
   ["get_cpa_quota", "quota.read"], ["list_conversations", "agents.discover"], ["follow_conversation", "runs.observe"],
 ]);
 

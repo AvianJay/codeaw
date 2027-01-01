@@ -226,7 +226,7 @@ it("discovers eligible agents, confirms remote writes and limits settings, owner
   expect((await invoke("get_conversation_settings", { sessionId })).configOptions)
     .toContainEqual(expect.objectContaining({ id: "reasoning_effort", currentValue: "high" }));
   const started = await invoke("continue_conversation", { sessionId, message: "perm", permissions: "review", mutationId: randomUUID() });
-  const follow = () => invoke("follow_conversation", { sessionId, cursor: started.cursor, waitMs: 1500 });
+  const follow = () => invoke("follow_conversation", { sessionId, cursor: started.cursor, waitMs: 1500, format: "chunks" });
   const page = await follow();
   expect(page.permissions).toMatchObject([{ promptId: started.promptId, decisions: ["allow", "reject"] }]);
   expect(page.toolCalls).toMatchObject([{ kind: "delete", status: "pending" }]);
@@ -237,14 +237,14 @@ it("discovers eligible agents, confirms remote writes and limits settings, owner
   await invoke("respond_conversation_permission", { ...answer, mutationId: randomUUID() });
   expect((await follow()).chunks).toMatchObject([{ text: "rejected" }]);
   const nested = await invoke("continue_conversation", { sessionId, message: "mcp create_conversation {}", mutationId: randomUUID() });
-  expect((await invoke("follow_conversation", { sessionId, cursor: nested.cursor, waitMs: 3000 })).chunks[0].text).toContain("delegated turn");
+  expect((await invoke("follow_conversation", { sessionId, cursor: nested.cursor, waitMs: 3000, format: "chunks" })).chunks[0].text).toContain("delegated turn");
   await expect(a.call(bridgeId, { depth: 2, sourceSessionId: "fake:x", command: { name: "list_conversations" } }))
     .rejects.toThrow("Invalid peer");
   b.link(a.descriptor(main.http), ["devices"]);
   await a.refresh();
   await expect(invoke("list_conversations", { bridgeId })).rejects.toThrow("tool-error");
   a.unlink(bridgeId);
-  expect(main.bridge.manager.mcp!.toolNames).not.toContain("cancel_conversation");
+  expect(main.bridge.manager.mcp!.toolNames).toContain("cancel_conversation");
   expect(main.bridge.manager.mcp!.instructions).not.toContain("mutationId");
   await expect(create()).rejects.toThrow("not enabled");
   expect(worker.bridge.manager.activeSessionCount).toBe(0);

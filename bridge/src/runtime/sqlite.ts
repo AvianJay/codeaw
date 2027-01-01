@@ -1,5 +1,6 @@
 import { createRequire } from "node:module";
 import path from "node:path";
+import { createDeliveryTables } from "./deliveries.js";
 
 // Only use the synchronous subset common to Node and the compiled Bun bridge.
 type Value = string | number;
@@ -83,6 +84,7 @@ export function migrate(db: Database): void {
       CREATE UNIQUE INDEX IF NOT EXISTS delegation_policy ON delegation_policies(source,destination) WHERE revoked=0;
       CREATE TABLE IF NOT EXISTS delegation_events (entry TEXT NOT NULL);
     `);
+    createDeliveryTables(db);
     const columns = db.prepare("PRAGMA table_info(peer_children)").all();
     if (!columns.some(c => c.name === "status")) {
       db.exec(`

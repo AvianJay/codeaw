@@ -1,0 +1,146 @@
+import { expect, it } from "vitest";
+import { messagesPage, type MessageQuery } from "../src/session/messages.js";
+import { transcriptPage } from "../src/mcp/conversations.js";
+import type { LogEntry } from "../src/session/types.js";
+
+/** Writes a log the way the session manager does. */
+class Log {
+  entries: LogEntry[] = [];
+  private n = 0;
+  update(update: any) { this.entries.push({ seq: ++this.n, t: this.n, kind: "update", update }); return this; }
+  event(event: any) { this.entries.push({ seq: ++this.n, t: this.n, kind: "event", event }); return this; }
+  user(promptId: string, text: string, flags = {}) {
+    return this.update({ sessionUpdate: "user_message_chunk", content: { type: "text", text }, _meta: { codeaw: { mid: `u-${promptId}`, promptId, ...flags } } });
+  }
+  begin(turnPromptId: string) { return this.event({ type: "state", state: "running", queued: 0, turnPromptId }); }
+  end(promptId: string, stopReason = "end_turn") { return this.event({ type: "state", state: "idle", queued: 0, stopReason, completedTurn: { promptId, startedAt: 0, endedAt: 0 } }); }
+  say(turnPromptId: string | undefined, mid: string, ...parts: string[]) {
+    for (const text of parts) this.update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text }, _meta: { codeaw: { mid, turnPromptId } } });
+    return this;
+  }
+  think(text: string) { return this.update({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text }, _meta: { codeaw: { mid: "think" } } }); }
+  tool(toolCallId: string, title: string, extra = {}) { return this.update({ sessionUpdate: "tool_call", toolCallId, title, status: "completed", ...extra }); }
+  read(query: MessageQuery = {}): any { return messagesPage(this.entries, "abc", query); }
+  text(query: MessageQuery = {}) { return this.read(query).messages.map((m: any) => `${m.role}: ${m.text ?? m.count}`); }
+}
+
+const turn = (log: Log, id: string, question: string, answer: string) =>
+  log.user(id, question).begin(id).say(id, `p${id}`, "Looking").tool(`t${id}`, "Read a.ts").say(id, `a${id}`, ...answer).end(id);
+
+it("joins chunks into whole messages, keeps their text exactly and leaves out everything private", () => {
+  const answer = "## 結果\n\n```ts\nconst x = \"🎉\";\n```\n\n- a\n- b\n";
+  const log = new Log().user("1", "修正登入").begin("1").think("SECRET REASONING").say("1", "p", "我找", "到了。")
+    .tool("t", "Edit auth.ts", { rawInput: { token: "RAW" }, rawOutput: "OUT" })
+    .update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "CHILD" }, _meta: { parentToolCallId: "t", codeaw: { mid: "c" } } })
+    .say("1", "a", ...answer).end("1");
+  expect(log.read().messages).toEqual([
+    { id: 0, role: "user", promptId: "1", text: "修正登入" },
+    { id: 1, role: "assistant", kind: "progress", text: "我找到了。" },
+    { id: 3, role: "assistant", kind: "final", text: answer },
+  ]);
+  expect(JSON.stringify(log.read({ tools: "summary" }))).not.toMatch(/SECRET|RAW|OUT|CHILD/);
+  expect(log.read({ tools: "summary" }).messages[2]).toEqual({ role: "tools", count: 1, tools: ["Edit auth.ts"] });
+});
+
+it("reads the latest messages first, pages back without gaps and filters by role, turn and final answer", () => {
+  const log = new Log();
+  for (let i = 0; i < 30; i++) turn(log, `${i}`, `q${i}`, `answer ${i}`);
+  const latest = log.read({ limit: 2 });
+  expect(latest.messages.map((m: any) => m.text)).toEqual(["Looking", "answer 29"]);
+  expect(latest.hasMore).toBe(false);
+  const seen: string[] = [];
+  let cursor: string | undefined;
+  for (let page = log.read({ limit: 7 }); ; page = log.read({ limit: 7, cursor })) {
+    seen.unshift(...page.messages.map((m: any) => m.text));
+    if (!(cursor = page.olderCursor)) break;
+    expect(page.messages).toHaveLength(7);
+  }
+  expect(seen).toEqual(Array.from({ length: 30 }, (_, i) => [`q${i}`, "Looking", `answer ${i}`]).flat());
+  expect(log.text({ finalOnly: true, limit: 1 })).toEqual(["assistant: answer 29"]);
+  expect(log.text({ role: "user", limit: 2 })).toEqual(["user: q28", "user: q29"]);
+  expect(log.text({ promptId: "4" })).toEqual(["user: q4", "assistant: Looking", "assistant: answer 4"]);
+  expect(log.text({ order: "oldest", limit: 2 })).toEqual(["user: q0", "assistant: Looking"]);
+});
+
+it("follows a growing chat at any page size without losing, repeating or splitting text", () => {
+  for (const maxChars of [2, 3, 7, 1000]) {
+    for (const every of [1, 3, 50]) {
+      const log = new Log(), got = new Map<number, string>();
+      let cursor: string | undefined = "m:abc:0:0";
+      const poll = () => {
+        for (let more = true; more;) {
+          const page = log.read({ cursor, maxChars });
+          for (const m of page.messages) {
+            const before = got.get(m.id) ?? "";
+            expect(m.offset ?? 0).toBe(before.length);
+            expect(m.text.isWellFormed()).toBe(true);
+            got.set(m.id, before + m.text);
+          }
+          if (page.nextCursor === cursor) break;
+          cursor = page.nextCursor; more = page.hasMore;
+        }
+      };
+      const parts = [..."a🎉b標題\n\n"].flatMap(c => c.length > 1 ? [c[0], c[1]] : [c]);
+      log.user("1", "go").begin("1");
+      for (let i = 0; i < 60; i++) {
+        log.say("1", "x", parts[i % parts.length]);
+        // Something else is added while the message is being written.
+        if (i === 20) log.user("s", "also", { queued: true, steered: false }).user("s", "", { queued: false, steered: true });
+        if (i % every === 0) poll();
+      }
+      log.say("1", "y", "done").end("1");
+      poll();
+      const text = Array.from({ length: 60 }, (_, i) => parts[i % parts.length]).join("");
+      expect([...got.values()]).toEqual(["go", text, "also", "done"]);
+    }
+  }
+});
+
+it("shows a queued message only once its turn starts, and never one that was withdrawn", () => {
+  const log = new Log().user("1", "first").begin("1").say("1", "a", "work")
+    .user("2", "second", { queued: true }).user("3", "third", { queued: true }).event({ type: "dequeued", promptId: "3", cancelled: true, removed: true });
+  const before = log.read();
+  expect(before.messages.map((m: any) => m.text)).toEqual(["first", "work"]);
+  expect(before.messages[1]).toMatchObject({ streaming: true });
+  expect(before.messages[1].kind).toBeUndefined();
+  log.say("1", "a", "ing").end("1").event({ type: "dequeued", promptId: "2" }).begin("2").say("2", "b", "next");
+  expect(log.read({ cursor: before.nextCursor }).messages).toMatchObject([
+    { id: 1, text: "ing", continued: true, offset: 4, kind: "final" }, { role: "user", text: "second", promptId: "2" }, { text: "next", streaming: true },
+  ]);
+  expect(log.text()).toEqual(["user: first", "assistant: working", "user: second", "assistant: next"]);
+});
+
+it("does not guess a final answer", () => {
+  expect(new Log().user("1", "q").begin("1").say("1", "a", "Let me run it").tool("t", "npm test").end("1").read().messages[1].kind).toBe("progress");
+  expect(new Log().user("1", "q").begin("1").say("1", "a", "Done").tool("t", "mcp__codeaw__suggest_replies").end("1").read().messages[1].kind).toBe("final");
+  expect(new Log().user("1", "q").begin("1").say("1", "a", "half").end("1", "cancelled").read().messages[1]).toMatchObject({ interrupted: "cancelled" });
+  // Imported from an agent's own history: no turn boundaries were recorded.
+  const imported = new Log().update({ sessionUpdate: "user_message_chunk", content: { type: "text", text: "<system-reminder>HIDDEN</system-reminder>hi" }, _meta: { codeaw: { mid: "m1" } } })
+    .update({ sessionUpdate: "user_message_chunk", content: { type: "text", text: "<environment_context>HIDDEN</environment_context>" }, _meta: { codeaw: { mid: "m2" } } })
+    .say(undefined, "m3", "hello");
+  expect(imported.read().messages).toEqual([{ id: 0, role: "user", text: "hi" }, { id: 1, role: "assistant", text: "hello" }]);
+});
+
+it("cuts long messages and lets the rest be read", () => {
+  const long = "字🎉".repeat(9000);
+  const log = new Log().user("1", "x".repeat(20000)).begin("1").say("1", "a", ...(long.match(/[\s\S]{1,3}/g)!)).end("1");
+  const page = log.read({ maxChars: 5000 });
+  const last = page.messages.at(-1);
+  expect(last).toMatchObject({ truncated: true, totalChars: long.length });
+  let text = last.text, cursor = last.moreCursor;
+  while (cursor) { const next = log.read({ cursor, maxChars: 5000 }); text += next.messages[0].text; cursor = next.hasMore ? next.nextCursor : undefined; }
+  expect(text).toBe(long);
+  for (const cursor of ["m:dead:0:0", "m:abc:999999:0", "t:abc:99:0", "b:abc:99:0", "junk"]) expect(() => log.read({ cursor })).toThrow(/cursor/);
+});
+
+it("turns thousands of chunks into one call", () => {
+  const text = "一段很長的回答，含 `code`。\n".repeat(450);
+  const log = new Log().user("1", "q").begin("1").say("1", "a", ...text.match(/[\s\S]{1,2}/g)!).end("1");
+  let pages = 0, cursor: string | undefined, bytes = 0;
+  for (let more = true; more; pages++) { const page = transcriptPage(log.entries, "abc", cursor); bytes += JSON.stringify(page).length; cursor = page.nextCursor; more = page.hasMore; }
+  const one = log.read({ finalOnly: true, limit: 1 });
+  expect(one.messages[0].text).toBe(text);
+  expect(log.entries.length).toBeGreaterThan(3500);
+  expect(pages).toBeGreaterThan(50);
+  expect(bytes / JSON.stringify(one).length).toBeGreaterThan(20);
+});
