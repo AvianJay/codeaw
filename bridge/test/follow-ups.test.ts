@@ -551,8 +551,8 @@ it.each([
   expect(manager.mcpListQuestions(b).questions[0].answer).toBe("LATE");
 });
 
-it("checks a newer turn's durable stop before an older rejected answer can start its fallback", async () => {
-  const { c, b } = await pair({ steering: true });
+it.each(["user", "delegator"])("checks a newer turn's durable %s stop before an older rejected answer can start its fallback", async who => {
+  const { c, a, b } = await pair({ steering: true });
   const { manager, registry } = tb!.bridge;
   const first = ask(c, b, "slow 10");
   await working(c, b);
@@ -564,15 +564,46 @@ it("checks a newer turn's durable stop before an older rejected answer can start
   manager.answerQuestion({ id: "x", deviceName: "test" } as any, { questionId, action: "accept", answer: "LATE" });
   await first;
   const length = c.text(b).length;
-  const second = ask(c, b, "slow 200");
-  await working(c, b, length);
-  const [run] = manager.listRuns({ sessionId: b }).runs;
-  await c.request("_codeaw/runs/cancel", { sessionId: b, runId: run.runId });
-  await second;
+  if (who === "user") {
+    const second = ask(c, b, "slow 200");
+    await working(c, b, length);
+    const [run] = manager.listRuns({ sessionId: b }).runs;
+    await c.request("_codeaw/runs/cancel", { sessionId: b, runId: run.runId });
+    await second;
+  } else {
+    const second = await manager.startDelegatedConversation(a, b, "slow 200");
+    await working(c, b, length);
+    await manager.mcpCancelConversation(a, b, second.promptId);
+    await second.done;
+  }
   refuse();
   await c.waitFor(() => manager.mcpListQuestions(b).questions[0].delivery !== "attempting");
-  expect(manager.mcpListQuestions(b).questions[0]).toMatchObject({ delivery: "cancelled", answer: "LATE" });
-  expect(manager.listRuns({ sessionId: b }).runs).toHaveLength(2);
+  expect(manager.mcpListQuestions(b).questions[0]).toMatchObject({ delivery: who === "user" ? "cancelled" : "held", answer: "LATE" });
+  expect(manager.listRuns({ sessionId: b }).runs.filter(r => r.attempt > 0)).toHaveLength(2);
+});
+
+it("an explicit user stop during provider timeout cancellation still withdraws every applicable delivery and question", async () => {
+  const { c, a, b, queue } = await pair();
+  const { manager, registry } = tb!.bridge, m = manager as any;
+  const active = await manager.startDelegatedConversation(a, b, "slow 300");
+  await working(c, b);
+  const question = (text: string) => manager.mcpAskLater(b, text, { responseDelivery: "after_turn", expiresInMinutes: 30 }).questionId;
+  const pending = question("Not answered?"), answer = question("Answered?");
+  const queued = await queue("echo NEVER");
+  manager.answerQuestion({ id: "x", deviceName: "phone" } as any, { questionId: answer, action: "accept", answer: "NEVER" });
+  const agent = registry.get("fake");
+  const notify = vi.spyOn(agent, "notify").mockResolvedValueOnce(undefined); // The first cancel has not stopped the provider yet.
+  const control = m.sessions.get(b).turn.control;
+  control.arm(Date.now() + 10, () => void manager.cancelRun({ sessionId: b, runId: active.runId }, "timeout"));
+  await c.waitFor(() => control.timedOut && notify.mock.calls.length === 1);
+  expect(manager.inbox().pending).toMatchObject([{ requestId: pending }]);
+  expect(manager.runDetails(queued).run.state).toBe("queued");
+  await c.notify("session/cancel", { sessionId: b });
+  await active.done;
+  expect(manager.inbox().pending).toEqual([]);
+  expect(manager.mcpListQuestions(b).questions).toMatchObject([{ delivery: "cancelled" }, { status: "cancelled" }]);
+  expect(manager.runDetails(queued).run.state).toBe("cancelled");
+  expect(c.text(b)).not.toContain("NEVER");
 });
 
 it("does not expand a parent stop to the chat of its real quota-paused child", async () => {
@@ -615,6 +646,9 @@ it("does not activate a native chat when a device opens it while its queue waits
   const at = new Date().toISOString();
   let settled = false;
   vi.spyOn(m.native, "lastTurn").mockImplementation(() => ({ at, settled }));
+  // Adapters can finish reporting setup after the release; do not lose the external timestamp.
+  m.onUpdate("fake", { sessionId: s.meta.backendId, update: { sessionUpdate: "available_commands_update", availableCommands: [] } });
+  expect(m.store.readMeta(b).unread).toBe(true);
   const load = vi.spyOn(m, "ensureActive");
   await queue("echo AFTER");
   const tablet = await connect("tablet");
@@ -628,6 +662,49 @@ it("does not activate a native chat when a device opens it while its queue waits
   m.startNext(s);
   await c.waitFor(() => c.text(b).includes("AFTER"));
   expect(catchUp).toHaveBeenCalledOnce();
+});
+
+it("a live but stale backend waits for a terminal turn and reloads before dispatch", async () => {
+  const { c, b, queue } = await pair();
+  const m = tb!.bridge.manager as any, s = m.sessions.get(b);
+  expect(s.backendGen).toBeGreaterThan(0);
+  s.meta.updatedAt = new Date(Date.now() - 20_000).toISOString();
+  const at = new Date().toISOString();
+  let settled = false;
+  vi.spyOn(m.native, "lastTurn").mockImplementation(() => ({ at, settled }));
+  vi.spyOn(m, "desktopWroteSince").mockReturnValue(false);
+  const release = vi.spyOn(m, "releaseBackend"), reload = vi.spyOn(m, "catchUp");
+  const row = await queue("echo AFTER_TERMINAL");
+  expect(row.status).toBe("queued");
+  expect(m.store.readMeta(b).unread).toBe(true);
+  expect(release).not.toHaveBeenCalled();
+  expect(m.runs.get(row.runId).attempt).toBe(0);
+  settled = true;
+  m.startNext(s);
+  await c.waitFor(() => c.text(b).includes("AFTER_TERMINAL"));
+  expect(release).toHaveBeenCalled();
+  expect(reload).toHaveBeenCalledOnce();
+  expect(m.store.readMeta(b).unread).toBeUndefined();
+});
+
+it("a held message does not prevent passive history catch-up and survives the rebuilt log", async () => {
+  const { c, b, queue } = await pair();
+  const m = tb!.bridge.manager as any, s = m.sessions.get(b);
+  await ask(c, b, "refuse");
+  const held = await queue("echo FROM_HOLD");
+  expect(held.status).toBe("held");
+  await m.releaseBackend(s);
+  const epoch = s.meta.epoch, at = new Date(Date.now() + 5_000).toISOString();
+  vi.spyOn(m.native, "lastTurn").mockReturnValue({ at, settled: true });
+  await m.follow();
+  expect(s.meta.epoch).not.toBe(epoch);
+  expect(s.backendGen).toBe(0);
+  expect(m.runs.get(held.runId).attempt).toBe(0);
+  const messages = rawLog(tb!, b).filter(e => e.params.update?._meta?.codeaw?.promptId === held.promptId);
+  expect(messages.map(e => e.params.update.content.text)).toEqual(["echo FROM_HOLD"]);
+  expect(messages[0].params.update._meta.codeaw.held).toBe("failed");
+  m.releasePrompt({ sessionId: b, promptId: held.promptId });
+  await c.waitFor(() => c.text(b).includes("FROM_HOLD"));
 });
 
 it("waits for the target's queued settings change to finish before dispatch", async () => {
@@ -691,6 +768,10 @@ it("preserves an unlabelled answer across queue-count events and ends it despite
   const say = (text: string) => manager.onUpdate("fake", { sessionId: b.slice(5),
     update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } });
   say("whole ");
+  const { questionId } = manager.mcpAskLater(b, "Background?", { responseDelivery: "after_turn", expiresInMinutes: 30 });
+  manager.answerQuestion({ id: "x", deviceName: "phone" } as any, { questionId, action: "accept", answer: "Unrelated" });
+  const [answer] = manager.listRuns({ sessionId: b }).runs;
+  expect(manager.removePrompt({ sessionId: b, promptId: answer.promptId })).toEqual({ removed: true });
   const queued = await queue("echo NEVER");
   await manager.mcpCancelConversation(a, b, queued.promptId);
   say("answer");
@@ -774,6 +855,25 @@ it("records a stop of work that only waits, and one of a turn paused by its quot
   vi.spyOn(manager.runs, "cancelTree").mockReturnValue([{ ...paused, state: "paused" }]);
   await c.request("_codeaw/runs/cancel", { sessionId: b, runId: paused.runId });
   expect(manager.runs.get(runId).state).toBe("cancelled");
+});
+
+it.each([false, true])("retains the late stop boundary after withdrawing the head (survivor already started: %s)", async started => {
+  const { c, a, b, queue } = await pair(), m = tb!.bridge.manager as any;
+  const first = ask(c, b, "slow 12");
+  await working(c, b);
+  const [before] = m.listRuns({ sessionId: b }).runs;
+  const head = await queue("echo HEAD"), next = await queue("slow 300");
+  const slots = vi.spyOn(m.runs, "hasSlot").mockReturnValue(false);
+  await first;
+  expect(await m.mcpCancelConversation(a, b, head.promptId)).toMatchObject({ removed: true });
+  if (started) {
+    slots.mockRestore();
+    m.startNext(m.sessions.get(b));
+    await c.waitFor(() => m.runs.get(next.runId).state === "running");
+  }
+  await c.request("_codeaw/runs/cancel", { sessionId: b, runId: before.runId });
+  await c.waitFor(() => m.runs.get(next.runId).state === "cancelled");
+  expect(m.runs.get(next.runId).attempt).toBe(Number(started));
 });
 
 it("waits for another app's unfinished turn, and holds messages when the chat cannot be read again", async () => {

@@ -155,10 +155,17 @@ export class Deliveries {
           cancelled.add(run.runId);
         }
       }
-      const questions = db.prepare(`SELECT q.value FROM questions q WHERE q.session=? AND ${OPEN_OR_WAITING}`).all(session);
+      const questions = db.prepare(`SELECT q.value FROM questions q WHERE q.session=? AND (${OPEN_OR_WAITING}
+        OR (q.state IN ('answered','declined') AND json_extract(q.value,'$.delivery')='attempting'))`).all(session);
       for (const row of questions) {
         const q: Question = JSON.parse(String(row.value));
-        if (scope && (q.state !== "pending" || q.runId !== scope.runId)) continue;
+        if (scope && q.state !== "pending") {
+          // A refusal can arrive after the turn that was stopped. Never retry an
+          // unacknowledged insertion; if it is definitively refused, hold the fallback.
+          db.prepare("UPDATE questions SET value=? WHERE id=?").run(JSON.stringify({ ...q, answerHold: "failed" }), q.id);
+          continue;
+        }
+        if (q.delivery === "attempting" || (scope && q.runId !== scope.runId)) continue;
         if (stopQuestion(db, q).state === "cancelled") withdrawn.push(q);
       }
       if (!scope) {

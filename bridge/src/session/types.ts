@@ -3,6 +3,7 @@ import type { AutoAcceptMode } from "./auto-accept.js";
 import type { GenerationCheckpoint } from "./generation.js";
 
 export type TurnState = "idle" | "running" | "requires_action";
+export type PromptReceipt = "received" | "read" | "failed" | "unknown";
 
 export interface CompletedTurn {
   promptId: string;
@@ -43,7 +44,7 @@ export type CodeawEvent =
   | { type: "dequeued"; promptId: string; cancelled?: boolean; removed?: boolean }
   /** A companion check-in ended with nothing to say: clients hide its wake-up message. */
   | { type: "wakeup_silent"; promptId: string }
-  | { type: "prompt_receipt"; promptId: string; status: "received" | "read" | "failed" }
+  | { type: "prompt_receipt"; promptId: string; status: PromptReceipt }
   | { type: "error"; message: string; code?: number };
 
 export interface UpdateEntry {

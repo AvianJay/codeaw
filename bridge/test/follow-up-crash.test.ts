@@ -69,7 +69,7 @@ it("recovers premature dequeues as held, retracts the false starts on replay, an
 });
 
 it.each(["before-start", "committed", "dispatched"])("never publishes a start before commit and never resends an uncertain attempt: %s", async point => {
-  const { b, runId, promptId } = crash(point, (db, { runId, b, promptId }, store) => {
+  const { a, b, runId, promptId } = crash(point, (db, { runId, b, promptId }, store) => {
     const row = db.prepare("SELECT state,json_extract(snapshot,'$.attempt') AS attempt FROM runs WHERE id=?").get(runId);
     expect(row).toEqual(point === "before-start" ? { state: "queued", attempt: 0 } : { state: "running", attempt: 1 });
     const events = store.readEntries(b).flatMap(e => e.kind === "event" ? [e.event] : []);
@@ -87,6 +87,12 @@ it.each(["before-start", "committed", "dispatched"])("never publishes a start be
     await c.waitFor(() => c.text(b) === "BOUNDARY");
   } else {
     expect(run()).toMatchObject({ state: "interrupted", reason: "restart", attempt: 1 });
+    if (point === "dispatched") {
+      const page = await manager.mcpFollowConversation(a, b, { promptId, role: "assistant" }) as any;
+      expect(page).toMatchObject({ state: "idle", runState: "interrupted", messages: [{ text: "DELIVERED", interrupted: "interrupted" }] });
+      expect(page.messages[0].streaming).toBeUndefined();
+      expect(page.messages[0].kind).not.toBe("final");
+    }
     expect(manager.releasePrompt({ sessionId: b, promptId })).toEqual({ released: false });
     expect(manager.removePrompt({ sessionId: b, promptId })).toEqual({ removed: false, reason: "processing" });
     await c.request("session/prompt", promptText(b, "echo NEXT"));
@@ -146,14 +152,36 @@ it("persists a scoped stop and holds a user answer and another sender's work acr
   expect(c.text(b)).not.toContain("DROP");
 });
 
-it("never retries a background answer whose steering acknowledgement was lost", async () => {
-  const { b, answered } = crash("steering");
+it.each(["steering", "steering-recorded"])("keeps a lost or recorded steering acknowledgement consistent on replay: %s", async point => {
+  const { a, b, answered } = crash(point);
   const { manager, c, load } = await restart();
   await load(b);
-  expect(manager.mcpListQuestions(b).questions.find(q => q.questionId === answered)).toMatchObject({ delivery: "uncertain" });
+  const uncertain = point === "steering";
+  expect(manager.mcpListQuestions(b).questions.find(q => q.questionId === answered)).toMatchObject({ delivery: uncertain ? "uncertain" : "sent" });
+  const bubble = c.updates(b).find(e => e.update._meta?.codeaw?.answer?.questionId === answered).update._meta.codeaw;
+  expect(bubble.queued).toBe(false);
+  expect(c.events(b, "dequeued").filter(e => e.event.promptId === bubble.promptId)).toHaveLength(0);
+  expect(c.events(b, "prompt_receipt").findLast(e => e.event.promptId === bubble.promptId)?.event.status).toBe(uncertain ? "unknown" : "read");
+  const page = await manager.mcpFollowConversation(a, b, { role: "user" }) as any;
+  const answer = page.messages.filter((item: any) => item.answerTo === answered);
+  expect(answer).toHaveLength(1);
+  expect(answer[0].text).toContain("MAYBE");
+  expect(answer[0].uncertain ?? false).toBe(uncertain);
   await c.request("session/prompt", promptText(b, "echo NEXT"));
   expect(c.text(b)).not.toContain("MAYBE");
   expect(manager.listRuns({ sessionId: b }).runs.filter(r => r.attempt > 0)).toHaveLength(2);
+});
+
+it.each(["fifo", "legacy-fifo"])("keeps an after-turn answer behind earlier held deliveries across restart: %s", async point => {
+  const { b, answered, own } = crash(point);
+  const { manager, c, load } = await restart();
+  await load(b);
+  expect(manager.listRuns({ sessionId: b }).runs.slice(0, 3).map(r => r.attempt)).toEqual([0, 0, 0]);
+  expect(manager.mcpListQuestions(b).questions.find(q => q.questionId === answered)?.delivery).toBe("held");
+  expect(c.updates(b).filter(e => e.update._meta?.codeaw?.held === "restart")).toHaveLength(3);
+  expect(manager.releasePrompt({ sessionId: b, promptId: own.promptId })).toEqual({ released: true });
+  await c.waitFor(() => c.text(b).includes("Answer: KEEP"));
+  expect(c.text(b)).toMatch(/DROPOTHER.*Answer: KEEP/s);
 });
 
 it("recovers a refused insertion as one answer, not a cancelled card and a duplicate", async () => {
@@ -193,6 +221,26 @@ it("a locked ledger cannot turn a durable delivery into a withdrawal during repl
   expect(manager.runDetails({ sessionId: b, runId }).run).toMatchObject({ state: "queued", attempt: 0 });
   expect(manager.releasePrompt({ sessionId: b, promptId })).toEqual({ released: true });
   await c.waitFor(() => c.text(b) === "BOUNDARY");
+});
+
+it.each(["before-start", "steering-refused"])("keeps unsent work if session metadata is temporarily unavailable: %s", async point => {
+  const { b } = crash(point);
+  const read = SessionStore.prototype.readMeta;
+  const unavailable = vi.spyOn(SessionStore.prototype, "readMeta").mockImplementation(function(this: SessionStore, id) {
+    return id === b ? undefined : read.call(this, id);
+  });
+  const first = await restart();
+  const ledger = (first.manager as any).runs;
+  if (point === "before-start") expect(ledger.deliveries.pending()).toMatchObject([{ held: "restart", attempt: 0, payload: { text: "echo BOUNDARY" } }]);
+  else expect(ledger.deliveries.undelivered()).toMatchObject([{ delivery: "waiting", answer: "MAYBE" }]);
+  unavailable.mockRestore();
+  const { manager, c, load } = await restart();
+  await load(b);
+  const [row] = (manager as any).runs.deliveries.pending();
+  expect(row).toMatchObject({ attempt: 0, held: "restart" });
+  expect(manager.releasePrompt({ sessionId: b, promptId: row.promptId })).toEqual({ released: true });
+  await c.waitFor(() => c.events(b, "state").some(e => e.event.completedTurn?.promptId === row.promptId));
+  expect(c.text(b).match(point === "before-start" ? /BOUNDARY/g : /Answer: MAYBE/g)).toHaveLength(1);
 });
 
 it("new agent messages cannot jump a restart hold even if no turn had ever started", async () => {

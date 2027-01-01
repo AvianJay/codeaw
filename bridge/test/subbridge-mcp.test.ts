@@ -54,6 +54,19 @@ async function pair() {
   return { main, worker, phone, source, invoke, create, a, b, bridgeId: b.bridgeId, admin, policy };
 }
 
+it("advertises only conversation actions permitted by the peer's active policy", async () => {
+  const { invoke, create, admin, policy } = await pair();
+  const idle = await create(), running = await create();
+  await invoke("continue_conversation", { sessionId: running.sessionId, message: "slow 500", mutationId: randomUUID() });
+  await invoke("steer_conversation", { sessionId: running.sessionId, message: "echo queued", delivery: "after_turn", mutationId: randomUUID() });
+  await admin("/grant", policy({ operations: ["follow_conversation"], models: ["fast"], reasoning: ["low"] }));
+  expect(await invoke("follow_conversation", { sessionId: idle.sessionId })).toMatchObject({ state: "idle", actions: [], canSteer: false });
+  expect(await invoke("follow_conversation", { sessionId: running.sessionId })).toMatchObject({ state: "running", actions: [], canSteer: false });
+  await admin("/grant", policy({ operations: ["follow_conversation", "continue_conversation"], models: ["fast"], reasoning: ["low"] }));
+  expect(await invoke("follow_conversation", { sessionId: idle.sessionId })).toMatchObject({ actions: ["continue"] });
+  expect(await invoke("follow_conversation", { sessionId: running.sessionId })).toMatchObject({ actions: ["queue_after_turn"] });
+}, 40_000);
+
 it("enforces scoped grants on the actual remote workspace, model, effort and permissions without repeating prompts", async () => {
   const { main, worker, phone, invoke, create, bridgeId, admin, policy } = await pair();
   await expect(admin("/grant", policy({ maxMinutes: 0 }))).rejects.toThrow("400");

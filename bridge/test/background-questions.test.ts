@@ -151,6 +151,43 @@ it("an explicit after-turn answer never takes over an autonomous Codex goal or p
   expect(c.text(s)).toMatch(/^FIRST.*Answer: SECOND/s);
 });
 
+it.each(["answer", "message"])("reconciles an active Codex goal before dispatching a queued %s during the thread debounce", async kind => {
+  await start({ steering: true });
+  const c = await connect(), { manager } = tb!.bridge;
+  const s = (await newFakeSession(c, tb!.home)).sessionId, source = (await newFakeSession(c, tb!.home)).sessionId;
+  const previous = prompt(c, s, "slow 8");
+  await c.waitFor(() => c.text(s).length > 0);
+  const { questionId } = manager.mcpAskLater(s, "After?", { responseDelivery: "after_turn", expiresInMinutes: 30 });
+  await previous;
+  const status = (type: string) => manager.onUpdate("fake", { sessionId: s.slice(5),
+    update: { sessionUpdate: "session_info_update", _meta: { codex: { threadStatus: { type } } } } as any });
+  status("active");
+  expect((manager as any).sessions.get(s).turn).toBeUndefined();
+  if (kind === "answer") manager.answerQuestion({ id: "x", deviceName: "test" } as any, { questionId, action: "accept", answer: "LATER" });
+  else await manager.mcpQueueMessage(source, s, "echo LATER");
+  expect((manager as any).sessions.get(s).turn.autonomous?.thread).toBe(true);
+  expect(manager.listRuns({ sessionId: s }).runs.find(r => r.state === "queued")?.attempt).toBe(0);
+  status("idle");
+  await c.waitFor(() => c.text(s).includes("LATER"));
+  await idle(c, s);
+});
+
+it("still allows an eligible auto answer to join a Codex goal without resynthesizing it first", async () => {
+  await start({ steering: true });
+  const c = await connect(), { manager } = tb!.bridge;
+  const s = (await newFakeSession(c, tb!.home)).sessionId;
+  const status = (type: string) => manager.onUpdate("fake", { sessionId: s.slice(5),
+    update: { sessionUpdate: "session_info_update", _meta: { codex: { threadStatus: { type } } } } as any });
+  status("active");
+  await c.waitFor(() => manager.activitySnapshot(s)?.state === "running");
+  const { questionId } = manager.mcpAskLater(s, "Now?", { responseDelivery: "auto", expiresInMinutes: 30 });
+  manager.answerQuestion({ id: "x", deviceName: "phone" } as any, { questionId, action: "accept", answer: "JOIN" });
+  expect(manager.listRuns({ sessionId: s }).runs.map(r => [r.kind, r.state])).toEqual([["interactive", "running"], ["observed", "completed"]]);
+  status("idle");
+  await c.waitFor(() => c.text(s).includes("Answer: JOIN"));
+  await idle(c, s);
+});
+
 it("drains a user's answer when a Claude autonomous cycle dies without a managed prompt", async () => {
   await start();
   const c = await connect(), { manager, registry } = tb!.bridge, agent = registry.get("fake");

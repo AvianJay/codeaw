@@ -79,6 +79,24 @@ void main() {
     expect(copy.items.whereType<MessageItem>().first.held, isNull);
   });
 
+  test('a lost insertion acknowledgement remains an unknown answer, not a cancelled queue item', () {
+    final t = Timeline();
+    _user(t, 'Answer: A', {
+      'queued': true,
+      'steered': false,
+      'answer': {'questionId': 'q', 'question': 'Which?', 'action': 'accept', 'answer': 'A'},
+    });
+    _event(t, {'type': 'prompt_receipt', 'promptId': 'p1', 'status': 'received'});
+    _user(t, '', {'queued': false, 'steered': false});
+    _event(t, {'type': 'prompt_receipt', 'promptId': 'p1', 'status': 'unknown'});
+    final item = Timeline.fromSnapshot(t.toSnapshot()).items.whereType<MessageItem>().single;
+    expect(item.queued, isFalse);
+    expect(item.dequeued, isNull);
+    expect(item.receipt, 'unknown');
+    expect(item.answerText, 'A');
+    expect(item.text, 'Answer: A');
+  });
+
   test('a background question keeps its answer and expiry', () {
     final t = Timeline();
     _event(t, {'type': 'elicitation_request', 'requestId': 'q', 'request': _ask('q', '選哪個？', background: true)});

@@ -158,6 +158,17 @@ it("indexes optimistic device steering only on acknowledgement, never after a re
   expect(log.text({ promptId: "s" })).toEqual([]);
 });
 
+it("keeps late insertion acknowledgements with the original target even if a new turn has started", () => {
+  const log = new Log().user("A", "first").begin("A")
+    .user("i", "late", { queued: true, steered: false }).say("A", "a", "first final").end("A")
+    .user("B", "second").begin("B");
+  const before = log.read().nextCursor;
+  log.user("i", "", { queued: false, steered: true }).say("B", "b", "second final").end("B");
+  expect(log.text({ promptId: "A", cursor: before })).toEqual(["user: late"]);
+  expect(log.text({ promptId: "B" })).toEqual(["user: second", "assistant: second final"]);
+  expect(log.text({ promptId: "A", finalOnly: true })).toEqual(["assistant: first final"]);
+});
+
 it("returns attachment-only answers through forward and final-only cursors, without bytes", () => {
   const log = new Log().user("p", "picture").begin("p");
   const cursor = log.read().nextCursor;
@@ -184,6 +195,32 @@ it("reports tool status changes once to a follower without counting updates as a
   expect(log.read({ ...summary, order: "oldest" }).messages.at(-1).count).toBe(2);
   log.update({ sessionUpdate: "tool_call_update", toolCallId: "first", status: "failed" });
   expect(log.read({ ...summary, cursor: page.nextCursor }).messages).toEqual([]);
+});
+
+it("bounds and pages tool-only history in both directions without dropping groups", () => {
+  const log = new Log();
+  for (let i = 0; i < 100; i++) {
+    log.begin(String(i));
+    for (let j = 0; j < 8; j++) log.tool(`${i}-${j}`, "private command", { kind: "read", locations: [{ path: "x".repeat(115) + j }] });
+    log.end(String(i));
+  }
+  for (const order of ["latest", "oldest"] as const) {
+    for (const limit of [1, 50]) {
+      let cursor: string | undefined;
+      const seen: string[] = [];
+      do {
+        const page = log.read({ cursor, order, tools: "summary", maxChars: 500, limit });
+        expect(page.messages.length).toBeLessThanOrEqual(limit);
+        expect(page.messages.flatMap((m: any) => m.tools).join("").length).toBeLessThanOrEqual(500);
+        expect(page.messages.every((m: any) => m.count === 8 && m.tools.length > 0)).toBe(true);
+        const ids = page.messages.map((m: any) => m.promptId);
+        if (order === "latest") seen.unshift(...ids); else seen.push(...ids);
+        cursor = order === "latest" ? page.olderCursor : page.hasMore ? page.nextCursor : undefined;
+        expect(seen.length).toBeLessThanOrEqual(100);
+      } while (cursor);
+      expect(seen).toEqual(Array.from({ length: 100 }, (_, i) => String(i)));
+    }
+  }
 });
 
 it("cuts long messages and lets the rest be read", () => {

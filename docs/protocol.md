@@ -856,7 +856,8 @@ the user message and sends a `prompt_receipt` event `{promptId, status}` with
 `received` immediately. `read` means confirmed injection/native user echo for
 desktop sessions, or first agent response activity for ACP sessions (a successful
 non-cancelled completion also confirms read). Queued prompts remain `received`
-until consumed. `failed` reports a known dispatch failure; read never regresses.
+until consumed. `failed` reports a known dispatch failure; `unknown` means
+delivery may have occurred but was not acknowledged. Read never regresses.
 These receipt events are persisted and replayed, including across a native
 history rebuild. They do not indicate response completion or guarantee semantic
 understanding. A connection-close exception while awaiting the turn response
@@ -1156,6 +1157,8 @@ the message starts at once.
 - `role`, `promptId` (one turn) and `finalOnly` filter; `tools: "summary"` adds
   tool names, the files they touched and states, but no command lines, searches
   or addresses. A forward read reports status changes to calls already seen.
+  A group of tool summaries consumes one item and up to 400 characters of the
+  page budget, with at most eight labels shown.
   Attachment-only messages include a count, not the attachment bytes.
 - A forward cursor reaching a turn's completion may return `finalMessageId`
   even if the entire answer had already streamed. It identifies the requested
@@ -1190,7 +1193,8 @@ Question ID: 3f0c…
 With `responseDelivery: "auto"` it is inserted into the running turn if the
 agent can take it, otherwise queued, or starts a turn in an idle chat.
 `after_turn` always makes it a turn of its own, including while a Codex goal
-is running. A steering attempt is recorded before the agent sees the answer:
+is running; it cannot jump earlier held messages, even after a restart.
+A steering attempt is recorded before the agent sees the answer:
 only a confirmed refusal can fall back to a queued delivery. A queued answer
 paused by a delegator's stop is reported as `delivery: "held"`.
 Declining is delivered too;

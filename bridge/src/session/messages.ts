@@ -28,6 +28,7 @@ export const MESSAGE_CHARS = { default: 16_000, min: 500, max: 40_000 };
 const OLDER_SHARE = 4;
 const MIN_PART = 400;
 const MAX_TOOLS = 8;
+const MAX_TOOL_CHARS = 400;
 
 interface Tool { label: string; kind?: string; status?: string; changed?: boolean }
 
@@ -57,7 +58,7 @@ interface Unit { at: number; message: Message; start: number; text: string; tool
 
 interface Turn { last?: Message; toolAfter: boolean; ended?: string; final?: Message; finalAt?: number }
 
-interface Waiting { parts: string[]; attachments: number; meta: Record<string, any> }
+interface Waiting { parts: string[]; attachments: number; meta: Record<string, any>; target?: string }
 
 // What agents add to a user message in their own history. Matches the list in PR #23's text.ts.
 const HIDDEN = ("codeaw-memory|system-reminder|environment_context|user_instructions|permissions instructions|collaboration_mode|" +
@@ -130,6 +131,21 @@ const high = (text: string, end = text.length) => {
   const code = text.charCodeAt(end - 1);
   return code >= 0xd800 && code <= 0xdbff;
 };
+
+/** The newest labels that fit. Nothing from a command's arguments or the tool's raw output. */
+function toolSummary(tools: Tool[], room: number): string[] {
+  const shown: string[] = [];
+  for (let i = tools.length - 1; i >= 0 && shown.length < MAX_TOOLS && room > 0; i--) {
+    const t = tools[i];
+    const status = t.status && (/^(pending|in_progress|failed)$/.test(t.status) || (t.changed && t.status === "completed"));
+    const label = status ? `${t.label} [${t.status}]` : t.label;
+    if (label.length > room && shown.length) break;
+    const end = label.length > room && high(label, room) ? room - 1 : room;
+    shown.unshift(label.slice(0, end));
+    room -= label.length;
+  }
+  return shown;
+}
 
 export class MessageIndex {
   readonly messages: Message[] = [];
@@ -209,7 +225,7 @@ export class MessageIndex {
         if (event.cancelled) this.waiting.delete(event.promptId);
         else this.start(event.promptId, event.promptId, at);
       } else if (event.type === "prompt_receipt" && event.status === "read") {
-        this.start(event.promptId, this.current ?? event.promptId, at);
+        this.start(event.promptId, this.waiting.get(event.promptId)?.target ?? this.current ?? event.promptId, at);
       } else if (event.type === "state") {
         // Native async forms can outlive the turn, leaving the chat at requires_action.
         if (event.completedTurn || event.state === "idle") this.end(event.stopReason, event.completedTurn?.promptId ?? this.current, at);
@@ -309,16 +325,19 @@ export class MessageIndex {
       return;
     }
     // A message waiting in the queue is not part of the conversation until its turn starts.
-    const waiting = this.waiting.get(promptId) ?? { parts: [], attachments: 0, meta: {} };
+    const waiting = this.waiting.get(promptId) ?? { parts: [], attachments: 0, meta: {}, target: this.current };
     if (text) waiting.parts.push(text);
     waiting.attachments += attachment;
     waiting.meta = { ...waiting.meta, ...meta };
     this.waiting.set(promptId, waiting);
     // Some device clients optimistically say steered while the agent can still refuse.
     if (meta.queued === true) return;
-    this.start(promptId, meta.steered === true ? this.current ?? promptId : promptId, at);
     // An insertion whose acknowledgement was lost ends with neither flag set.
-    if (meta.queued === false && meta.steered !== true && waiting.parts.length && !text) this.byKey.get(`u:${promptId}`)!.uncertain = true;
+    const uncertain = meta.queued === false && meta.steered !== true && waiting.parts.length > 0 && !text;
+    // Acknowledgements can arrive after a different turn has started. An actual dequeue,
+    // in contrast, always begins the queued prompt's own turn.
+    this.start(promptId, meta.steered === true || uncertain ? waiting.target ?? promptId : promptId, at);
+    if (uncertain) this.byKey.get(`u:${promptId}`)!.uncertain = true;
   }
 
   private start(promptId: string, turn: string, at: number): void {
@@ -386,8 +405,8 @@ export class MessageIndex {
   /** What was added from a log position on, in the order it was added. */
   private forward(wanted: (m: Message) => boolean, limit: number, budget: number, epoch: string, at: number, offset: number, units: Unit[]) {
     if (at > this.next) throw new ToolError("Invalid transcript cursor");
-    const found = new Map<Message, { start: number; text: string; tools: Set<Tool>; attachment?: boolean }>();
-    let texts = 0, room = budget, i = lowerBound(units, at), end: [number, number] = [this.next, 0];
+    const found = new Map<Message, { start: number; text: string; tools: Set<Tool>; toolRoom?: number; attachment?: boolean }>();
+    let room = budget, i = lowerBound(units, at), end: [number, number] = [this.next, 0];
     // One log entry can add several units. An offset counts through the text of all of them.
     for (let base = 0; i < units.length; i++) {
       const unit = units[i];
@@ -398,9 +417,11 @@ export class MessageIndex {
       let part = found.get(unit.message);
       if (!part) {
         if (!unit.tool && !unit.attachment && !unit.text.slice(skip)) continue;
-        if (room <= 0 || (!unit.tool && texts >= limit)) { end = [unit.at, base + skip]; break; }
-        if (!unit.tool) texts++;
-        found.set(unit.message, part = { start: unit.start + skip, text: "", tools: new Set() });
+        if (room <= 0 || found.size >= limit) { end = [unit.at, base + skip]; break; }
+        // Reserve a bounded summary for this group; late updates may add to it.
+        const toolRoom = unit.tool ? Math.min(room, MAX_TOOL_CHARS) : 0;
+        room -= toolRoom;
+        found.set(unit.message, part = { start: unit.start + skip, text: "", tools: new Set(), toolRoom });
       }
       if (unit.tool) { part.tools.add(unit.tool); continue; }
       if (unit.attachment) part.attachment = true;
@@ -421,18 +442,19 @@ export class MessageIndex {
   /** The newest messages before an ordinal, oldest first. The newest one gets the most room. */
   private latest(wanted: (m: Message) => boolean, limit: number, budget: number, epoch: string, before: number, tail: boolean) {
     if (before > this.messages.length) throw new ToolError("Invalid transcript cursor");
-    const items: { message: Message; start: number; text: string; tools: Tool[]; cut?: boolean }[] = [];
+    const items: { message: Message; start: number; text: string; tools: Tool[]; toolRoom?: number; cut?: boolean }[] = [];
     let room = budget, texts = 0, i = before - 1;
     for (; i >= 0; i--) {
       const message = this.messages[i];
       if (!wanted(message)) continue;
+      if (message.role !== "activity" && !message.length && !message.attachments) continue;
+      if (items.length >= limit || room <= 0) break;
       if (message.role === "activity") {
-        if (texts >= limit) continue;
-        items.push({ message, start: 0, text: "", tools: message.tools });
+        const toolRoom = Math.min(room, MAX_TOOL_CHARS);
+        items.push({ message, start: 0, text: "", tools: message.tools, toolRoom });
+        room -= toolRoom;
         continue;
       }
-      if (!message.length && !message.attachments) continue;
-      if (texts >= limit) break;
       const most = Math.min(room, texts ? Math.max(MIN_PART, Math.floor(budget / OLDER_SHARE)) : room);
       if (message.length > most && most < MIN_PART && texts) break;
       let text = message.parts.join("");
@@ -445,8 +467,6 @@ export class MessageIndex {
       items.push({ message, start: 0, text, tools: [], ...(cut ? { cut } : {}) });
     }
     items.reverse();
-    // Tool calls before the oldest message shown belong to the page before it.
-    while (items.length && items[0].message.role === "activity" && i >= 0) items.shift();
     return {
       messages: this.render(items, epoch), hasMore: false,
       // Going back says nothing about what was added at the end since.
@@ -470,13 +490,13 @@ export class MessageIndex {
   }
 
   /** Metadata only where it says something: the turn is named when it changes. */
-  private render(items: { message: Message; start: number; text: string; tools: Tool[]; cut?: boolean }[], epoch?: string) {
+  private render(items: { message: Message; start: number; text: string; tools: Tool[]; toolRoom?: number; cut?: boolean }[], epoch?: string) {
     let turn: string | undefined;
-    return items.map(({ message: m, start, text, tools, cut }) => {
+    return items.map(({ message: m, start, text, tools, toolRoom, cut }) => {
       const named = m.turn && m.turn !== turn ? { promptId: m.turn } : {};
       turn = m.turn;
       if (m.role === "activity") {
-        const shown = tools.slice(-MAX_TOOLS).map(t => t.status && (/^(pending|in_progress|failed)$/.test(t.status) || (t.changed && t.status === "completed")) ? `${t.label} [${t.status}]` : t.label);
+        const shown = toolSummary(tools, toolRoom ?? MAX_TOOL_CHARS);
         return { role: "tools" as const, ...named, count: tools.length, tools: shown };
       }
       const info = m.role === "assistant" && m.turn ? this.turns.get(m.turn) : undefined;

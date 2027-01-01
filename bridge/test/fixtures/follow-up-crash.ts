@@ -70,13 +70,17 @@ if (point === "dispatched") {
   await queue("AFTER_APP");
   internal.saveMeta(s, true);
   crash({ at });
-} else if (["stop", "rollback-stop", "legacy-stop", "delegator-stop", "steering", "steering-refused"].includes(point)) {
+} else if (["stop", "rollback-stop", "legacy-stop", "delegator-stop", "steering", "steering-refused", "steering-recorded", "fifo", "legacy-fifo"].includes(point)) {
   const other = await chat();
   const turn = await manager.startDelegatedConversation(a, b, "slow 300");
   const user = { id: "user", deviceName: "phone" } as any;
   if (point.startsWith("steering")) {
     const answered = manager.mcpAskLater(b, "In flight?", { responseDelivery: "auto", expiresInMinutes: 60 }).questionId;
     const agent = bridge.registry.get("fake"), request = agent.request.bind(agent);
+    if (point === "steering-recorded") {
+      const steer = runs.steer.bind(runs);
+      runs.steer = (run: string, prompt: string) => { steer(run, prompt); crash({ answered }); };
+    }
     const mark = runs.deliveries.answerDelivery.bind(runs.deliveries);
     runs.deliveries.answerDelivery = (id: string, state: string, held?: string) => {
       const ok = mark(id, state, held);
@@ -87,7 +91,7 @@ if (point === "dispatched") {
     agent.request = (async (method: string, params: any) => {
       if (point === "steering-refused" && method === "_session/steering") return { outcome: "promptRequired" };
       const result = await request(method, params);
-      if (method === "_session/steering") {
+      if (method === "_session/steering" && point === "steering") {
         // The agent accepted the answer but the Bridge never got the acknowledgement.
         assert.equal((result as any).outcome, "injected");
         crash({ answered });
@@ -114,6 +118,10 @@ if (point === "dispatched") {
     crash(checkpoint);
   }
   manager.answerQuestion(user, { questionId: answered, action: "accept", answer: "KEEP" });
+  if (point === "fifo" || point === "legacy-fifo") {
+    if (point === "legacy-fifo") runs.db.exec(`UPDATE deliveries SET payload=json_remove(payload,'$.followUp.responseDelivery') WHERE source=''`);
+    crash(checkpoint);
+  }
   const stop = runs.stop.bind(runs);
   runs.stop = (...args: unknown[]) => {
     if (point === "rollback-stop") {
