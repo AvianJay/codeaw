@@ -18,6 +18,36 @@ const crash = (extra = {}): never => {
 };
 const queue = (name: string) => manager.mcpQueueMessage(a, b, `echo ${name}`);
 
+/** Interrupt the actual SQLite boundary, not a particular manager call site. */
+function crashAtCommit(when: () => boolean, checkpoint: object, before = false) {
+  const db = runs.db, exec = db.exec.bind(db);
+  db.exec = (sql: string) => {
+    if (sql === "COMMIT" && when()) {
+      if (!before) exec(sql);
+      crash(checkpoint);
+    }
+    exec(sql);
+  };
+}
+
+if (point === "root-budget" || point === "root-rollback") {
+  const c = await TestClient.connect(tb.url, tb.tokenFor("phone"));
+  void c.request("session/prompt", promptText(b, "slow 300"));
+  await c.waitFor(() => c.text(b).length > 0);
+  const root = s.turn.runId;
+  const ask = (text: string) => manager.mcpAskLater(b, text, { responseDelivery: "after_turn", expiresInMinutes: 60 }).questionId;
+  const pending = ask("Root question?"), answered = ask("Root answer?");
+  manager.answerQuestion({ id: "user", deviceName: "phone" } as any, { questionId: answered, action: "accept", answer: "KEEP" });
+  const child = await manager.startDelegatedConversation(b, a, "slow 300");
+  const childQuestion = manager.mcpAskLater(a, "Worker question?", { responseDelivery: "auto", expiresInMinutes: 60 }).questionId;
+  const other = await chat();
+  const unrelated = await manager.mcpQueueMessage(other, a, "echo OTHER");
+  crashAtCommit(() => runs.db.prepare("SELECT cancelled FROM budgets WHERE id=?").get(root)?.cancelled === 1,
+    { root, pending, answered, childQuestion, unrelated, child: child.runId }, point === "root-rollback");
+  await manager.cancelRun({ sessionId: b, runId: root }, true);
+  throw new Error("Root cancellation crash point not reached");
+}
+
 if (point === "legacy") {
   // cf2b682 wrote both of these before the durable start, even though no provider could have run.
   runs.hasSlot = () => false;
@@ -83,12 +113,15 @@ if (point === "steering-device" || point === "steering-bubble") {
   await c.request("session/prompt", promptText(b, "DEVICE"));
 }
 
-if (["waiting", "chain", "replacement"].includes(point)) {
+if (["waiting", "chain", "replacement", "late-admit"].includes(point)) {
   const first = await manager.startDelegatedConversation(a, b, "slow 10");
   let fast: { runId: string } | undefined;
   if (point === "chain") fast = await queue("FAST");
   runs.hasSlot = (runId: string) => fast?.runId === runId;
-  const waiting = await queue("WAITING");
+  if (point === "late-admit") await first.done;
+  const waiting = point === "late-admit"
+    ? await manager.mcpQueueMessage(a, b, "echo WAITING", { promptId: first.promptId })
+    : await queue("WAITING");
   await first.done;
   if (fast) {
     while (runs.get(fast.runId).state !== "completed") await new Promise(resolve => setTimeout(resolve, 10));
@@ -98,6 +131,19 @@ if (["waiting", "chain", "replacement"].includes(point)) {
   }
   assert.equal(runs.get(waiting.runId).attempt, 0);
   crash({ first: first.runId, waiting });
+}
+
+if (point === "question-card" || point === "expired-card") {
+  await manager.startDelegatedConversation(a, b, "slow 300");
+  const ask = (question: string) => manager.mcpAskLater(b, question, { responseDelivery: "after_turn", expiresInMinutes: 5 }).questionId;
+  const original = ask("Already logged?");
+  const add = runs.deliveries.addQuestion.bind(runs.deliveries);
+  runs.deliveries.addQuestion = (q: any) => {
+    if (point === "expired-card") q.expiresAt = Date.now() - 1;
+    assert.equal(add(q), true);
+    crash({ original, missing: q.id });
+  };
+  ask("Committed but not logged?");
 }
 
 if (point === "reload") {
@@ -139,8 +185,8 @@ if (point === "reload") {
   const paused = runs.find(b, promptId);
   assert.equal(paused.state, "paused");
   const waiting = await queue("NEVER");
-  const stop = runs.stop.bind(runs);
-  runs.stop = (...args: unknown[]) => { stop(...args); crash({ pending, paused: paused.runId, waiting: waiting.runId }); };
+  crashAtCommit(() => !!runs.db.prepare("SELECT 1 FROM stops WHERE session=?").get(b),
+    { pending, paused: paused.runId, waiting: waiting.runId });
   await manager.cancel({} as any, { sessionId: b });
   throw new Error("Paused stop crash point not reached");
 } else if (point === "incomplete" || point === "completed") {
@@ -218,22 +264,11 @@ if (point === "reload") {
     if (point === "legacy-fifo") runs.db.exec(`UPDATE deliveries SET payload=json_remove(payload,'$.followUp.responseDelivery') WHERE source=''`);
     crash(checkpoint);
   }
-  const stop = runs.stop.bind(runs);
-  runs.stop = (...args: unknown[]) => {
-    if (point === "rollback-stop") {
-      const db = runs.db, exec = db.exec.bind(db);
-      db.exec = (sql: string) => {
-        if (sql === "COMMIT") {
-          assert.equal(db.prepare("SELECT state FROM questions WHERE id=?").get(pending)?.state, "cancelled");
-          assert.equal(db.prepare("SELECT COUNT(*) AS n FROM runs WHERE session=? AND state='queued'").get(b).n, 0);
-          crash(checkpoint);
-        }
-        exec(sql);
-      };
-    }
-    stop(...args);
-    crash(checkpoint);
-  };
+  crashAtCommit(() => {
+    if (runs.db.prepare("SELECT state FROM questions WHERE id=?").get(pending)?.state !== "cancelled") return false;
+    if (point === "rollback-stop") assert.equal(runs.db.prepare("SELECT COUNT(*) AS n FROM runs WHERE session=? AND state='queued'").get(b).n, 0);
+    return true;
+  }, checkpoint, point === "rollback-stop");
   if (point === "delegator-stop") await manager.mcpCancelConversation(a, b, turn.promptId);
   else await manager.cancel({} as any, { sessionId: b });
 } else {

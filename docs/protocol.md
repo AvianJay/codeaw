@@ -1110,7 +1110,8 @@ the message starts at once.
   `{released}`, or it goes out after the next turn that ends normally. Its user
   message has `_meta.codeaw.held` (`"failed"`, `"restart"` or `null`).
 - A user stop of the chat drops all waiting messages and answers and withdraws
-  all open background questions in the same transaction as the stop marker.
+  all open background questions in the same transaction as the stop marker,
+  the root budget cancellation and any affected local worker queues and forms.
   A quota-paused turn is cancelled too. Nothing restarts by itself, and a
   `promptId` from before the stop is refused.
   In contrast, cancelling a delegated turn from its sender **holds** other
@@ -1157,9 +1158,9 @@ the message starts at once.
   beginning. Pass `nextCursor` to get only what was added since, including the
   rest of a message that was still streaming; `olderCursor` pages back;
   `moreCursor` on a truncated message continues its text. `waitMs` waits for the
-  running turn to end. Treat cursors as opaque. An unfinished `finalOnly` page
-  carries its unit mode in `nextCursor` so the next call can finish the answer
-  without repeating `finalOnly`; an incompatible offset is rejected.
+  running turn to end. Treat cursors as opaque. A `finalOnly` page carries
+  its mode in `nextCursor`, even while awaiting a final answer. The next
+  call need not repeat `finalOnly`; an incompatible offset is rejected.
 - `role`, `promptId` (one turn) and `finalOnly` filter; `tools: "summary"` adds
   tool names, the files they touched and states, but no command lines, searches
   or addresses. A forward read reports status changes to calls already seen.

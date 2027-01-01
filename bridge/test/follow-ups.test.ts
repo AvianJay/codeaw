@@ -237,6 +237,19 @@ it("records a late phone stop of the latest turn before an after-turn message ha
   expect(c.text(b)).toBe("FIRSTNEWALLOWED");
 });
 
+it.each([true, false])("links an explicitly addressed late admission to the just-finished turn (started: %s)", async started => {
+  const { c, b, queue } = await pair();
+  const { manager } = tb!.bridge;
+  await ask(c, b, "echo FIRST");
+  const [first] = manager.listRuns({ sessionId: b }).runs;
+  if (!started) vi.spyOn((manager as any).runs, "hasSlot").mockReturnValue(false);
+  const later = await queue("slow 300", { promptId: first.promptId });
+  expect(manager.runDetails(later).run.state).toBe(started ? "running" : "queued");
+  await c.request("_codeaw/runs/cancel", { sessionId: b, runId: first.runId });
+  await c.waitFor(() => manager.runDetails(later).run.state === "cancelled");
+  expect(manager.runDetails(later).run.attempt).toBe(Number(started));
+});
+
 it("records a whole-chat session/cancel even with nothing visible to stop", async () => {
   const { c, b, queue } = await pair();
   await ask(c, b, "echo DONE");
@@ -890,6 +903,51 @@ it.each(["at admission", "after admission", "after existing transcript"])("detec
   expect(reload).toHaveBeenCalledOnce();
 });
 
+it("imports an already settled terminal turn just inside the clock slack before the first admission", async () => {
+  const { c, b, queue } = await pair();
+  const m = tb!.bridge.manager as any, s = m.sessions.get(b);
+  await ask(c, b, "echo BASE");
+  const at = new Date(Date.parse(s.meta.updatedAt) + 300).toISOString();
+  vi.spyOn(m.native, "lastTurn").mockReturnValue({ at, settled: true });
+  vi.spyOn(m, "desktopWroteSince").mockReturnValue(false);
+  const request = vi.spyOn(tb!.bridge.registry.get("fake"), "request");
+  await queue("echo AFTER");
+  await c.waitFor(() => c.text(b).includes("AFTER"));
+  const calls = request.mock.calls.map(([name]) => name);
+  expect(calls.indexOf("session/load")).toBeGreaterThanOrEqual(0);
+  expect(calls.indexOf("session/load")).toBeLessThan(calls.indexOf("session/prompt"));
+  expect(calls.filter(name => name === "session/load")).toHaveLength(1);
+});
+
+it("keeps broadcasting real withdrawals and question decisions to existing subscribers when a staged import fails", async () => {
+  const { c, b, queue } = await pair();
+  const { manager, registry } = tb!.bridge, m = manager as any, s = m.sessions.get(b);
+  const first = ask(c, b, "slow 7");
+  await working(c, b);
+  const { questionId } = manager.mcpAskLater(b, "During import?", { responseDelivery: "after_turn", expiresInMinutes: 30 });
+  await first;
+  await m.releaseBackend(s);
+  vi.spyOn(m.native, "lastTurn").mockReturnValue({ at: new Date(Date.now() + 5000).toISOString(), settled: true });
+  const agent = registry.get("fake"), request = agent.request.bind(agent);
+  let fail: (() => void) | undefined;
+  vi.spyOn(agent, "request").mockImplementation((async (method: string, params: any) => {
+    if (method !== "session/load") return request(method, params);
+    await new Promise<void>(resolve => { fail = resolve; });
+    throw new Error("simulated reload failure");
+  }) as any);
+  const row = await queue("echo NEVER");
+  await c.waitFor(() => !!fail);
+  const epoch = s.meta.epoch;
+  manager.removePrompt({ sessionId: b, promptId: row.promptId });
+  manager.answerQuestion({ id: "tester", deviceName: "phone" } as any, { questionId, action: "accept", answer: "VISIBLE" });
+  fail!();
+  await c.waitFor(() => !s.catchingUp && c.updates(b).some(u => u.update._meta?.codeaw?.held));
+  expect(s.meta.epoch).toBe(epoch);
+  expect(c.events(b, "dequeued").filter(e => e.event.promptId === row.promptId && e.event.removed)).toHaveLength(1);
+  expect(c.events(b, "elicitation_resolved").filter(e => e.event.requestId === questionId && e.event.answer === "VISIBLE")).toHaveLength(1);
+  expect(c.text(b, "user_message_chunk").match(/Answer: VISIBLE/g)).toHaveLength(1);
+});
+
 it.each(["load", "write"])("retains history and the full queued input across a failed native %s and manual release", async failure => {
   const { c, b, queue, follow } = await pair();
   await ask(c, b, "echo ORIGINAL");
@@ -1167,11 +1225,14 @@ it("records a stop of work that only waits, and one of a turn paused by its quot
   await expect(queue("echo NEVER", { promptId: known.promptId })).rejects.toThrow("stopped");
   slots.mockRestore();
 
-  await ask(c, b, "crash").catch(() => undefined);
+  // Exercise a real persisted quota pause instead of changing the state on a mocked tree.
+  manager.sessions.get(b).meta.configOptions.push({ id: "model", category: "model", currentValue: "gpt-fixture" });
+  await expect(ask(c, b, "quota-failure")).rejects.toThrow("quota");
   const { promptId, runId } = await queue("echo NEVER");
   const [paused] = manager.listRuns({ sessionId: b }).runs.filter((r: any) => r.promptId !== promptId);
-  vi.spyOn(manager.runs, "cancelTree").mockReturnValue([{ ...paused, state: "paused" }]);
+  expect(paused.state).toBe("paused");
   await c.request("_codeaw/runs/cancel", { sessionId: b, runId: paused.runId });
+  expect(manager.runs.get(paused.runId).state).toBe("cancelled");
   expect(manager.runs.get(runId).state).toBe("cancelled");
 });
 

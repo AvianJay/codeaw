@@ -78,12 +78,13 @@ export class Questions {
   constructor(private readonly store: Deliveries, private readonly hooks: Hooks) {}
 
   /** Takes up the questions a previous run of the bridge left open. */
-  restore(now = Date.now()): void {
+  restore(): void {
     for (const q of this.store.questions()) this.open.set(q.id, { q, dispatched: new Map() });
-    this.sweep(now);
   }
 
   count(sessionId: string): number { return this.of(sessionId).length; }
+
+  isOpen(id: string): boolean { return this.open.has(id); }
 
   of(sessionId: string): Question[] {
     return [...this.open.values()].filter(o => o.q.sessionId === sessionId).map(o => o.q);
@@ -162,6 +163,7 @@ export class Questions {
   answer(id: string, action: "accept" | "decline" | "cancel", content: unknown, by?: { id: string; deviceName: string }): Question {
     const entry = this.open.get(id);
     if (!entry) throw new ToolError("This question is no longer open");
+    if (!this.hooks.session(entry.q.sessionId)) throw new ToolError("The chat is unavailable or being deleted; the answer was not accepted");
     if (entry.q.expiresAt <= Date.now()) {
       this.close(id, "expired");
       throw new ToolError("This question has expired");

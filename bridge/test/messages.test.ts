@@ -149,6 +149,20 @@ it("continues synthetic final offsets without requiring finalOnly to be repeated
   expect(() => other.read({ cursor, finalOnly: true })).toThrow(/finalOnly/);
 });
 
+it.each(["latest", "oldest"] as const)("retains the final-only stream while waiting for completion: %s", order => {
+  const log = new Log().user("A", "go").begin("A").say("A", "a", "already streamed");
+  const before = log.read({ order, finalOnly: true });
+  expect(before.messages).toHaveLength(0);
+  expect(before.nextCursor).toMatch(/^f:/);
+  const stillRunning = log.read({ cursor: before.nextCursor });
+  expect(stillRunning.messages).toHaveLength(0);
+  log.end("A");
+  const done = log.read({ cursor: stillRunning.nextCursor });
+  expect(done.messages).toMatchObject([{ kind: "final", text: "already streamed" }]);
+  expect(done.finalMessageId).toBe(done.messages[0].id);
+  expect(log.read({ cursor: done.nextCursor }).messages).toHaveLength(0);
+});
+
 it("tracks the actual last turn even when it produced no final, including completion without new text", () => {
   const log = turn(new Log(), "one", "q", "answer");
   const index = () => messageIndex(log.entries);

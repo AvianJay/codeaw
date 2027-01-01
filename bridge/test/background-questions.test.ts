@@ -145,6 +145,34 @@ it("withdraws only this client's form on detach and redispatches it on the same 
   expect(manager.inbox().pending).toMatchObject([{ requestId: questionId }]);
 });
 
+it("refuses a background answer before settlement while another device deletes the chat", async () => {
+  await start();
+  const c = await connect(), tablet = await connect("tablet");
+  const s = (await newFakeSession(c, tb!.home)).sessionId;
+  await tablet.request("session/load", { sessionId: s, cwd: tb!.home, mcpServers: [] });
+  await prompt(c, s, `mcp ask_user ${JSON.stringify(question)}`);
+  const { manager, registry } = tb!.bridge, m = manager as any;
+  const [{ questionId }] = manager.mcpListQuestions(s).questions;
+  const agent = registry.get("fake"), request = agent.request.bind(agent);
+  let close: (() => void) | undefined, sends = 0;
+  vi.spyOn(agent, "request").mockImplementation((async (method: string, params: any) => {
+    if (method === "session/close") await new Promise<void>(resolve => { close = resolve; });
+    if (method === "session/prompt") sends++;
+    return request(method, params);
+  }) as any);
+  const deleting = c.request("session/delete", { sessionId: s });
+  await c.waitFor(() => !!close);
+  expect(() => manager.answerQuestion({ id: "tablet", deviceName: "tablet" } as any, {
+    questionId, action: "accept", answer: "SQLite",
+  })).toThrow("being deleted");
+  expect(m.runs.deliveries.question(questionId).state).toBe("pending");
+  expect(m.runs.deliveries.pending()).toHaveLength(0);
+  close!();
+  await deleting;
+  expect(sends).toBe(0);
+  expect(manager.inbox().pending).toHaveLength(0);
+});
+
 it("returns validation feedback and a retry to the submitting device without publishing the rejected answer", async () => {
   await start();
   const c = await connect(), tablet = await connect("tablet");

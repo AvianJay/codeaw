@@ -1,7 +1,7 @@
 import { RuntimeDenied, reserve, changeEffort, hasSlot, budgetView, startAttempt, charge, recordTools, report, type Policy, type providerFailure } from "./budget.js";
 import { Controls, reconcileLost } from "./controls.js";
 import { Delegations, PEER_SLOT, audit, type Delegation } from "./delegation.js";
-import { Deliveries, type DelegatedStop, type HoldReason } from "./deliveries.js";
+import { Deliveries, type HoldReason, type StopPlan, type StopResult } from "./deliveries.js";
 import { logger } from "../util/log.js";
 import type { SessionMeta } from "../session/types.js";
 import { migrate, openDatabase, transaction, type Database } from "./sqlite.js";
@@ -214,9 +214,14 @@ export class RunLedger {
     this.write(db, run, state === "running" ? previous === "queued" ? "run.started" : "run.resumed" : `run.${state}`, retry);
   }
 
-  stop(session: string, scope?: DelegatedStop, pausedRun?: string) {
-    return this.deliveries.stop(session, scope, (db, run) =>
-      this.change(db, run, "cancelled", scope && run.state === "paused" ? "delegator" : undefined), pausedRun);
+  private stopInTransaction(db: Database, session: string, plan: StopPlan) {
+    return this.deliveries.stopInTransaction(db, session, plan, run =>
+      this.change(db, run, "cancelled", plan.scope && run.state === "paused" ? "delegator" : undefined));
+  }
+
+  /** An idle or observed chat has no managed root to cancel. */
+  stop(session: string) {
+    return this.access(db => transaction(db, () => this.stopInTransaction(db, session, {})));
   }
 
   /** Whether a waiting message may start now as far as worker slots go. */
@@ -421,13 +426,36 @@ export class RunLedger {
   /** Provider events describe work already in progress, not requests to authorize it. */
   reportTool(id: string) { this.access(db => recordTools(db, id, 1)); }
 
-  cancelTree(id: string) {
+  /** Mark all root budgets, queues and forms in one commit. The selector reads
+   * in-memory ownership only. No transcript, network or provider effects here. */
+  cancelTree(id: string, options?: { successor?: string; select(run: Run): StopPlan | undefined }) {
     return this.access(db => transaction(db, () => {
-      const run = this.read(db, id);
-      if (!run) return [];
-      if (run.kind !== "delegated") db.prepare("UPDATE budgets SET cancelled=1 WHERE id=?").run(id);
-      const children = db.prepare("SELECT snapshot FROM runs JOIN allocations ON allocations.run=runs.id WHERE parent=?").all(id);
-      return [run, ...children.map((r): Run => JSON.parse(String(r.snapshot)))];
+      const tree = new Map<string, Run & { stopped?: StopResult; scope?: StopPlan["scope"] }>();
+      for (const root of options?.successor ? [id, options.successor] : [id]) {
+        const run = this.read(db, root);
+        if (!run) continue;
+        if (run.kind !== "delegated") db.prepare("UPDATE budgets SET cancelled=1 WHERE id=?").run(root);
+        tree.set(root, run);
+        const children = db.prepare("SELECT snapshot FROM runs JOIN allocations ON allocations.run=runs.id WHERE parent=?").all(root);
+        for (const row of children) {
+          const child: Run = JSON.parse(String(row.snapshot));
+          tree.set(child.runId, child);
+        }
+      }
+      if (options) {
+        for (const run of tree.values()) {
+          const plan = options.select(run);
+          if (!plan) continue;
+          run.scope = plan.scope;
+          run.stopped = this.stopInTransaction(db, run.sessionId, plan);
+        }
+        // A queued child can be on a chat with no active child turn of this tree.
+        for (const run of tree.values()) if (run.state === "queued" || run.state === "paused") {
+          const pending = this.read(db, run.runId);
+          if (pending?.state === run.state) this.change(db, pending, "cancelled");
+        }
+      }
+      return [...tree.values()];
     }));
   }
 

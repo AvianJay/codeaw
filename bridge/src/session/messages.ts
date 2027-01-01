@@ -414,7 +414,7 @@ export class MessageIndex {
       return this.rest(cursor.at, cursor.offset, cursor.end, room, epoch);
     }
     if (cursor?.kind === "before" || (!cursor && query.order !== "oldest")) {
-      return this.latest(wanted, limit, room, epoch, cursor?.at ?? this.messages.length, !cursor);
+      return this.latest(wanted, limit, room, epoch, cursor?.at ?? this.messages.length, !cursor, finalOnly);
     }
     const { before, ...page } = this.forward(wanted, limit, room, epoch, cursor?.at ?? 0, cursor?.offset ?? 0, finalOnly ? this.finals : this.units);
     // A follower may have already received every character while it was streaming.
@@ -457,12 +457,12 @@ export class MessageIndex {
       .map(([message, part]) => ({ message, ...part, tools: [...part.tools.values()] }));
     return {
       messages: this.render(items), before: end[0],
-      hasMore: i < units.length, nextCursor: `${units === this.finals && i < units.length ? "f" : "m"}:${epoch}:${end[0]}:${end[1]}`,
+      hasMore: i < units.length, nextCursor: `${units === this.finals ? "f" : "m"}:${epoch}:${end[0]}:${end[1]}`,
     };
   }
 
   /** The newest messages before an ordinal, oldest first. The newest one gets the most room. */
-  private latest(wanted: (m: Message) => boolean, limit: number, budget: number, epoch: string, before: number, tail: boolean) {
+  private latest(wanted: (m: Message) => boolean, limit: number, budget: number, epoch: string, before: number, tail: boolean, finalOnly: boolean) {
     if (before > this.messages.length) throw new ToolError("Invalid transcript cursor");
     const items: { message: Message; start: number; text: string; tools: Tool[]; toolRoom?: number; cut?: boolean }[] = [];
     let room = budget, texts = 0, i = before - 1;
@@ -492,7 +492,7 @@ export class MessageIndex {
     return {
       messages: this.render(items, epoch), hasMore: false,
       // Going back says nothing about what was added at the end since.
-      ...(tail ? { nextCursor: `m:${epoch}:${this.next}:0` } : {}),
+      ...(tail ? { nextCursor: `${finalOnly ? "f" : "m"}:${epoch}:${this.next}:0` } : {}),
       ...(i >= 0 && items.length ? { olderCursor: `b:${epoch}:${items[0].message.ordinal}:0` } : {}),
     };
   }

@@ -12,6 +12,17 @@ import type { Run } from "./runs.js";
 export type HoldReason = "failed" | "restart";
 /** No scope means the user stopped the whole conversation. */
 export interface DelegatedStop { source: string; runId: string }
+export interface StopPlan {
+  scope?: DelegatedStop;
+  pausedRun?: string;
+  /** Only these refused insertions belong to an older, already replaced turn. */
+  only?: ReadonlySet<string>;
+}
+export interface StopResult {
+  cancelled: Set<string>;
+  held: Set<string>;
+  withdrawn: Question[];
+}
 
 export interface DeliveryRow {
   runId: string;
@@ -107,8 +118,9 @@ export class Deliveries {
   constructor(private readonly atomic: <T>(fn: (db: Database) => T) => T | undefined) {}
 
   /** Everything still waiting, in the order it was accepted. */
-  pending(): DeliveryRow[] {
-    return this.atomic(db => db.prepare(`SELECT ${COLUMNS} WHERE r.state='queued' ORDER BY r.ordinal`).all().map(delivery)) ?? [];
+  pending(session?: string): DeliveryRow[] {
+    return this.atomic(db => db.prepare(`SELECT ${COLUMNS} WHERE r.state='queued' AND (?='' OR d.session=?) ORDER BY r.ordinal`)
+      .all(session ?? "", session ?? "").map(delivery)) ?? [];
   }
 
   /** Reconstruct the late-stop chain from committed event order, including older queues
@@ -126,10 +138,13 @@ export class Deliveries {
             AND json_extract(p.envelope,'$.payload.attempt')=json_extract(e.envelope,'$.payload.attempt'))
         ORDER BY e.rowid DESC`).all(row.sessionId, row.runId);
       const after = new Set<string>();
+      let independent = false;
       for (const turn of turns) {
         after.add(String(turn.run));
-        if (!turn.follower) break;
+        if (!turn.follower) { independent = true; break; }
       }
+      const expected = row.payload?.followUp?.predecessor;
+      if (!independent && typeof expected === "string") after.add(expected);
       return after;
     }) ?? new Set();
   }
@@ -164,45 +179,46 @@ export class Deliveries {
     return this.atomic(db => { const row = this.began(db, session); return row ? JSON.parse(String(row.snapshot)) as Run : undefined; });
   }
 
-  /** Commit the stop, waiting runs and question withdrawals together, before notifying anyone. */
-  stop(session: string, scope: DelegatedStop | undefined, cancel: (db: Database, run: Run) => void, pausedRun?: string) {
-    return this.atomic(db => {
-      const cancelled = new Set<string>(), withdrawn: Question[] = [];
-      if (pausedRun && (!scope || scope.runId === pausedRun)) {
-        const row = db.prepare("SELECT snapshot FROM runs WHERE id=? AND session=? AND state='paused'").get(pausedRun, session);
-        if (row) cancel(db, JSON.parse(String(row.snapshot)));
+  /** Must run inside the ledger's cancellation transaction, including its root budget fence. */
+  stopInTransaction(db: Database, session: string, { scope, pausedRun, only }: StopPlan, cancel: (run: Run) => void): StopResult {
+    const cancelled = new Set<string>(), held = new Set<string>(), withdrawn: Question[] = [];
+    if (pausedRun && (!scope || scope.runId === pausedRun)) {
+      const row = db.prepare("SELECT snapshot FROM runs WHERE id=? AND session=? AND state='paused'").get(pausedRun, session);
+      if (row) cancel(JSON.parse(String(row.snapshot)));
+    }
+    const waiting = db.prepare(`SELECT d.source,r.snapshot FROM deliveries d JOIN runs r ON r.id=d.run
+      WHERE d.session=? AND r.state='queued'`).all(session);
+    for (const row of waiting) {
+      const run: Run = JSON.parse(String(row.snapshot));
+      if (only && !only.has(run.runId)) continue;
+      // Answers have no sender, even when the new turn inherits a worker's limits.
+      if (scope && row.source !== scope.source) {
+        db.prepare("UPDATE deliveries SET held='failed' WHERE run=? AND held=''").run(run.runId);
+        held.add(run.runId);
+      } else {
+        cancel(run);
+        cancelled.add(run.runId);
       }
-      const waiting = db.prepare(`SELECT d.source,r.snapshot FROM deliveries d JOIN runs r ON r.id=d.run
-        WHERE d.session=? AND r.state='queued'`).all(session);
-      for (const row of waiting) {
-        const run: Run = JSON.parse(String(row.snapshot));
-        // Answers have no sender, even when the new turn inherits a worker's limits.
-        if (scope && row.source !== scope.source) {
-          db.prepare("UPDATE deliveries SET held='failed' WHERE run=? AND held=''").run(run.runId);
-        } else {
-          cancel(db, run);
-          cancelled.add(run.runId);
-        }
+    }
+    if (only) return { cancelled, held, withdrawn };
+    const questions = db.prepare(`SELECT q.value FROM questions q WHERE q.session=? AND (${OPEN_OR_WAITING}
+      OR (q.state IN ('answered','declined') AND json_extract(q.value,'$.delivery')='attempting'))`).all(session);
+    for (const row of questions) {
+      const q: Question = JSON.parse(String(row.value));
+      if (scope && q.state !== "pending") {
+        // A refusal can arrive after the turn that was stopped. Never retry an
+        // unacknowledged insertion; if it is definitively refused, hold the fallback.
+        db.prepare("UPDATE questions SET value=? WHERE id=?").run(JSON.stringify({ ...q, answerHold: "failed" }), q.id);
+        continue;
       }
-      const questions = db.prepare(`SELECT q.value FROM questions q WHERE q.session=? AND (${OPEN_OR_WAITING}
-        OR (q.state IN ('answered','declined') AND json_extract(q.value,'$.delivery')='attempting'))`).all(session);
-      for (const row of questions) {
-        const q: Question = JSON.parse(String(row.value));
-        if (scope && q.state !== "pending") {
-          // A refusal can arrive after the turn that was stopped. Never retry an
-          // unacknowledged insertion; if it is definitively refused, hold the fallback.
-          db.prepare("UPDATE questions SET value=? WHERE id=?").run(JSON.stringify({ ...q, answerHold: "failed" }), q.id);
-          continue;
-        }
-        if (q.delivery === "attempting" || (scope && q.runId !== scope.runId)) continue;
-        if (stopQuestion(db, q).state === "cancelled") withdrawn.push(q);
-      }
-      if (!scope) {
-        const row = this.began(db, session);
-        if (row) db.prepare("INSERT INTO stops VALUES (?,?) ON CONFLICT(session) DO UPDATE SET turn=excluded.turn").run(session, Number(row.at));
-      }
-      return { cancelled, withdrawn };
-    });
+      if (q.delivery === "attempting" || (scope && q.runId !== scope.runId)) continue;
+      if (stopQuestion(db, q).state === "cancelled") withdrawn.push(q);
+    }
+    if (!scope) {
+      const row = this.began(db, session);
+      if (row) db.prepare("INSERT INTO stops VALUES (?,?) ON CONFLICT(session) DO UPDATE SET turn=excluded.turn").run(session, Number(row.at));
+    }
+    return { cancelled, held, withdrawn };
   }
 
   /** Older writers could die between committing a chat stop and withdrawing its questions.
@@ -278,8 +294,9 @@ export class Deliveries {
   }
 
   /** Answers that were given but had not been handed to the agent when the bridge stopped. */
-  undelivered(): Question[] {
-    return this.atomic(db => db.prepare("SELECT value FROM questions WHERE state IN ('answered','declined') ORDER BY rowid").all()
+  undelivered(session?: string): Question[] {
+    return this.atomic(db => db.prepare(`SELECT value FROM questions WHERE state IN ('answered','declined')
+      AND (?='' OR session=?) ORDER BY rowid`).all(session ?? "", session ?? "")
       .map(row => JSON.parse(String(row.value)) as Question).filter(q => q.delivery === "waiting" || q.delivery === "attempting")) ?? [];
   }
 }

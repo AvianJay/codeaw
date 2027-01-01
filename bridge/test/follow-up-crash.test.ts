@@ -162,6 +162,30 @@ it("rolls back the entire stop if the process exits after all writes but before 
   });
 });
 
+it.each(["root-budget", "root-rollback"])("commits the parent budget, worker scope, waiting answer and questions together: %s", async point => {
+  const committed = point === "root-budget";
+  const { a, b, unrelated } = crash(point, (db, { a, b, root, unrelated }) => {
+    expect(db.prepare("SELECT cancelled FROM budgets WHERE id=?").get(root)?.cancelled).toBe(Number(committed));
+    expect(db.prepare("SELECT session FROM stops").all()).toEqual(committed ? [{ session: b }] : []);
+    expect(db.prepare("SELECT state FROM questions WHERE session IN (?,?) AND state='pending'").all(a, b)).toHaveLength(committed ? 0 : 2);
+    expect(db.prepare("SELECT state FROM runs WHERE session=? AND state='queued'").all(b)).toHaveLength(committed ? 0 : 1);
+    expect(db.prepare("SELECT held FROM deliveries WHERE run=?").get(unrelated.runId)?.held).toBe(committed ? "failed" : "");
+  });
+  if (!committed) return;
+  const { manager, load, c } = await restart();
+  await load(b);
+  await load(a);
+  expect(manager.inbox().pending).toHaveLength(0);
+  expect(manager.runDetails(unrelated).run).toMatchObject({ state: "queued", attempt: 0 });
+  expect(manager.mcpListQuestions(b).questions).toEqual(expect.arrayContaining([
+    expect.objectContaining({ status: "answered", delivery: "cancelled", answer: "KEEP" }),
+    expect.objectContaining({ status: "cancelled", reason: "stopped" }),
+  ]));
+  await c.request("session/prompt", promptText(b, "echo RESUME"));
+  expect(c.text(b)).not.toContain("KEEP");
+  expect(c.text(a)).not.toContain("OTHER");
+});
+
 it("stops a quota-paused chat together with its queue and form even before clearing the session metadata", async () => {
   const { b, paused } = crash("quota-stop", (db, { b, pending, paused, waiting }, store) => {
     expect(store.readMeta(b)?.quotaBlocked?.provider).toBe("codex");
@@ -343,7 +367,7 @@ it.each(["steering-device", "steering-bubble"])("recovers a committed device ins
   expect(manager.listRuns({ sessionId: b }).runs).toHaveLength(1);
 });
 
-it.each(["waiting", "chain", "replacement"])("rebuilds applicable phone stop boundaries from SQLite, stopping at independent work: %s", async point => {
+it.each(["waiting", "chain", "replacement", "late-admit"])("rebuilds applicable phone stop boundaries from SQLite, stopping at independent work: %s", async point => {
   const { b, first, waiting } = crash(point);
   const { c, manager, load } = await restart();
   await load(b);
@@ -358,6 +382,43 @@ it.each(["waiting", "chain", "replacement"])("rebuilds applicable phone stop bou
     await c.request("session/prompt", promptText(b, "echo NEXT"));
     expect(c.text(b)).not.toContain("WAITING");
   }
+});
+
+it.each(["question-card", "expired-card"])("replays a durable question exactly once before its resolution even when announcement was interrupted: %s", async point => {
+  const { b, original, missing } = crash(point, (db, { b, missing }, store) => {
+    expect(db.prepare("SELECT state FROM questions WHERE id=?").get(missing)?.state).toBe("pending");
+    expect(store.readEntries(b).some(e => e.kind === "event" && e.event.type === "elicitation_request" && e.event.requestId === missing)).toBe(false);
+  });
+  for (let pass = 0; pass < 2; pass++) {
+    const { c, manager, load } = await restart();
+    await load(b);
+    expect(c.events(b, "elicitation_request").map(e => e.event.requestId)).toEqual([original, missing]);
+    if (point === "question-card" && !pass) {
+      manager.answerQuestion({ id: "x", deviceName: "test" } as any, { questionId: missing, action: "accept", answer: "YES" });
+      await c.waitFor(() => c.text(b).includes("Answer: YES"));
+    }
+    const card = c.events(b).filter(e => e.event.requestId === missing);
+    expect(card.map(e => e.event.type)).toEqual(["elicitation_request", "elicitation_resolved"]);
+    expect(card[1].event).toMatchObject(point === "question-card" ? { action: "accept", answer: "YES" } : { expired: true });
+  }
+});
+
+it.each(["before-start", "steering-refused"])("rehydrates deferred work on first access, before newer admission, without a second restart: %s", async point => {
+  const { a, b } = crash(point);
+  const read = SessionStore.prototype.readMeta;
+  const unavailable = vi.spyOn(SessionStore.prototype, "readMeta").mockImplementation(function(this: SessionStore, id) {
+    return id === b ? undefined : read.call(this, id);
+  });
+  const { manager, c, load } = await restart();
+  unavailable.mockRestore();
+  await load(b);
+  const [first] = (manager as any).runs.deliveries.pending();
+  expect(first).toMatchObject({ held: "restart", attempt: 0 });
+  const second = await manager.mcpQueueMessage(a, b, "echo NEWER");
+  expect(second.status).toBe("held");
+  expect(manager.releasePrompt({ sessionId: b, promptId: first.promptId })).toEqual({ released: true });
+  await c.waitFor(() => c.text(b).includes("NEWER"));
+  expect(c.text(b)).toMatch(point === "before-start" ? /BOUNDARYNEWER/ : /Answer: MAYBE.*NEWER/s);
 });
 
 it.each(["unread", "unread-live"])("remembers external history across logging and exit, and clears it after import: %s", async point => {
