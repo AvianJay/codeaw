@@ -160,6 +160,25 @@ export class SessionStore {
     fs.writeSync(fd, JSON.stringify(entry) + "\n");
   }
 
+  /** Publish a complete native replay without destroying the readable log on a failed load or write. */
+  replaceEntries(id: string, entries: LogEntry[]): void {
+    if (this.isDeleted(id)) throw new Error("Cannot replace a deleted session");
+    const file = path.join(this.dir(id), "events.jsonl");
+    const tmp = `${file}.${crypto.randomUUID()}.tmp`;
+    try {
+      const fd = fs.openSync(tmp, "wx");
+      try {
+        for (const entry of entries) fs.writeFileSync(fd, JSON.stringify(entry) + "\n");
+        fs.fsyncSync(fd);
+      } finally { fs.closeSync(fd); }
+      this.close(id);
+      fs.renameSync(tmp, file);
+    } catch (error) {
+      fs.rmSync(tmp, { force: true });
+      throw error;
+    }
+  }
+
   /** Drops the log (used when re-importing a session). */
   truncate(id: string): void {
     this.close(id);

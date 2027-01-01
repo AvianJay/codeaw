@@ -24,6 +24,7 @@ export interface MessageQuery {
 
 export const MESSAGE_LIMIT = { default: 20, max: 100 };
 export const MESSAGE_CHARS = { default: 16_000, min: 500, max: 40_000 };
+export const isMessageCursor = (value?: string) => /^[bmft]:/.test(value ?? "");
 /** Older messages in a page are cut sooner than the newest, which is usually the one wanted. */
 const OLDER_SHARE = 4;
 const MIN_PART = 400;
@@ -54,7 +55,11 @@ interface Message {
 }
 
 /** Something added to the view by the log entry at `at`. `start` is its offset in the message. */
-interface Unit { at: number; message: Message; start: number; text: string; tool?: Tool; attachment?: boolean }
+interface Unit {
+  at: number; message: Message; start: number; text: string; attachment?: boolean;
+  /** Identity is stable across updates, but each log position has its own status. */
+  tool?: { key: Tool; snapshot: Tool };
+}
 
 interface Turn { last?: Message; toolAfter: boolean; ended?: string; final?: Message; finalAt?: number }
 
@@ -253,9 +258,9 @@ export class MessageIndex {
         const turnId = typeof meta.turnPromptId === "string" ? meta.turnPromptId : this.current;
         const key = `a:${turnId ?? ""}:${meta.mid ?? `seq${e.seq}`}`;
         const text = u.content?.type === "text" && typeof u.content.text === "string" ? u.content.text : undefined;
+        if (text === "") return; // A trailing empty chunk is not an answer after a tool.
         let message = this.byKey.get(key);
-        if (!message && (text === undefined || text)) this.byKey.set(key, message = this.push("assistant", turnId));
-        if (!message) return;
+        if (!message) this.byKey.set(key, message = this.push("assistant", turnId));
         if (text === undefined) this.attachment(message, at);
         else this.add(message, at, text);
         this.writing = this.current ? message : undefined;
@@ -283,7 +288,7 @@ export class MessageIndex {
           if (u.status && u.status !== tool.status) {
             tool.status = u.status;
             tool.changed = true;
-            this.units.push({ at, message: group, start: 0, text: "", tool });
+            this.units.push({ at, message: group, start: 0, text: "", tool: { key: tool, snapshot: { ...tool } } });
           }
           return;
         }
@@ -296,7 +301,7 @@ export class MessageIndex {
         if (group?.role !== "activity" || group.turn !== this.current) group = this.push("activity", this.current);
         group.tools.push(tool);
         this.toolsById.set(u.toolCallId, { tool, group });
-        this.units.push({ at, message: group, start: 0, text: "", tool });
+        this.units.push({ at, message: group, start: 0, text: "", tool: { key: tool, snapshot: { ...tool } } });
       }
     }
   }
@@ -391,14 +396,19 @@ export class MessageIndex {
 
   read(query: MessageQuery, epoch: string) {
     const limit = query.limit ?? MESSAGE_LIMIT.default, room = query.maxChars ?? MESSAGE_CHARS.default;
-    const summary = query.tools === "summary" && !query.finalOnly;
+    const cursor = parseCursor(query.cursor, epoch);
+    if ((cursor?.kind === "final" && query.finalOnly === false) ||
+        (cursor?.kind === "position" && cursor.offset && query.finalOnly)) {
+      throw new ToolError("Transcript cursor does not match finalOnly; continue with the original filters");
+    }
+    const finalOnly = query.finalOnly ?? cursor?.kind === "final";
+    const summary = query.tools === "summary" && !finalOnly;
     const wanted = (m: Message) => {
       if (query.promptId && m.turn !== query.promptId && this.byKey.get(`u:${query.promptId}`) !== m) return false;
       if (m.role === "activity") return summary;
       if (query.role && query.role !== "all" && query.role !== m.role) return false;
-      return !query.finalOnly || (m.role === "assistant" && this.turns.get(m.turn ?? "")?.final === m);
+      return !finalOnly || (m.role === "assistant" && this.turns.get(m.turn ?? "")?.final === m);
     };
-    const cursor = parseCursor(query.cursor, epoch);
     if (cursor?.kind === "message") {
       if (this.messages[cursor.at] && !wanted(this.messages[cursor.at])) throw new ToolError("Message cursor does not match these filters");
       return this.rest(cursor.at, cursor.offset, cursor.end, room, epoch);
@@ -406,7 +416,7 @@ export class MessageIndex {
     if (cursor?.kind === "before" || (!cursor && query.order !== "oldest")) {
       return this.latest(wanted, limit, room, epoch, cursor?.at ?? this.messages.length, !cursor);
     }
-    const page = this.forward(wanted, limit, room, epoch, cursor?.at ?? 0, cursor?.offset ?? 0, query.finalOnly ? this.finals : this.units);
+    const page = this.forward(wanted, limit, room, epoch, cursor?.at ?? 0, cursor?.offset ?? 0, finalOnly ? this.finals : this.units);
     // A follower may have already received every character while it was streaming.
     // Report the final only on reaching the end event, even if no new text came with it.
     const final = cursor && !page.hasMore && query.role !== "user" ? this.lastFinal(query.promptId, cursor.at) : undefined;
@@ -416,8 +426,9 @@ export class MessageIndex {
   /** What was added from a log position on, in the order it was added. */
   private forward(wanted: (m: Message) => boolean, limit: number, budget: number, epoch: string, at: number, offset: number, units: Unit[]) {
     if (at > this.next) throw new ToolError("Invalid transcript cursor");
-    const found = new Map<Message, { start: number; text: string; tools: Set<Tool>; toolRoom?: number; attachment?: boolean }>();
+    const found = new Map<Message, { start: number; text: string; tools: Map<Tool, Tool>; toolRoom?: number; attachment?: boolean }>();
     let room = budget, i = lowerBound(units, at), end: [number, number] = [this.next, 0];
+    if (offset && units[i]?.at !== at) throw new ToolError("Invalid transcript cursor offset");
     // One log entry can add several units. An offset counts through the text of all of them.
     for (let base = 0; i < units.length; i++) {
       const unit = units[i];
@@ -432,9 +443,9 @@ export class MessageIndex {
         // Reserve a bounded summary for this group; late updates may add to it.
         const toolRoom = unit.tool ? Math.min(room, MAX_TOOL_CHARS) : 0;
         room -= toolRoom;
-        found.set(unit.message, part = { start: unit.start + skip, text: "", tools: new Set(), toolRoom });
+        found.set(unit.message, part = { start: unit.start + skip, text: "", tools: new Map(), toolRoom });
       }
-      if (unit.tool) { part.tools.add(unit.tool); continue; }
+      if (unit.tool) { part.tools.set(unit.tool.key, unit.tool.snapshot); continue; }
       if (unit.attachment) part.attachment = true;
       let stop = Math.min(unit.text.length, skip + Math.max(room, 0));
       if (stop < unit.text.length && stop > skip && high(unit.text, stop)) stop--;
@@ -443,10 +454,10 @@ export class MessageIndex {
       if (stop < unit.text.length) { end = [unit.at, base + stop]; break; }
     }
     const items = [...found].filter(([, p]) => p.text || p.tools.size || p.attachment)
-      .map(([message, part]) => ({ message, ...part, tools: [...part.tools] }));
+      .map(([message, part]) => ({ message, ...part, tools: [...part.tools.values()] }));
     return {
       messages: this.render(items),
-      hasMore: i < units.length, nextCursor: `m:${epoch}:${end[0]}:${end[1]}`,
+      hasMore: i < units.length, nextCursor: `${units === this.finals && i < units.length ? "f" : "m"}:${epoch}:${end[0]}:${end[1]}`,
     };
   }
 
@@ -538,12 +549,12 @@ function lowerBound(units: Unit[], at: number): number {
   return low;
 }
 
-/** `m`: log position (also what `chunks` cursors hold); `b`: messages before; `t`: rest of one message. */
+/** `m`: log position; `f`: unfinished final-only page; `b`: messages before; `t`: rest of one message. */
 function parseCursor(cursor: string | undefined, epoch: string) {
   if (cursor === undefined) return undefined;
-  const parts = /^(?:([mbt]):)?([a-f0-9]+):(\d{1,15}):(\d{1,15})(?::(\d{1,15}))?$/.exec(cursor);
+  const parts = /^(?:([mbft]):)?([a-f0-9]+):(\d{1,15}):(\d{1,15})(?::(\d{1,15}))?$/.exec(cursor);
   if (!parts || parts[2] !== epoch || (parts[1] === "t") !== (parts[5] !== undefined)) throw new ToolError("Invalid or expired cursor; follow again without a cursor");
-  return { kind: parts[1] === "b" ? "before" as const : parts[1] === "t" ? "message" as const : "position" as const,
+  return { kind: parts[1] === "b" ? "before" as const : parts[1] === "t" ? "message" as const : parts[1] === "f" ? "final" as const : "position" as const,
     at: Number(parts[3]), offset: Number(parts[4]), end: Number(parts[5]) };
 }
 

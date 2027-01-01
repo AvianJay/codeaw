@@ -121,6 +121,34 @@ it("does not guess a final answer", () => {
   expect(imported.read().messages).toEqual([{ id: 0, role: "user", text: "hi" }, { id: 2, role: "assistant", text: "hello" }]);
 });
 
+it("does not turn progress into a final on empty chunks after a tool call", () => {
+  const log = new Log().user("p", "go").begin("p").say("p", "a", "Working")
+    .tool("t", "work").say("p", "a", "").end("p");
+  expect(log.text({ finalOnly: true })).toEqual([]);
+  expect(messageIndex(log.entries).lastFinal()).toBeUndefined();
+  expect(log.read().messages.at(-1)).toMatchObject({ text: "Working", kind: "progress" });
+});
+
+it("continues synthetic final offsets without requiring finalOnly to be repeated and rejects a conflicting mode", () => {
+  const answer = "a".repeat(499) + "🪶" + "b".repeat(699);
+  const log = turn(new Log(), "t", "q", answer);
+  let page = log.read({ order: "oldest", finalOnly: true, maxChars: 500 });
+  expect(page.hasMore).toBe(true);
+  expect(page.nextCursor).toMatch(/^f:/);
+  expect(() => log.read({ cursor: page.nextCursor, finalOnly: false })).toThrow(/finalOnly/);
+  let text = page.messages[0].text;
+  while (page.hasMore) {
+    page = log.read({ cursor: page.nextCursor, maxChars: 500 });
+    expect(page.messages[0]).toMatchObject({ offset: text.length, kind: "final" });
+    text += page.messages[0].text;
+  }
+  expect(text).toBe(answer);
+  expect(page.finalMessageId).toBe(page.messages[0].id);
+  const other = new Log().user("p", "go").begin("p").say("p", "a", answer).end("p");
+  const cursor = other.read({ order: "oldest", maxChars: 500 }).nextCursor;
+  expect(() => other.read({ cursor, finalOnly: true })).toThrow(/finalOnly/);
+});
+
 it("tracks the actual last turn even when it produced no final, including completion without new text", () => {
   const log = turn(new Log(), "one", "q", "answer");
   const index = () => messageIndex(log.entries);
@@ -195,6 +223,20 @@ it("reports tool status changes once to a follower without counting updates as a
   expect(log.read({ ...summary, order: "oldest" }).messages.at(-1).count).toBe(2);
   log.update({ sessionUpdate: "tool_call_update", toolCallId: "first", status: "failed" });
   expect(log.read({ ...summary, cursor: page.nextCursor }).messages).toEqual([]);
+});
+
+it("does not expose a future tool status on earlier forward pages", () => {
+  const log = new Log().user("p", "go").begin("p");
+  const cursor = log.read().nextCursor;
+  log.tool("t", "hidden", { kind: "read", status: "pending" }).say("p", "a", "between")
+    .update({ sessionUpdate: "tool_call_update", toolCallId: "t", status: "completed" }).end("p");
+  const next = (cursor: string) => log.read({ cursor, limit: 1, tools: "summary" });
+  const one = next(cursor), two = next(one.nextCursor), three = next(two.nextCursor);
+  expect(one.messages).toMatchObject([{ role: "tools", tools: ["Read [pending]"] }]);
+  expect(two.messages).toMatchObject([{ text: "between" }]);
+  expect(three.messages).toMatchObject([{ role: "tools", tools: ["Read [completed]"] }]);
+  expect(three.hasMore).toBe(false);
+  expect(log.read({ cursor, tools: "summary" }).messages[0]).toMatchObject({ count: 1, tools: ["Read [completed]"] });
 });
 
 it("scopes reused tool IDs to their turn and ignores sparse child-tool updates after the answer", () => {

@@ -177,4 +177,23 @@ void main() {
     now.cancel();
     await tester.pump(const Duration(seconds: 3));
   });
+
+  testWidgets('a rejected background answer visibly reopens under the same question ID', (tester) async {
+    final (_, controller) = await open(tester);
+    final request = _ask('q', '再試一次？', background: true);
+    final first = controller.onServerRequest('elicitation/create', request, CancelToken());
+    controller.answerElicitation(controller.pending['q']!, 'accept', {'answer': 'invalid'});
+    final toast = controller.toasts.first;
+    final retry = controller.onServerRequest('elicitation/create', {
+      ...request,
+      '_meta': {'codeaw': {'requestId': 'q', 'background': true, 'validationError': '請縮短後再送出'}},
+    }, CancelToken());
+    await first;
+    await tester.pump();
+    expect(await toast, '請縮短後再送出');
+    expect(controller.pending['q']?.isBackground, isTrue);
+    controller.answerElicitation(controller.pending['q']!, 'accept', {'answer': 'corrected'});
+    expect(await retry, {'action': 'accept', 'content': {'answer': 'corrected'}});
+    await tester.pump(const Duration(seconds: 5));
+  });
 }

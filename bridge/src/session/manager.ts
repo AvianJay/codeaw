@@ -46,7 +46,7 @@ import { isInside, normalizeSessionCwd, normalizeWindowsDrivePath, pathKey, real
 import { normalizeToolCallPaths } from "./toolcall.js";
 import { agentCommand, parseCommand, type GoalChange } from "./commands.js";
 import { newEpoch, type SessionStore } from "./store.js";
-import { messagesPage, type MessageQuery } from "./messages.js";
+import { isMessageCursor, messagesPage, type MessageQuery } from "./messages.js";
 import { answerText, Questions, questionForm, readAnswer, resolutionEvent, type AskOptions, type BackgroundAsk } from "./questions.js";
 import type { DelegatedStop, DeliveryRow, HoldReason, Question } from "../runtime/deliveries.js";
 import { autoAcceptOption, AutoAcceptStore, isAutoAcceptMode, type AutoAcceptMode, type AutoAcceptState } from "./auto-accept.js";
@@ -177,6 +177,10 @@ export class BridgeSession {
   suppressUpdates = false;
   /** Above zero while saved history is being rebuilt; those entries are not new activity. */
   replaying = 0;
+  /** Normalize a native reload off to the side. Live decisions and queued input stay
+   * on the real session until the complete replacement is ready to publish. */
+  replayTarget?: BridgeSession;
+  staging = false;
   /** Notices already in the log, so a resumed agent cannot repeat them. */
   notices?: Set<string>;
   /** Latest plan entries emitted in this session, to avoid duplicate checklist snapshots. */
@@ -1160,7 +1164,12 @@ export class SessionManager implements AgentHandlers, McpHost {
   /** The latest native turn when another app wrote since codeaw last read or wrote the chat. */
   private movedElsewhere(s: BridgeSession): TranscriptTurn | undefined {
     const turn = this.nativeTurn(s);
-    if (!turn || (!s.meta.unread && turn.at === this.caughtUp.get(s.id))) return undefined;
+    if (!turn) return;
+    // Never use a timestamp advanced by queue bookkeeping to dismiss a new native
+    // turn. This also catches changes inside the clock-slack interval.
+    const watched = s.meta.queuedNative;
+    if (watched !== undefined && (turn.at !== watched?.at || turn.settled !== watched.settled)) return turn;
+    if (!s.meta.unread && turn.at === this.caughtUp.get(s.id)) return undefined;
     return s.meta.unread || Date.parse(turn.at) > Date.parse(s.meta.updatedAt) + MOVED_SLACK_MS ? turn : undefined;
   }
 
@@ -1171,6 +1180,7 @@ export class SessionManager implements AgentHandlers, McpHost {
     if (imported) {
       if (before) this.caughtUp.set(s.id, before.at);
       else this.caughtUp.delete(s.id);
+      if (s.meta.queuedNative !== undefined) s.meta.queuedNative = before ? { ...before } : null;
     }
     const changed = !!now && (now.at !== before?.at || now.settled !== before.settled);
     if (imported || changed) this.setUnread(s, changed);
@@ -2102,7 +2112,7 @@ export class SessionManager implements AgentHandlers, McpHost {
   /** `chunks` is the log as it was streamed; `messages` puts it back together. A cursor belongs to the format it came from. */
   private transcriptView(s: BridgeSession, query: MessageQuery, format?: "messages" | "chunks") {
     const entries = this.ensureEntries(s), { epoch } = s.meta;
-    const chunks = format ? format === "chunks" : /^[a-f0-9]+:/.test(query.cursor ?? "") && !/^[bmt]:/.test(query.cursor!);
+    const chunks = format ? format === "chunks" : /^[a-f0-9]+:/.test(query.cursor ?? "") && !isMessageCursor(query.cursor);
     if (chunks) return transcriptPage(entries, epoch, query.cursor?.replace(/^m:/, ""));
     return messagesPage(entries, epoch, query);
   }
@@ -2390,6 +2400,10 @@ export class SessionManager implements AgentHandlers, McpHost {
     this.trackThread(s, params.update);
     if (params.update.sessionUpdate === "available_commands_update") s.commands = new Set(params.update.availableCommands.map((c) => c.name));
     if (s.suppressUpdates) return;
+    if (s.replayTarget) {
+      this.ingest(s.replayTarget, params.update);
+      return;
+    }
     this.observeAutonomousTurn(s, params.update);
     const tool = params.update;
     if (!s.replaying && s.meta.connection !== "desktop" && s.turn?.runId && !s.turn.autonomous && agentId !== "companion" &&
@@ -2650,7 +2664,7 @@ export class SessionManager implements AgentHandlers, McpHost {
       s.workTimer = setTimeout(() => { s.workTimer = undefined; this.activity(s); }, 500);
       s.workTimer.unref();
     }
-    if (update.sessionUpdate === "session_info_update") this.activity(s);
+    if (!s.staging && update.sessionUpdate === "session_info_update") this.activity(s);
   }
 
   private recordProviderTool(s: BridgeSession, id: string): void {
@@ -2816,6 +2830,9 @@ export class SessionManager implements AgentHandlers, McpHost {
           if (answer) {
             const q = this.runs.deliveries.question(answer);
             if (!this.runs.available) continue;
+            // Its metadata may have been unreadable when startup reconstructed the
+            // queue. An open between restarts is not a withdrawal of this answer.
+            if (q?.answerPromptId === promptId && q.delivery === "waiting") continue;
             if (q?.answerPromptId === promptId && (q.delivery === "uncertain" || q.delivery === "attempting")) {
               // No acknowledgement does not mean the answer was withdrawn. Keep its text
               // visible and mark the delivery unknown, exactly as for a lost live response.
@@ -2868,6 +2885,7 @@ export class SessionManager implements AgentHandlers, McpHost {
     this.noteUnread(s);
     const entry = { seq: ++s.meta.lastSeq, t: Date.now(), ...partial } as LogEntry;
     entries.push(entry);
+    if (s.staging) return entry;
     this.store.append(s.id, entry);
     s.meta.updatedAt = new Date(entry.t).toISOString();
     if (!s.replaying && isActivity(entry)) s.meta.activityAt = s.meta.updatedAt;
@@ -2975,6 +2993,16 @@ export class SessionManager implements AgentHandlers, McpHost {
 
   private emitState(s: BridgeSession, stopReason?: string, completedTurn?: CompletedTurn, silent = false): void {
     const state = s.state;
+    if (s.turn || s.observedDesktopRun || !s.queue.length) {
+      if (s.meta.queuedNative !== undefined) {
+        s.meta.queuedNative = undefined;
+        this.saveMeta(s);
+      }
+    } else if (s.meta.queuedNative === undefined && s.meta.connection !== "desktop") {
+      const position = this.nativeTurn(s);
+      s.meta.queuedNative = position ? { ...position } : null;
+      this.saveMeta(s, true);
+    }
     if (state === "requires_action") s.turn?.control?.wake();
     const runId = s.turn?.runId ?? s.observedDesktopRun;
     if (runId && state !== s.emitted?.state) {
@@ -3318,14 +3346,18 @@ export class SessionManager implements AgentHandlers, McpHost {
     const s =
       existing ??
       this.createSession({ id, agentId, backendId, cwd: sessionCwd, origin: "native", title: info?.title ?? undefined });
-    s.entries = [];
-    s.midRun = undefined;
-    s.notices = undefined;
     // Loading rewrites the agent's file; keep the time it had before we touched it.
     const before = this.transcriptTime(agentId, backendId, sessionCwd) ?? info?.updatedAt;
     if (before && !Number.isNaN(Date.parse(before))) s.meta.activityAt = later(s.meta.activityAt, new Date(before).toISOString());
     const caps = agent.capabilities;
     const desktop = s.meta.connection === "desktop";
+    const staged = existing && !desktop ? new BridgeSession({ ...s.meta, epoch: newEpoch(), lastSeq: 0 }) : undefined;
+    if (staged) {
+      staged.entries = [];
+      staged.staging = true;
+      staged.replaying = 1;
+      s.replayTarget = staged;
+    }
     const base = { sessionId: backendId, cwd: sessionCwd, mcpServers: desktop ? [] : this.mcpServers(this.mcpToken(agent, id), this.fromClaudeDesktop(agentId, backendId, sessionCwd)), ...(desktop ? { _meta: { codeaw: { connection: "desktop" } } } : {}) };
     let resp: any;
     const asked = Date.now();
@@ -3334,7 +3366,9 @@ export class SessionManager implements AgentHandlers, McpHost {
       if (caps?.loadSession) resp = await agent.request("session/load", base);
       else if (caps?.sessionCapabilities?.resume) resp = await agent.request("session/resume", base);
       else throw acp.RequestError.invalidRequest(undefined, `${agent.config.name} cannot open existing sessions`);
+      if (staged) this.publishReplay(s, staged);
     } finally {
+      s.replayTarget = undefined;
       s.replaying--;
     }
     s.backendGen = agent.generation;
@@ -3398,7 +3432,7 @@ export class SessionManager implements AgentHandlers, McpHost {
         if (s?.stale) {
           // An agent that cannot start must not cost the chat its saved history.
           await this.requireAgent(parseExtId(id).agentId).ensureStarted();
-          await this.resetLog(s);
+          await this.closeForReimport(s);
         }
         return this.importNative(id, cwd ?? s?.meta.cwd);
       })().finally(() => this.importing.delete(id));
@@ -3407,7 +3441,7 @@ export class SessionManager implements AgentHandlers, McpHost {
     return p;
   }
 
-  private async resetLog(s: BridgeSession): Promise<void> {
+  private async closeForReimport(s: BridgeSession): Promise<void> {
     const agent = this.requireAgent(s.meta.agentId);
     if ((s.meta.connection === "desktop" || s.backendGen === agent.generation) && agent.capabilities?.sessionCapabilities?.close) {
       try {
@@ -3418,12 +3452,29 @@ export class SessionManager implements AgentHandlers, McpHost {
     }
     s.backendGen = 0;
     s.threadStatus = undefined;
-    this.store.truncate(s.id);
-    s.entries = [];
-    s.meta = { ...s.meta, lastSeq: 0, epoch: newEpoch() };
+  }
+
+  /** No await between merging the live queue and publishing the replacement. */
+  private publishReplay(s: BridgeSession, staged: BridgeSession): void {
+    staged.queue = s.queue;
+    this.relogFollowUps(staged);
+    // A native transcript cannot know about an unsent withdrawal. Keep its
+    // tombstone so a late duplicate is still refused after the next restart.
+    for (const event of this.dequeueStates(s).values()) if (event.removed) this.appendEvent(staged, event);
+    // Invalidate old cursors before the atomic log swap. On a crash, either complete
+    // log can reconstruct its own high-water mark without reusing an old epoch.
+    this.store.writeMeta({ ...s.meta, epoch: staged.meta.epoch, lastSeq: 0 });
+    try { this.store.replaceEntries(s.id, staged.entries!); }
+    catch (error) { this.store.writeMeta(s.meta); throw error; }
+    const { epoch, lastSeq, title, modes, configOptions } = staged.meta;
+    s.meta = { ...s.meta, epoch, lastSeq, title, modes, configOptions };
+    s.entries = staged.entries;
+    s.midRun = staged.midRun;
+    s.notices = staged.notices;
+    s.lastPlan = staged.lastPlan;
+    s.checklistTools = staged.checklistTools;
     s.emitted = undefined;
-    s.midRun = undefined;
-    s.notices = undefined;
+    this.saveMeta(s, true);
   }
 
   /**
@@ -3492,7 +3543,7 @@ export class SessionManager implements AgentHandlers, McpHost {
       ...this.externalSessionInfo(sessionId),
       permissions: this.externalInbox().pending.filter(p => p.sessionId === sessionId && p.kind === "permission"),
       ...(this.questions.count(sessionId) ? { openQuestions: this.questions.of(sessionId).map(q => this.questionView(s, q)) } : {}),
-      ...this.transcriptView(s, query, query.format ?? (/^[bmt]:/.test(query.cursor ?? "") ? "messages" : "chunks")),
+      ...this.transcriptView(s, query, query.format ?? (isMessageCursor(query.cursor) ? "messages" : "chunks")),
     };
   }
 
@@ -3744,7 +3795,9 @@ export class SessionManager implements AgentHandlers, McpHost {
       this.receipt(s, promptId, answerTurn ? "unknown" : "failed");
       throw err;
     } finally {
-      s.steering.delete(promptId);
+      // The answer caller owns the handoff to its fallback. A stop can arrive
+      // in the microtask between this promise settling and that caller resuming.
+      if (!answerTurn) s.steering.delete(promptId);
     }
   }
 
@@ -4084,7 +4137,7 @@ export class SessionManager implements AgentHandlers, McpHost {
   // ───────────────────────────── messages sent ahead and answers ─────────────────────────────
 
   /** Puts a follow-up, already stored with its run, behind the running turn or starts it. */
-  private queueFollowUp(s: BridgeSession, q: Pick<QueuedPrompt, "runId" | "promptId" | "blocks" | "followUp" | "held">): void {
+  private queueFollowUp(s: BridgeSession, q: Pick<QueuedPrompt, "runId" | "promptId" | "blocks" | "followUp" | "held" | "after">): void {
     let resolve!: QueuedPrompt["resolve"];
     const done = new Promise<acp.PromptResponse>(res => { resolve = res; });
     s.queue.push({ ...q, done, resolve, reject: () => undefined, fifo: q.followUp?.responseDelivery === "after_turn" });
@@ -4184,6 +4237,7 @@ export class SessionManager implements AgentHandlers, McpHost {
       if (logged.prompts.has(q.promptId)) continue;
       const meta = q.followUp && this.runs.deliveries.get(q.runId)?.payload?.meta;
       this.logUserMessage(s, q.blocks, q.promptId, { ...meta, queued: true, ...(q.held ? { held: q.held } : {}) });
+      this.receipt(s, q.promptId, "received");
     }
     for (const q of this.questions.of(s.id)) if (!logged.questions.has(q.id)) this.questions.announce(s, q);
   }
@@ -4349,7 +4403,7 @@ export class SessionManager implements AgentHandlers, McpHost {
         this.logUserMessage(s, [{ type: "text", text: "" }], promptId, { queued: false });
         store.answerDelivery(q.id, "uncertain");
         return;
-      }
+      } finally { s.steering.delete(promptId); }
       if (outcome === "injected") { store.answerDelivery(q.id, "sent"); return; }
       const removed = this.dequeueStates(s).get(promptId)?.cancelled === true;
       if (outcome === "cancelled" || stops !== s.sessionStops || (turn.cancelled && !turn.scopedStop) ||
@@ -4379,7 +4433,12 @@ export class SessionManager implements AgentHandlers, McpHost {
       this.logUserMessage(s, blocks, promptId, { ...meta, queued: true });
       this.receipt(s, promptId, "received");
     }
-    this.queueFollowUp(s, { runId, promptId, blocks, followUp, held });
+    // A refusal can arrive just after the target finished, missing the normal
+    // end-of-turn assignment. Its fallback still belongs behind that turn unless
+    // an independent replacement has already taken over.
+    const after = logged && turn?.runId && !s.turn && this.runs.deliveries.lastTurn(s.id)?.runId === turn.runId
+      ? new Set([...(turn.after ?? []), turn.runId]) : undefined;
+    this.queueFollowUp(s, { runId, promptId, blocks, followUp, held, after });
     if (held) this.publishHold(s, s.queue.at(-1)!, held);
     this.emitState(s);
     this.startNext(s);
@@ -4641,9 +4700,9 @@ export class SessionManager implements AgentHandlers, McpHost {
     }));
     if (follower) return this.cancelRun({ sessionId, runId: follower }, true);
     const chat = this.sessions.get(run.sessionId);
+    // Record even an empty stop: a remote after-turn request may still be in flight.
     if (byUser && run.endedAt && chat && !chat.turn && (chat.queue.some(q => q.after?.has(run.runId)) ||
-        (!chat.queue.length && (attempts.length || this.questions.of(chat.id).some(q => q.runId === run.runId)) &&
-          this.runs.deliveries.lastTurn(chat.id)?.runId === run.runId))) {
+        (!chat.queue.length && this.runs.deliveries.lastTurn(chat.id)?.runId === run.runId))) {
       this.dropFollowUps(chat);
       this.emitState(chat);
     }
@@ -4680,7 +4739,7 @@ export class SessionManager implements AgentHandlers, McpHost {
     if (turn) { turn.cancelled = true; turn.scopedStop = !!scope; }
     // Running out of time is not a decision to withdraw queued work.
     let failure: unknown;
-    if (!timeout && (turn || s.observedDesktopRun || s.queue.length || this.questions.count(s.id))) {
+    if (!timeout && (turn || s.observedDesktopRun || s.queue.length || s.steering.size || this.questions.count(s.id))) {
       try { this.dropFollowUps(s, scope); } catch (error) { failure = error; }
     }
     this.runs.transition(turn?.runId ?? s.observedDesktopRun, "cancelling", scope ? "delegator" : undefined);

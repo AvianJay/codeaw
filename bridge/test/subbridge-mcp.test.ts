@@ -338,6 +338,10 @@ it("puts messages together on the executing Bridge, so only the result crosses t
   expect(page.messages[0].text).toHaveLength(7500);
   expect(spy).toHaveBeenCalledTimes(1);
   expect(JSON.stringify(await spy.mock.results[0].value).length).toBeLessThan(11000);
+  const part = await invoke("follow_conversation", { sessionId, cursor: started.cursor, finalOnly: true, maxChars: 500 });
+  expect(part.nextCursor).toMatch(/^f:/);
+  const rest = await invoke("follow_conversation", { sessionId, cursor: part.nextCursor });
+  expect(part.messages[0].text + rest.messages[0].text).toBe(page.messages[0].text);
 }, 40000);
 
 it("works with a Bridge that knows neither queueing nor messages", async () => {

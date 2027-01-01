@@ -78,7 +78,25 @@ if (point === "steering-device") {
   await c.request("session/prompt", promptText(b, "DEVICE"));
 }
 
-if (point === "dispatched") {
+if (point === "reload") {
+  await (await manager.startDelegatedConversation(a, b, "echo ORIGINAL")).done;
+  await internal.releaseBackend(s);
+  s.meta.updatedAt = new Date(Date.now() - 20_000).toISOString();
+  const at = new Date().toISOString();
+  internal.native.lastTurn = () => ({ at, settled: true });
+  const agent = bridge.registry.get("fake"), request = agent.request.bind(agent);
+  agent.request = (async (method: string, params: any) => {
+    if (method === "session/load") {
+      manager.onUpdate("fake", { sessionId: s.meta.backendId,
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "PARTIAL" } } });
+      crash({ promptId: s.queue[0].promptId });
+    }
+    return request(method, params);
+  }) as typeof agent.request;
+  await queue("PRESERVE");
+  await s.catchingUp;
+  throw new Error("Reload crash point not reached");
+} else if (point === "dispatched") {
   const agent = bridge.registry.get("fake"), request = agent.request.bind(agent);
   agent.request = (async (method: string, params: any) => {
     const result = await request(method, params);

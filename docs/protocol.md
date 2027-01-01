@@ -1121,6 +1121,8 @@ the message starts at once.
   waits for that app's turn and its messages. The bridge checks again after
   reopening, including any Codex goal that started during the reload. A device prompt with `auto`
   may go first while a message waits; explicit `queue` stays in FIFO order.
+  A native history reload is staged separately. The old log remains readable
+  until the full replacement, including waiting inputs, is ready.
 - The ledger commits the start **before** `dequeued`, a running state or a
   provider call. A legacy `dequeued` with a still-queued run at attempt zero
   is corrected to `held` on restart; the user may withdraw or release it.
@@ -1155,7 +1157,9 @@ the message starts at once.
   beginning. Pass `nextCursor` to get only what was added since, including the
   rest of a message that was still streaming; `olderCursor` pages back;
   `moreCursor` on a truncated message continues its text. `waitMs` waits for the
-  running turn to end.
+  running turn to end. Treat cursors as opaque. An unfinished `finalOnly` page
+  carries its unit mode in `nextCursor` so the next call can finish the answer
+  without repeating `finalOnly`; an incompatible offset is rejected.
 - `role`, `promptId` (one turn) and `finalOnly` filter; `tools: "summary"` adds
   tool names, the files they touched and states, but no command lines, searches
   or addresses. A forward read reports status changes to calls already seen.
@@ -1193,6 +1197,11 @@ Question: Which database?
 Answer: PostgreSQL
 Question ID: 3f0c…
 ```
+
+Free text and custom answers are limited to 2,000 UTF-16 code units. The app
+validates without closing the sheet or cutting the draft. If a client submits
+an invalid answer, the Bridge reissues the form to that client with
+`_meta.codeaw.validationError`, without logging the rejected input.
 
 With `responseDelivery: "auto"` it is inserted into the running turn if the
 agent can take it, otherwise queued, or starts a turn in an idle chat.

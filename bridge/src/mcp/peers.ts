@@ -2,7 +2,7 @@ import { z } from "zod";
 import { ToolError, type McpTool } from "./tools.js";
 import { peerPolicy, type Delegation } from "../runtime/delegation.js";
 import type { TerminalTarget } from "./terminal.js";
-import { MESSAGE_CHARS, MESSAGE_LIMIT } from "../session/messages.js";
+import { isMessageCursor, MESSAGE_CHARS, MESSAGE_LIMIT } from "../session/messages.js";
 
 /** Only an authenticated executor response backed by a durable pre-admission denial. */
 export class PeerRejected extends ToolError {}
@@ -136,7 +136,7 @@ export function withPeerRoute(tool: McpTool): McpTool {
         const asked: Record<string, unknown> = {};
         for (const name of VIEW_FIELDS) if (fields[name] !== undefined) { asked[name] = fields[name]; delete fields[name]; }
         // Chunk cursors start with the epoch and keep their format.
-        asked.format ??= typeof fields.cursor === "string" && !/^[bmt]:/.test(fields.cursor) ? "chunks" : "messages";
+        asked.format ??= typeof fields.cursor === "string" && !isMessageCursor(fields.cursor) ? "chunks" : "messages";
         if (asked.format !== "chunks") fields.view = asked;
       }
       const result = command.safeParse({ ...fields, name: tool.name });

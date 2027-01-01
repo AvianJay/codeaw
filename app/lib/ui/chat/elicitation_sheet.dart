@@ -135,6 +135,15 @@ class _ElicitationFormState extends State<_ElicitationForm> {
         }
         continue;
       }
+      // The Bridge counts UTF-16 code units, not grapheme clusters. Validate on
+      // submit instead of silently cutting a paste or dismissing the user's draft.
+      final max = (p['maxLength'] as num?)?.toInt() ??
+          (widget.req.isBackground && entry.key == 'answer' ? 2000 : null);
+      if (v is String && max != null && v.length > max) {
+        final length = v.length;
+        setState(() => _error = '「${p['title'] ?? entry.key}」最多 $max 個字元，目前 $length。請縮短後再送出。');
+        return;
+      }
       content[entry.key] = v;
     }
     widget.controller.answerElicitation(widget.req, 'accept', content);
@@ -249,7 +258,7 @@ class _ElicitationFormState extends State<_ElicitationForm> {
           keyboardType: p['type'] == 'number' || p['type'] == 'integer'
               ? TextInputType.number
               : TextInputType.multiline,
-          maxLines: p['type'] == 'string' ? null : 1,
+          maxLines: p['type'] == 'string' ? (widget.req.isBackground ? 6 : null) : 1,
           decoration: InputDecoration(
             border: const OutlineInputBorder(),
             hintText: isCustom ? (desc ?? '') : null,

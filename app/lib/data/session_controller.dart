@@ -677,6 +677,8 @@ class SessionController extends ChangeNotifier {
         : req.requestId;
     _clearPose();
     pending[id] = req;
+    final validation = ((params['_meta'] as Map?)?['codeaw'] as Map?)?['validationError'];
+    if (req.isBackground && validation is String) _toast(validation);
     _notify();
     try {
       return await Future.any([
@@ -684,7 +686,8 @@ class SessionController extends ChangeNotifier {
         token.whenCancelled.then((_) => null),
       ]);
     } finally {
-      pending.remove(id);
+      // A rejected form can be reissued under the same durable question ID.
+      if (identical(pending[id], req)) pending.remove(id);
       _notify();
     }
   }

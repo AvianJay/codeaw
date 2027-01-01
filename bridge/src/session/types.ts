@@ -67,6 +67,8 @@ export type LogEntry = UpdateEntry | EventEntry;
 export interface SessionMeta {
   /** Another app wrote to the chat and that was not read yet; `updatedAt` no longer tells. */
   unread?: boolean;
+  /** Native position when the queue started waiting. Null means no transcript existed yet. */
+  queuedNative?: { at: string; settled: boolean } | null;
   id: string;
   agentId: string;
   backendId: string;

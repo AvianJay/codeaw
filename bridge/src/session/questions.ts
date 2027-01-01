@@ -26,7 +26,7 @@ export function questionForm(sessionId: string, question: string, o: AskOptions)
   const title = "回答";
   const answer = !o.choices ? { type: "string", title, minLength: 1, maxLength: MAX_ANSWER }
     : o.multiple ? { type: "array", title, items: { type: "string", enum: o.choices } }
-    : { type: "string", title, enum: o.choices, ...(o.allowCustom ? { _meta: { codeaw: { allowCustom: true } } } : {}) };
+    : { type: "string", title, enum: o.choices, ...(o.allowCustom ? { maxLength: MAX_ANSWER, _meta: { codeaw: { allowCustom: true } } } : {}) };
   return { sessionId, mode: "form" as const, message: question,
     requestedSchema: { type: "object" as const, properties: { answer }, required: ["answer"] } };
 }
@@ -131,17 +131,31 @@ export class Questions {
     }
   }
 
-  private dispatch(id: string, c: ClientHandle): void {
+  private dispatch(id: string, c: ClientHandle, validationError?: string): void {
     const entry = this.open.get(id);
     if (!entry || entry.dispatched.has(c.id)) return;
     const abort = new AbortController();
     entry.dispatched.set(c.id, abort);
-    c.request<any>("elicitation/create", this.params(entry.q), abort.signal).then(answer => {
+    const params = this.params(entry.q);
+    if (validationError) {
+      params.message = `${entry.q.question}\n\n${validationError}`;
+      params._meta.codeaw.validationError = validationError;
+    }
+    c.request<any>("elicitation/create", params, abort.signal).then(answer => {
       if (abort.signal.aborted) return;
       entry.dispatched.delete(c.id);
       // A screen that closes answers with nothing; the question stays open.
       if (!["accept", "decline", "cancel"].includes(answer?.action)) return;
-      try { this.answer(id, answer.action, answer.content, c); } catch { /* not an allowed answer: it can be asked again on the next visit */ }
+      try { this.answer(id, answer.action, answer.content, c); }
+      catch {
+        if (this.open.get(id) !== entry || !this.hooks.session(entry.q.sessionId)?.subscribers.has(c)) return;
+        const message = typeof answer.content?.answer === "string" && answer.content.answer.length > MAX_ANSWER
+          ? `回答最多 ${MAX_ANSWER} 個字元，請縮短後再送出。` : "回答未送出，請確認選項後重試。";
+        // Do not log rejected input or broadcast it to other devices. Avoid an infinite
+        // exchange with an old client that automatically submits the same invalid form.
+        if (!validationError) this.dispatch(id, c, message);
+        else void c.notify("_codeaw/event", { sessionId: entry.q.sessionId, event: { type: "error", message: `${message}請重新開啟對話填答。` } });
+      }
     }, () => { if (entry.dispatched.get(c.id) === abort) entry.dispatched.delete(c.id); });
   }
 

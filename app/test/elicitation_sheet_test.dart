@@ -35,6 +35,7 @@ Future<(_Controller, PendingRequest)> _open(
   WidgetTester tester,
   Map<String, dynamic> props, {
   Size size = const Size(390, 844),
+  bool background = false,
 }) async {
   tester.view.physicalSize = size;
   tester.view.devicePixelRatio = 1;
@@ -55,6 +56,7 @@ Future<(_Controller, PendingRequest)> _open(
   });
   final req = PendingRequest('elicitation/create', {
     'message': '請回答',
+    if (background) '_meta': {'codeaw': {'background': true}},
     'requestedSchema': {
       'type': 'object',
       'properties': props,
@@ -79,6 +81,33 @@ Future<(_Controller, PendingRequest)> _open(
 }
 
 void main() {
+  for (final custom in [false, true]) {
+    testWidgets('an oversized ${custom ? 'custom' : 'free-text'} answer remains editable and can be corrected', (tester) async {
+      final (controller, _) = await _open(tester, {
+        // Older custom-choice forms did not advertise maxLength.
+        'answer': custom ? _choice : {'type': 'string', 'title': '答案', 'maxLength': 2000},
+      }, background: true);
+      final field = find.byKey(ValueKey('elicitation-${custom ? 'custom' : 'text'}-answer'));
+      final draft = '🪶' * 1001;
+      await tester.enterText(field, draft);
+      await tester.pump();
+      await tester.ensureVisible(find.text('送出'));
+      await tester.tap(find.text('送出'));
+      await tester.pumpAndSettle();
+      expect(controller.action, isNull);
+      expect(find.textContaining('最多 2000 個字元'), findsOneWidget);
+      expect(tester.widget<TextField>(field).controller!.text, draft);
+      final corrected = '甲' * 2000;
+      await tester.enterText(field, corrected);
+      await tester.pump();
+      await tester.ensureVisible(find.text('送出'));
+      await tester.tap(find.text('送出'));
+      await tester.pumpAndSettle();
+      expect(controller.action, 'accept');
+      expect(controller.answer, {'answer': corrected});
+    });
+  }
+
   testWidgets('shows native options and waits for explicit submission', (
     tester,
   ) async {

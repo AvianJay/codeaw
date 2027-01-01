@@ -724,7 +724,7 @@ class _SessionTileState extends State<_SessionTile> {
     final selected = widget.selected;
     final scheme = Theme.of(context).colorScheme;
     final agent = AppScope.of(context).client?.agent(s.agentId);
-    final busy = s.state == 'running' || s.state == 'requires_action';
+    final showBadge = s.state == 'running' || s.state == 'requires_action' || s.questions > 0;
     final badge = StateBadge(
       state: s.state,
       pending: s.pending,
@@ -796,18 +796,18 @@ class _SessionTileState extends State<_SessionTile> {
                           height: 1.35,
                         ),
                       ),
-                      if (compact && busy)
+                      if (compact && showBadge)
                         Padding(
                           padding: const EdgeInsets.only(top: 4),
                           child: badge,
                         ),
                     ],
                   ),
-                  trailing: (!compact && busy) || menu
+                  trailing: (!compact && showBadge) || menu
                       ? Row(
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            if (!compact && busy) badge,
+                            if (!compact && showBadge) badge,
                             if (menu)
                               AnimatedOpacity(
                                 opacity: _hovered || keyboard ? 1 : 0,

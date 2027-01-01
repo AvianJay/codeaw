@@ -82,6 +82,22 @@ it.each(["torn-log", "hold-only"])("keeps the original input through two restart
   }
 });
 
+it("keeps the entire old transcript and waiting input on disk if the process exits during a native reload", async () => {
+  const { b, promptId } = crash("reload", (_db, { b }, store) => {
+    const entries = store.readEntries(b);
+    const text = entries.flatMap(e => e.kind === "update" &&
+      (e.update.sessionUpdate === "user_message_chunk" || e.update.sessionUpdate === "agent_message_chunk") &&
+      e.update.content.type === "text" ? [e.update.content.text] : []).join("");
+    expect(text).toBe("echo ORIGINALORIGINALecho PRESERVE");
+  });
+  const { manager, c, load } = await restart();
+  await load(b);
+  expect(c.text(b)).toBe("ORIGINAL");
+  expect(c.text(b, "user_message_chunk")).toBe("echo ORIGINALecho PRESERVE");
+  expect(manager.releasePrompt({ sessionId: b, promptId })).toEqual({ released: true });
+  await c.waitFor(() => c.text(b) === "ORIGINALPRESERVE");
+});
+
 it.each(["before-start", "committed", "dispatched"])("never publishes a start before commit and never resends an uncertain attempt: %s", async point => {
   const { a, b, runId, promptId } = crash(point, (db, { runId, b, promptId }, store) => {
     const row = db.prepare("SELECT state,json_extract(snapshot,'$.attempt') AS attempt FROM runs WHERE id=?").get(runId);
@@ -261,6 +277,10 @@ it.each(["before-start", "steering-refused"])("keeps unsent work if session meta
   if (point === "before-start") expect(ledger.deliveries.pending()).toMatchObject([{ held: "restart", attempt: 0, payload: { text: "echo BOUNDARY" } }]);
   else expect(ledger.deliveries.undelivered()).toMatchObject([{ delivery: "waiting", answer: "MAYBE" }]);
   unavailable.mockRestore();
+  // Opening the recovered metadata must not tombstone the answer before the next
+  // startup gets the chance to finish its admission.
+  await first.load(b);
+  expect(first.c.events(b, "dequeued").some(e => e.event.cancelled)).toBe(false);
   const { manager, c, load } = await restart();
   await load(b);
   const [row] = (manager as any).runs.deliveries.pending();

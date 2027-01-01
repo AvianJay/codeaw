@@ -108,7 +108,7 @@ const tools: McpTool[] = [
         format: pick(args.format, "format", ["messages", "chunks"]), order: pick(args.order, "order", ["latest", "oldest"]),
         limit: integer(args.limit, "limit", 1, MESSAGE_LIMIT.max), maxChars: integer(args.maxChars, "maxChars", MESSAGE_CHARS.min, MESSAGE_CHARS.max),
         role: pick(args.role, "role", ["all", "user", "assistant"]), promptId: text(args.promptId, "promptId", 64),
-        finalOnly: flag(args.finalOnly, "finalOnly"), tools: pick(args.tools, "tools", ["none", "summary"]),
+        finalOnly: args.finalOnly === undefined ? undefined : flag(args.finalOnly, "finalOnly"), tools: pick(args.tools, "tools", ["none", "summary"]),
       }));
     },
   },

@@ -145,6 +145,27 @@ it("withdraws only this client's form on detach and redispatches it on the same 
   expect(manager.inbox().pending).toMatchObject([{ requestId: questionId }]);
 });
 
+it("returns validation feedback and a retry to the submitting device without publishing the rejected answer", async () => {
+  await start();
+  const c = await connect(), tablet = await connect("tablet");
+  const s = (await newFakeSession(c, tb!.home)).sessionId;
+  await tablet.request("session/load", { sessionId: s, cwd: tb!.home, mcpServers: [] });
+  const rejected = "x".repeat(2001);
+  let attempts = 0;
+  c.elicitationAnswer = () => ({ action: "accept", content: { answer: ++attempts === 1 ? rejected : "Corrected" } });
+  await prompt(c, s, `mcp ask_user ${JSON.stringify({ ...question, allowCustom: true, responseDelivery: "after_turn" })}`);
+  await c.waitFor(() => c.text(s).includes("Answer: Corrected"));
+  await idle(c, s);
+  expect(forms(c)).toHaveLength(2);
+  const [first, retry] = forms(c);
+  expect(first.requestedSchema.properties.answer.maxLength).toBe(2000);
+  expect(retry._meta.codeaw).toMatchObject({ requestId: first._meta.codeaw.requestId, validationError: expect.stringContaining("2000") });
+  expect(forms(tablet)).toHaveLength(1);
+  expect(JSON.stringify(tablet.received)).not.toContain(rejected);
+  expect(tb!.bridge.manager.mcpListQuestions(s).questions).toMatchObject([{ status: "answered", answer: "Corrected" }]);
+  expect(c.events(s, "elicitation_resolved")).toHaveLength(1);
+});
+
 it("an explicit after-turn answer never takes over an autonomous Codex goal or prematurely starts its queue", async () => {
   await start({ steering: true });
   const c = await connect(), { manager } = tb!.bridge;

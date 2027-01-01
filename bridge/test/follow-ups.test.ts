@@ -213,6 +213,28 @@ it("reads an answer of thousands of chunks in one call and follows it live witho
   const result = await follow({ finalOnly: true, limit: 1 });
   expect(result.messages).toHaveLength(1);
   expect("I will look first." + result.messages[0].text).toBe(sent);
+  const part = await follow({ order: "oldest", finalOnly: true, maxChars: 500 });
+  expect(part.nextCursor).toMatch(/^f:/);
+  const rest = await follow({ cursor: part.nextCursor });
+  expect(part.messages[0].text + rest.messages[0].text).toBe(result.messages[0].text);
+  const external = await tb!.bridge.manager.externalTranscript(b, { cursor: part.nextCursor }) as any;
+  expect(external.messages[0].text).toBe(rest.messages[0].text);
+  await expect(follow({ cursor: part.nextCursor, finalOnly: false })).rejects.toThrow("finalOnly");
+});
+
+it("records a late phone stop of the latest turn before an after-turn message has arrived", async () => {
+  const { c, b, queue } = await pair();
+  await ask(c, b, "echo FIRST");
+  const [first] = tb!.bridge.manager.listRuns({ sessionId: b }).runs;
+  const stop = () => c.request("_codeaw/runs/cancel", { sessionId: b, runId: first.runId });
+  await stop();
+  await expect(queue("echo STALE", { promptId: first.promptId })).rejects.toThrow("stopped");
+  await expect(queue("echo STALE")).rejects.toThrow("stopped");
+  await ask(c, b, "echo NEW");
+  await stop(); // Stale cancellation must not fence the independent replacement.
+  await queue("echo ALLOWED");
+  await c.waitFor(() => c.text(b).includes("ALLOWED"));
+  expect(c.text(b)).toBe("FIRSTNEWALLOWED");
 });
 
 it("does not let an old promptId, or a message queued before it, hide that the user stopped the work", async () => {
@@ -599,7 +621,8 @@ it.each(["user", "delegator"])("checks a newer turn's durable %s stop before an 
   expect(manager.listRuns({ sessionId: b }).runs.filter(r => r.attempt > 0)).toHaveLength(2);
 });
 
-it.each([false, true])("a late stop fences an in-flight answer without stopping an independent replacement (replacement: %s)", async replacement => {
+it.each(["pending", "handoff", "replacement"])("a late stop fences an in-flight answer without stopping an independent replacement: %s", async phase => {
+  const replacement = phase === "replacement";
   const { c, b } = await pair({ steering: true });
   const { manager, registry } = tb!.bridge;
   const first = ask(c, b, "slow 10");
@@ -615,13 +638,44 @@ it.each([false, true])("a late stop fences an in-flight answer without stopping 
   const length = c.text(b).length;
   const next = replacement ? ask(c, b, "slow 12") : undefined;
   if (next) await working(c, b, length);
-  await c.request("_codeaw/runs/cancel", { sessionId: b, runId: target.runId });
-  refuse();
+  if (phase === "handoff") {
+    // The agent just responded, but the continuation that would create a run has not executed.
+    refuse();
+    await Promise.resolve();
+    await manager.cancelRun({ sessionId: b, runId: target.runId }, true);
+  } else {
+    await c.request("_codeaw/runs/cancel", { sessionId: b, runId: target.runId });
+    refuse();
+  }
   await c.waitFor(() => manager.mcpListQuestions(b).questions[0].delivery !== "attempting");
   if (next) expect(await next).toMatchObject({ stopReason: "end_turn" });
   else expect((manager as any).runs.deliveries.chatStoppedSince(b, target.runId)).toBe(true);
   expect(manager.mcpListQuestions(b).questions[0]).toMatchObject({ delivery: "cancelled", answer: "LATE" });
   expect(manager.listRuns({ sessionId: b }).runs).toHaveLength(replacement ? 2 : 1);
+});
+
+it("the same late stop still reaches a refused answer that started just before the stop arrived", async () => {
+  const { c, b } = await pair({ steering: true });
+  const { manager, registry } = tb!.bridge, m = manager as any;
+  const first = ask(c, b, "slow 8");
+  await working(c, b);
+  const [target] = manager.listRuns({ sessionId: b }).runs;
+  const agent = registry.get("fake"), request = agent.request.bind(agent);
+  let refuse!: () => void;
+  vi.spyOn(agent, "request").mockImplementation(((method: string, params: any) => {
+    if (method === "_session/steering") return new Promise(resolve => { refuse = () => resolve({ outcome: "promptRequired" }); });
+    return request(method, method === "session/prompt" ? { ...params, prompt: [{ type: "text", text: "slow 200" }] } : params);
+  }) as any);
+  const { questionId } = manager.mcpAskLater(b, "Older?", { responseDelivery: "auto", expiresInMinutes: 30 });
+  manager.answerQuestion({ id: "x", deviceName: "test" } as any, { questionId, action: "accept", answer: "LATE" });
+  await first;
+  refuse();
+  await c.waitFor(() => m.sessions.get(b).turn?.dispatched);
+  const [answer] = manager.listRuns({ sessionId: b }).runs;
+  expect(answer.runId).not.toBe(target.runId);
+  await c.request("_codeaw/runs/cancel", { sessionId: b, runId: target.runId });
+  await c.waitFor(() => manager.runDetails({ sessionId: b, runId: answer.runId }).run.state === "cancelled");
+  expect(manager.mcpListQuestions(b).questions[0]).toMatchObject({ delivery: "cancelled", answer: "LATE" });
 });
 
 it("an explicit user stop during provider timeout cancellation still withdraws every applicable delivery and question", async () => {
@@ -727,6 +781,61 @@ it("a live but stale backend waits for a terminal turn and reloads before dispat
   expect(release).toHaveBeenCalled();
   expect(reload).toHaveBeenCalledOnce();
   expect(m.store.readMeta(b).unread).toBeUndefined();
+});
+
+it.each([false, true])("detects an external turn starting inside the queue timestamp slack (prior transcript: %s)", async existed => {
+  const { c, b, queue } = await pair();
+  const { manager } = tb!.bridge, m = manager as any, s = m.sessions.get(b);
+  let position = existed ? { at: new Date(Date.now() - 20_000).toISOString(), settled: true } : undefined;
+  vi.spyOn(m.native, "lastTurn").mockImplementation(() => position);
+  vi.spyOn(m, "desktopWroteSince").mockReturnValue(false);
+  const slots = vi.spyOn(m.runs, "hasSlot").mockReturnValue(false);
+  const row = await queue("echo ONLY_AFTER");
+  expect(row.status).toBe("queued");
+  position = { at: new Date(Date.parse(s.meta.updatedAt) + 300).toISOString(), settled: false };
+  slots.mockRestore();
+  m.startNext(s);
+  expect(s.turn).toBeUndefined();
+  expect(manager.runDetails(row).run.attempt).toBe(0);
+  position = { ...position, settled: true };
+  const reload = vi.spyOn(m, "catchUp");
+  m.startNext(s);
+  await c.waitFor(() => c.text(b).includes("ONLY_AFTER"));
+  expect(reload).toHaveBeenCalledOnce();
+});
+
+it.each(["load", "write"])("retains history and the full queued input across a failed native %s and manual release", async failure => {
+  const { c, b, queue, follow } = await pair();
+  await ask(c, b, "echo ORIGINAL");
+  const { manager, registry } = tb!.bridge, m = manager as any, s = m.sessions.get(b);
+  await m.releaseBackend(s);
+  const epoch = s.meta.epoch;
+  vi.spyOn(m.native, "lastTurn").mockReturnValue({ at: new Date(Date.now() + 5000).toISOString(), settled: true });
+  const agent = registry.get("fake"), request = agent.request.bind(agent);
+  let attempts = 0;
+  vi.spyOn(agent, "request").mockImplementation((async (method: string, params: any) => {
+    if (method === "session/load") {
+      attempts++;
+      manager.onUpdate("fake", { sessionId: s.meta.backendId, update: { sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "PARTIAL-REPLAY" } } });
+      if (failure === "load") throw new Error("simulated reload failure");
+    }
+    return request(method, params);
+  }) as any);
+  if (failure === "write") vi.spyOn(m.store, "replaceEntries").mockImplementation(() => { throw new Error("simulated replace failure"); });
+  const row = await queue("echo PRESERVE_FULL");
+  await c.waitFor(() => !s.catchingUp && s.queue[0]?.held === "failed");
+  expect(s.meta.epoch).toBe(epoch);
+  expect(manager.releasePrompt({ sessionId: b, promptId: row.promptId })).toEqual({ released: true });
+  await c.waitFor(() => c.text(b).includes("PRESERVE_FULL"));
+  await idle(c, b);
+  expect(attempts).toBe(2);
+  const log = rawLog(tb!, b);
+  expect(log.filter(e => e.params.update?.sessionUpdate === "user_message_chunk").map(e => e.params.update.content.text).join(""))
+    .toBe("echo ORIGINALecho PRESERVE_FULL");
+  expect(JSON.stringify(log)).not.toContain("PARTIAL-REPLAY");
+  expect((await follow({ promptId: row.promptId })).messages.map((message: any) => message.text)).toEqual(["echo PRESERVE_FULL", "PRESERVE_FULL"]);
+  expect(manager.runDetails(row).run).toMatchObject({ state: "completed", attempt: 1 });
 });
 
 it.each(["holder", "newer-turn"])("checks ownership again when another app changes during asynchronous import: %s", async change => {
