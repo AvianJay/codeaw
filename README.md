@@ -520,7 +520,7 @@ codeaw-bridge update install     # 已安裝的 Windows 版：驗證後靜默安
 codeaw-bridge update download    # 下載目前平台的可攜版並驗證
 ```
 
-bridge 啟動後會自動檢查所選頻道；已安裝的 Windows 版本發現新版後會自動下載、驗證並以靜默安裝器更新，再重新啟動 bridge，不需要點擊。下載會檢查檔案大小及 SHA-256；nightly 會比較建置編號。頻道選擇保存在設定資料夾，不修改 agent 設定。安裝更新會中止執行中的回合，保留設定與配對裝置；已註冊 Windows 服務時仍需先移除服務再更新。可攜版、Linux、macOS 或從原始碼執行時，使用 `update download` 取得已驗證的壓縮檔，停止 bridge 後解壓並替換執行檔與 `web/`。下載保存在設定資料夾的 `updates/`，更新完成後可刪除。
+bridge 啟動後會自動檢查所選頻道；已安裝的 Windows 版本發現新版後會自動下載、驗證並以靜默安裝器更新，再重新啟動 bridge，不需要點擊。下載會檢查檔案大小及 SHA-256；nightly 會比較建置編號。頻道選擇保存在設定資料夾，不修改 agent 設定。安裝更新會中止執行中的回合，保留設定與配對裝置；已註冊 Windows 服務時仍需先移除服務再更新。安裝程式會先等舊的 bridge 結束，最後才換上新的 `codeaw-bridge.exe`；有檔案無法寫入時，更新會失敗並保留原本的 bridge，不會略過檔案後仍回報成功。其他 App 正在執行 `codeaw-bridge mcp` 也能更新，那個 App 下次啟動它時才會用到新版。可攜版、Linux、macOS 或從原始碼執行時，使用 `update download` 取得已驗證的壓縮檔，停止 bridge 後解壓並替換執行檔與 `web/`。下載保存在設定資料夾的 `updates/`，更新完成後可刪除。
 
 Windows 更新器由獨立程序執行，不隨舊 bridge 關閉。安裝後會等系統匣啟動才標記更新完成；若啟動失敗，最多重試兩次，不會重跑安裝程式。若 bridge 已在背景運行但沒有系統匣圖示，可從開始選單開啟「codeaw bridge」，或執行 `codeaw-bridge tray`，不必停止 bridge。
 

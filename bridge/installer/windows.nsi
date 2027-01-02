@@ -80,6 +80,8 @@ LangString StopError ${LANG_ENGLISH} "Cannot stop the running bridge. Close the 
 LangString AppOpen ${LANG_ENGLISH} "Close the codeaw desktop app before updating or uninstalling."
 LangString AppOpen ${LANG_TRADCHINESE} "請先關閉 codeaw 桌面 App，再更新或移除。"
 LangString StopError ${LANG_TRADCHINESE} "無法停止執行中的 bridge，請關閉 bridge 後重試。"
+LangString ReplaceError ${LANG_ENGLISH} "Cannot replace $0 because another program is using it. Close that program and retry."
+LangString ReplaceError ${LANG_TRADCHINESE} "另一個程式正在使用 $0，無法更新。請關閉該程式後重試。"
 LangString StartupError ${LANG_ENGLISH} "Bridge was installed, but login startup could not be enabled. Enable it from the tray menu."
 LangString StartupError ${LANG_TRADCHINESE} "Bridge 已安裝，但無法啟用登入自動啟動，請從系統匣選單設定。"
 
@@ -108,6 +110,25 @@ Function un.onInit
   SetRegView 64
   !insertmacro MUI_UNGETLANGUAGE
 FunctionEnd
+
+; "stop" returns once the bridge no longer answers. Its programs end a little later, and after their first run
+; Windows can keep them locked for several more seconds. $1 is 75 if that takes longer than 15 seconds.
+!macro WaitForExit Program
+  StrCpy $1 0
+  ${DoWhile} ${FileExists} "$INSTDIR\${Program}"
+    ClearErrors
+    FileOpen $0 "$INSTDIR\${Program}" a
+    ${IfNot} ${Errors}
+      FileClose $0
+      ${Break}
+    ${EndIf}
+    Sleep 200
+    IntOp $1 $1 + 1
+    ${If} $1 = 75
+      ${Break}
+    ${EndIf}
+  ${Loop}
+!macroend
 
 ; The CLI sends a graceful stop through its local pipe. Never force-kill unrelated processes.
 !macro StopInstalledBridge Prefix
@@ -145,22 +166,15 @@ Function ${Prefix}StopInstalledBridge
     SetErrorLevel 1
     Quit
   ${EndIf}
-  ; A native tray holds its image until it observes the closed pipe.
-  StrCpy $1 0
-  waitTray:
-    IfFileExists "$INSTDIR\codeaw-tray.exe" 0 done
-    ClearErrors
-    FileOpen $0 "$INSTDIR\codeaw-tray.exe" a
-    IfErrors waitMore
-    FileClose $0
-    Goto done
-  waitMore:
-    Sleep 200
-    IntOp $1 $1 + 1
-    IntCmp $1 60 0 waitTray
+  ; Locked files cannot be deleted, so wait. Only a bridge that goes on running, e.g. as the MCP server of another
+  ; app, is no reason to give up: it is moved aside.
+  !insertmacro WaitForExit "codeaw-bridge.exe"
+  !insertmacro WaitForExit "codeaw-tray.exe"
+  ${If} $1 = 75
     MessageBox MB_OK|MB_ICONSTOP "$(StopError)" /SD IDOK
     SetErrorLevel 1
     Quit
+  ${EndIf}
   done:
 FunctionEnd
 !macroend
@@ -171,20 +185,54 @@ Function LaunchTray
   Exec '"$INSTDIR\codeaw-launcher.exe" --open tray'
 FunctionEnd
 
+; Puts $0.new in the place of $0. Windows lets a program that is running or locked be renamed, but not overwritten.
+Function SwapIn
+  Delete "$INSTDIR\$0.replaced*"
+  StrCpy $1 1
+  ${DoWhile} ${FileExists} "$INSTDIR\$0.replaced$1"
+    IntOp $1 $1 + 1
+  ${Loop}
+  ; A virus scanner can briefly prevent even that, above all for a file just written: retry for up to 15 seconds.
+  StrCpy $2 0
+  ${Do}
+    Rename "$INSTDIR\$0" "$INSTDIR\$0.replaced$1"
+    ClearErrors
+    Rename "$INSTDIR\$0.new" "$INSTDIR\$0"
+    ${IfNot} ${Errors}
+      Delete "$INSTDIR\$0.replaced*"
+      Return
+    ${EndIf}
+    Rename "$INSTDIR\$0.replaced$1" "$INSTDIR\$0"
+    Sleep 200
+    IntOp $2 $2 + 1
+  ${LoopUntil} $2 = 75
+  Delete "$INSTDIR\$0.new"
+  MessageBox MB_OK|MB_ICONSTOP "$(ReplaceError)" /SD IDOK
+  SetErrorLevel 1
+  Quit
+FunctionEnd
+
+!macro ReplaceProgram Name Source
+  File /oname=${Name}.new "${Source}"
+  StrCpy $0 "${Name}"
+  Call SwapIn
+!macroend
+
 Section "$(CoreName)" Core
   SectionIn RO
   Call StopInstalledBridge
+  ; A silent update must fail if it cannot write a file, not skip that file and report success.
+  AllowSkipFiles off
   SetOutPath "$INSTDIR"
-  File /oname=codeaw-bridge.exe "${BRIDGE_EXE}"
-  File /oname=codeaw-launcher.exe "${LAUNCHER_EXE}"
-  File /oname=codeaw-tray.exe "${TRAY_EXE}"
+  !insertmacro ReplaceProgram "codeaw-launcher.exe" "${LAUNCHER_EXE}"
+  !insertmacro ReplaceProgram "codeaw-tray.exe" "${TRAY_EXE}"
   Delete "$INSTDIR\launch.ps1"
   SetOutPath "$INSTDIR\client"
   File /r "${CLIENT_DIR}\*"
   SetOutPath "$INSTDIR"
   !ifdef DESKTOP_HELPER
-    File /oname=codeaw-desktop.exe "${DESKTOP_HELPER}"
-    File /oname=codeaw-desktop-gateway.exe "${DESKTOP_GATEWAY}"
+    !insertmacro ReplaceProgram "codeaw-desktop.exe" "${DESKTOP_HELPER}"
+    !insertmacro ReplaceProgram "codeaw-desktop-gateway.exe" "${DESKTOP_GATEWAY}"
   !endif
   File /oname=LICENSE "${REPO_DIR}\LICENSE"
   File /oname=README.md "${REPO_DIR}\README.md"
@@ -193,6 +241,8 @@ Section "$(CoreName)" Core
     File /r "${WEB_DIR}\*"
     SetOutPath "$INSTDIR"
   !endif
+  ; The bridge comes last: its build number tells the updater whether the update is complete.
+  !insertmacro ReplaceProgram "codeaw-bridge.exe" "${BRIDGE_EXE}"
   WriteUninstaller "$INSTDIR\uninstall.exe"
   !insertmacro MUI_STARTMENU_WRITE_BEGIN Application
     CreateDirectory "$SMPROGRAMS\$StartMenuFolder"
@@ -271,6 +321,8 @@ Section "Uninstall"
   RMDir /r "$INSTDIR\client"
   Delete "$INSTDIR\codeaw-desktop.exe"
   Delete "$INSTDIR\codeaw-desktop-gateway.exe"
+  Delete "$INSTDIR\codeaw-*.exe.new"
+  Delete "$INSTDIR\codeaw-*.exe.replaced*"
   Delete "$INSTDIR\launch.ps1"
   Delete "$INSTDIR\LICENSE"
   Delete "$INSTDIR\README.md"
