@@ -232,6 +232,16 @@ describe("Codex goals", () => {
     expect(state()).toBe("idle");
   });
 
+  it("does not take the turn Codex has just begun by itself for another app's", async () => {
+    const { c, id, agent, status, manager } = await setup();
+    const request = vi.spyOn(agent, "request");
+    vi.spyOn((manager as any).native, "lastTurn").mockImplementation(() => ({ at: new Date().toISOString(), settled: false }));
+    status("active"); // The bridge shows that turn a moment later.
+    expect((await c.request("session/prompt", promptText(id, "echo right then"))).stopReason).toBe("end_turn");
+    expect(request.mock.calls.some(([method]) => method === "session/close")).toBe(false);
+    expect((manager as any).sessions.get(id).meta.unread).toBeUndefined();
+  });
+
   it("does not report the pause between two turns of a goal as the end of the work", async () => {
     const { c, id, manager, status, reaches, reported } = await setup();
     const notices: string[] = [];

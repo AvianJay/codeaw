@@ -1303,6 +1303,14 @@ before. For a chat it already has, they return what it has, and the rest follows
 once that turn ends. A re-read keeps the model, mode and other options chosen for
 the chat in codeaw.
 
+Lines that the bridge's own process writes unasked are not another app's: Claude
+Code reports a background command that ended, or that was lost with its previous
+process, and Codex goes on with a goal. Nor does the bridge wait for a turn that
+went down with its own process. It knows such a turn by the `entrypoint` of its
+last line when Claude Code's registry (`~/.claude/sessions`) lists no running
+process of that kind for the chat, and otherwise by the run it has recorded as
+`interrupted`.
+
 **Handing a chat back.** The Claude desktop app keeps one Claude Code process for
 each chat it has open, and that process reads the transcript only when it starts.
 A message typed in the app after a turn the bridge ran would continue from before

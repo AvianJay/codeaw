@@ -131,14 +131,14 @@ export function endClaudeProcess(holder: Pick<DesktopHolder, "pid" | "procStart"
 }
 
 /**
- * The Claude desktop app's own Claude Code process for this chat, from Claude Code's registry
- * of running sessions (`<config dir>/sessions/<pid>.json`). The app keeps one running while
- * the chat is open there, and for a while after; it writes that chat's transcript.
+ * What Claude Code's registry of running sessions (`<config dir>/sessions/<pid>.json`) lists for
+ * this chat, dead processes included. Undefined when there is no registry.
  */
-export function claudeDesktopHolder(configDir: string, backendId: string, alive: (pid: number) => boolean = isClaudeProcess, now = Date.now()): DesktopHolder | undefined {
+function registryEntries(configDir: string, backendId: string, now: number): any[] | undefined {
   const dir = path.join(configDir, "sessions");
   let names: string[];
   try { names = fs.readdirSync(dir); } catch { return undefined; }
+  const entries: any[] = [];
   for (const name of names) {
     if (!REGISTRY_ENTRY.test(name)) continue;
     let entry: any;
@@ -148,10 +148,21 @@ export function claudeDesktopHolder(configDir: string, backendId: string, alive:
       entry = JSON.parse(fs.readFileSync(file, "utf8"));
     } catch { continue; }
     if (entry?.sessionId !== backendId || !Number.isInteger(entry.pid) || entry.pid <= 1) continue;
+    const seen = typeof entry.updatedAt === "number" ? entry.updatedAt : entry.startedAt;
+    if (typeof seen === "number" && now - seen <= REGISTRY_MAX_AGE_MS) entries.push(entry);
+  }
+  return entries;
+}
+
+/**
+ * The Claude desktop app's own Claude Code process for this chat. The app keeps one running
+ * while the chat is open there, and for a while after; it writes that chat's transcript.
+ */
+export function claudeDesktopHolder(configDir: string, backendId: string, alive: (pid: number) => boolean = isClaudeProcess, now = Date.now()): DesktopHolder | undefined {
+  for (const entry of registryEntries(configDir, backendId, now) ?? []) {
     // `claude-desktop`, `claude-desktop-3p`; the app also names its own session.
     const desktop = typeof entry.entrypoint === "string" ? entry.entrypoint.startsWith("claude-desktop") : typeof entry.hostSessionId === "string";
-    const seen = typeof entry.updatedAt === "number" ? entry.updatedAt : entry.startedAt;
-    if (!desktop || typeof seen !== "number" || now - seen > REGISTRY_MAX_AGE_MS || !alive(entry.pid)) continue;
+    if (!desktop || !alive(entry.pid)) continue;
     return {
       pid: entry.pid,
       // "busy" in a turn, "waiting" on a permission prompt or a question inside one.
@@ -196,7 +207,12 @@ export interface TranscriptTurn {
   at: string;
   /** Its turn had ended there: the agent's final answer, or a request the person interrupted. */
   settled: boolean;
+  /** The kind of program that wrote it, where the line says: `claude-desktop`, `cli`, `sdk-ts`. */
+  entrypoint?: string;
 }
+
+/** How Claude Code names a program that runs it through the Agent SDK, as codeaw's adapter does. */
+const SDK_ENTRYPOINT = "sdk-ts";
 
 /** Claude Code's stop reasons for an answer that ends the turn; "tool_use" continues it. */
 const CLAUDE_FINAL_STOPS = new Set(["end_turn", "stop_sequence", "max_tokens", "refusal"]);
@@ -230,7 +246,10 @@ function isActivity(kind: TranscriptKind, line: string): TranscriptTurn | undefi
   } else if (entry.type !== "response_item" && !(entry.type === "event_msg" && CODEX_EVENTS.has(entry.payload?.type))) {
     return undefined;
   }
-  return { at: new Date(entry.timestamp).toISOString(), settled: settledAt(kind, entry) };
+  return {
+    at: new Date(entry.timestamp).toISOString(), settled: settledAt(kind, entry),
+    ...(kind === "claude" && typeof entry.entrypoint === "string" ? { entrypoint: entry.entrypoint } : {}),
+  };
 }
 
 /** Codex compresses older transcripts whole, so those cannot be read from the end. */
@@ -331,8 +350,8 @@ export function desktopSubagentAtWork(transcript: string, now = Date.now()): boo
   return false;
 }
 
-/** The newest line of a JSONL file that `pick` accepts, reading backwards from its end. */
-function lastLine<T>(file: string, pick: (line: string) => T | undefined): T | undefined {
+/** The newest line of a JSONL file that `pick` accepts, reading backwards from its end until `pick` says null. */
+function lastLine<T>(file: string, pick: (line: string) => T | null | undefined): T | undefined {
   let fd: number;
   try {
     fd = fs.openSync(file, "r");
@@ -355,6 +374,7 @@ function lastLine<T>(file: string, pick: (line: string) => T | undefined): T | u
       const lines = tail.subarray(first + 1).toString("utf8").split("\n");
       for (let i = lines.length - 1; i >= 0; i--) {
         const found = lines[i] ? pick(lines[i]) : undefined;
+        if (found === null) return undefined;
         if (found) return found;
       }
       tail = tail.subarray(0, first + 1);
@@ -394,6 +414,38 @@ export class NativeActivity {
     const turn = lastTranscriptTurn(file, kind);
     this.cache.set(file, { mtimeMs: stat.mtimeMs, size: stat.size, turn });
     return turn;
+  }
+
+  /** Whether a Claude Code of the kind codeaw runs wrote this line. The desktop app's and a terminal's say otherwise. */
+  ownKind(config: Pick<AgentConfig, "env">, turn: TranscriptTurn): boolean {
+    return turn.entrypoint !== undefined && turn.entrypoint === (config.env?.CLAUDE_CODE_ENTRYPOINT ?? SDK_ENTRYPOINT);
+  }
+
+  /** The last real message after `since` that is not `own`, for a chat whose newest one is. */
+  lastTurnOfOthers(agentId: string, config: Pick<AgentConfig, "command" | "env">, backendId: string, cwd: string | undefined,
+    own: (turn: TranscriptTurn) => boolean, since: number): TranscriptTurn | undefined {
+    if (transcriptKind(agentId, config) !== "claude" || !SAFE_ID.test(backendId)) return undefined;
+    const file = this.claudeFile(config, backendId, cwd);
+    return file ? lastLine(file, (line) => {
+      const turn = isActivity("claude", line);
+      if (!turn) return undefined;
+      return Date.parse(turn.at) <= since ? null : own(turn) ? undefined : turn;
+    }) : undefined;
+  }
+
+  /**
+   * How many processes that could have written this line still have the chat open, up to `limit`.
+   * Undefined when Claude Code keeps no registry to ask.
+   */
+  writersAlive(agentId: string, config: Pick<AgentConfig, "command" | "env">, backendId: string, turn: TranscriptTurn,
+    alive: (pid: number) => boolean = isClaudeProcess, limit = 1): number | undefined {
+    if (transcriptKind(agentId, config) !== "claude" || !SAFE_ID.test(backendId)) return undefined;
+    const same = registryEntries(claudeConfigDir(config), backendId, Date.now())?.filter((entry) => entry.entrypoint === turn.entrypoint);
+    // Asking the system about a process is slow on Windows; the entries alone often tell.
+    if (!same || same.length < limit) return same?.length;
+    let count = 0;
+    for (const entry of same) if (alive(entry.pid) && ++count === limit) break;
+    return count;
   }
 
   /**

@@ -1,14 +1,15 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { claudeProjectSlug, desktopSubagentAtWork, forgetClaudeProcess, lastChainWrite, lastTranscriptTurn, type DesktopHolder, type ProcessEnd } from "../src/session/native-activity.js";
-import { promptText, startTestBridge, TestClient, type TestBridge } from "./helpers.js";
+import { newFakeSession, promptText, startTestBridge, TestClient, type TestBridge } from "./helpers.js";
 
 let tb: TestBridge | undefined;
 const clients: TestClient[] = [];
 const scratch: string[] = [];
 afterEach(async () => {
+  vi.restoreAllMocks();
   for (const client of clients.splice(0)) client.close();
   await tb?.stop(); tb = undefined;
   for (const dir of scratch.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
@@ -431,4 +432,130 @@ it("does not open or reload a chat while another app is in the middle of a turn 
   await expect(c.request("_codeaw/session/reimport", { sessionId: id })).rejects.toThrow(/middle of a turn in this chat/);
   desktop("idle");
   expect((await c.request("_codeaw/session/reimport", { sessionId: id })).epoch).toBeTruthy();
+});
+
+/** A bridge whose agent is a Claude Code, with a chat that had one turn from the phone. */
+async function claudeChat(home: string, running: Set<number>) {
+  const claudeDir = path.join(home, "claude");
+  const stateFile = path.join(home, "fake-state.json");
+  const open = async () => {
+    tb = await startTestBridge({
+      home, agentId: "claude-fake", claudeProcessAlive: (pid) => running.has(pid),
+      agent: { env: { FAKE_AGENT_STATE: stateFile, FAKE_AGENT_MCP: "stdio", FAKE_AGENT_RELOAD: "1", CLAUDE_CONFIG_DIR: claudeDir } },
+    });
+    const c = await TestClient.connect(tb.url, tb.tokenFor("phone"));
+    clients.push(c);
+    return c;
+  };
+  const c = await open();
+  const { sessionId } = await c.request("session/new", { cwd: home, mcpServers: [], _meta: { codeaw: { agentId: "claude-fake" } } });
+  const backendId = sessionId.slice("claude-fake:".length);
+  await c.request("session/prompt", promptText(sessionId, "echo from the phone"));
+  const transcript = path.join(claudeDir, "projects", claudeProjectSlug(home), `${backendId}.jsonl`);
+  fs.mkdirSync(path.dirname(transcript), { recursive: true });
+  return {
+    c, sessionId, transcript, open,
+    session: () => (tb!.bridge.manager as any).sessions.get(sessionId),
+    /** What Claude Code writes, without being asked, when a background command ended or was lost with the process before. */
+    notified: (at = Date.now(), entrypoint = "sdk-ts") => fs.appendFileSync(transcript, chained(entrypoint, "user", at, "<task-notification>\n<status>stopped</status>\n</task-notification>")),
+    process: (pid: number, entrypoint = "sdk-ts") => { running.add(pid); register(claudeDir, pid, { sessionId: backendId, entrypoint, status: "busy" }); },
+    /** A turn taken in another program, in the agent's saved history as well. */
+    elsewhere: (entrypoint: string, question: string, answer: string, at = Date.now()) => {
+      const state = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+      state[backendId].history.push(
+        { sessionUpdate: "user_message_chunk", content: { type: "text", text: question } },
+        { sessionUpdate: "agent_message_chunk", messageId: `m-${answer}`, content: { type: "text", text: answer } },
+      );
+      fs.writeFileSync(stateFile, JSON.stringify(state));
+      fs.appendFileSync(transcript, chained(entrypoint, "user", at, question) + chained(entrypoint, "assistant", at + 1, [{ type: "text", text: answer }], { stop: "end_turn" }));
+    },
+    send: async (text: string, client = c) => (await client.request("session/prompt", promptText(sessionId, text))).stopReason,
+    replays: (client = c) => client.received.filter((m) => m.method === "_codeaw/replay" && m.params.sessionId === sessionId).length,
+  };
+}
+
+it("does not take what codeaw's own process wrote by itself for another app's turn", async () => {
+  const home = tempDir("codeaw-own-");
+  const chat = await claudeChat(home, new Set());
+  const { c, sessionId } = chat;
+  const close = vi.spyOn(tb!.bridge.registry.get("claude-fake"), "request");
+  const closed = () => close.mock.calls.filter(([method]) => method === "session/close").length;
+
+  // Codeaw's process reports a background command that is gone. The phone writes before it says more.
+  chat.process(5151);
+  chat.notified();
+  const replays = chat.replays();
+  await c.request("session/set_config_option", { sessionId, configId: "mode", value: "code" });
+  expect(await chat.send("echo while it looks into that")).toBe("end_turn");
+  expect(closed()).toBe(0); // its work goes on
+  expect(chat.replays()).toBe(replays);
+  expect(chat.session().meta.unread).toBeUndefined();
+
+  // Closed right after another such message: reopening the chat neither waits nor reads it again.
+  chat.notified();
+  await c.request("session/close", { sessionId });
+  expect(closed()).toBe(1);
+  expect(await chat.send("echo after closing")).toBe("end_turn");
+  expect(chat.replays()).toBe(replays);
+
+  // A turn taken in a terminal meanwhile still comes in first, also with such a message after it.
+  chat.elsewhere("cli", "from a terminal", "Terminal answer");
+  chat.notified(Date.now() + 2);
+  const mark = c.received.length;
+  expect(await chat.send("echo after the terminal")).toBe("end_turn");
+  const texts = c.received.slice(mark).filter((m) => m.method === "session/update" && m.params.update.sessionUpdate === "agent_message_chunk").map((m) => m.params.update.content.text).join("");
+  expect(texts.indexOf("Terminal answer")).toBeGreaterThanOrEqual(0);
+  expect(texts.indexOf("Terminal answer")).toBeLessThan(texts.indexOf("after the terminal"));
+  expect(closed()).toBeGreaterThan(1);
+});
+
+it("does not wait for a turn that went down with codeaw's own process", async () => {
+  const home = tempDir("codeaw-lost-");
+  const running = new Set<number>();
+  const chat = await claudeChat(home, running);
+  // The computer goes down with codeaw's process in the middle of its work. Its registry entry stays behind.
+  chat.process(5151);
+  await tb!.stop();
+  chat.notified();
+  const c = await chat.open();
+
+  // Another program of that kind has the chat open: the message may be from a turn running there.
+  chat.process(6262);
+  running.delete(5151);
+  await expect(chat.send("echo too early", c)).rejects.toThrow(/middle of a turn in this chat/);
+  running.delete(6262);
+  // A terminal says it is its own, and need not be in the registry.
+  const lastTurn = vi.spyOn((tb!.bridge.manager as any).native, "lastTurn").mockReturnValue({ at: new Date().toISOString(), settled: false, entrypoint: "cli" });
+  await expect(chat.send("echo too early", c)).rejects.toThrow(/middle of a turn in this chat/);
+  lastTurn.mockRestore();
+  expect(await chat.send("echo after the restart", c)).toBe("end_turn");
+  expect(c.text(chat.sessionId)).toContain("after the restart");
+  // Reading the chat again was enough; nothing keeps reading it over and over.
+  const replays = chat.replays(c);
+  await c.request("session/close", { sessionId: chat.sessionId });
+  await (tb!.bridge.manager as any).follow();
+  expect(chat.replays(c)).toBe(replays);
+});
+
+it("does not wait for its own turn that the bridge's end cut off, whichever agent ran it", async () => {
+  const home = tempDir("codeaw-cut-");
+  const connect = async () => {
+    tb = await startTestBridge({ home });
+    const c = await TestClient.connect(tb.url, tb.tokenFor("phone"));
+    clients.push(c);
+    return c;
+  };
+  let c = await connect();
+  const { sessionId } = await newFakeSession(c, home);
+  void c.request("session/prompt", promptText(sessionId, "slow 300")).catch(() => undefined);
+  await c.waitFor(() => c.text(sessionId).length > 0);
+  // Codex's transcript stops in the middle of the turn too, and does not say which program wrote it.
+  const at = new Date().toISOString();
+  await tb!.stop();
+  c = await connect();
+  const lastTurn = vi.spyOn((tb!.bridge.manager as any).native, "lastTurn").mockReturnValue({ at, settled: false });
+  expect((await c.request("session/prompt", promptText(sessionId, "echo after the restart"))).stopReason).toBe("end_turn");
+  // What comes later is not from that turn.
+  lastTurn.mockReturnValue({ at: new Date(Date.now() + 60_000).toISOString(), settled: false });
+  await expect(c.request("session/prompt", promptText(sessionId, "echo too early"))).rejects.toThrow(/middle of a turn in this chat/);
 });

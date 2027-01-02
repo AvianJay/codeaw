@@ -310,6 +310,8 @@ const FOLLOW_MS = 3000;
 const MOVED_SLACK_MS = 1000;
 /** A transcript that stopped mid-turn this long ago is not being written any more. */
 const ABANDONED_TURN_MS = 2 * 60_000;
+/** An agent may still write its last lines this long after the bridge began to stop it. */
+const AGENT_STOP_MS = 10_000;
 const FOLLOW_RETRY_MS = 60_000;
 /** A turn cancelled before it began still starts briefly, and the reason of a failure follows its status. */
 const THREAD_SETTLE_MS = 300;
@@ -1199,15 +1201,37 @@ export class SessionManager implements AgentHandlers, McpHost {
     return this.native.lastTurn(agent.id, agent.config, s.meta.backendId, s.meta.cwd);
   }
 
+  /**
+   * Whether the process codeaw has open on this chat wrote the message. Nobody has to ask for it:
+   * Claude Code reports a background command that ended, or that was lost with the process before,
+   * and Codex goes on with a goal. Codeaw hears of such a turn only once it says something.
+   */
+  private wroteItself(s: BridgeSession, turn: TranscriptTurn): boolean {
+    if (this.passive(s)) return false;
+    if (s.threadStatus === "active") return true;
+    const agent = this.registry.get(s.meta.agentId);
+    return this.native.ownKind(agent.config, turn) && Date.parse(turn.at) >= s.loadedAt &&
+      // With a second process of its kind on the chat, either may have written it.
+      (this.native.writersAlive(agent.id, agent.config, s.meta.backendId, turn, this.opts.claudeProcessAlive, 2) ?? 0) < 2;
+  }
+
+  /** The newest message that codeaw's own process did not write; those up to `since` are known already. */
+  private othersTurn(s: BridgeSession, since: string | undefined): TranscriptTurn | undefined {
+    const turn = this.nativeTurn(s);
+    if (!turn || turn.at === since || !this.wroteItself(s, turn)) return turn;
+    const agent = this.registry.get(s.meta.agentId);
+    return this.native.lastTurnOfOthers(agent.id, agent.config, s.meta.backendId, s.meta.cwd,
+      (line) => this.native.ownKind(agent.config, line) && Date.parse(line.at) >= s.loadedAt, since ? Date.parse(since) : 0);
+  }
+
   /** The latest native turn when another app wrote since codeaw last read or wrote the chat. */
   private movedElsewhere(s: BridgeSession): TranscriptTurn | undefined {
-    const turn = this.nativeTurn(s);
+    const turn = s.meta.unread ? this.nativeTurn(s) : this.othersTurn(s, s.meta.nativeThrough);
     if (!turn) return;
     // Never use a timestamp advanced by queue bookkeeping to dismiss a new native
     // turn. This also catches changes inside the clock-slack interval.
     const watched = s.meta.queuedNative;
-    if (watched !== undefined && (turn.at !== watched?.at || turn.settled !== watched.settled ||
-        (!turn.settled && Date.now() - Date.parse(turn.at) <= ABANDONED_TURN_MS))) return turn;
+    if (watched !== undefined && (turn.at !== watched?.at || turn.settled !== watched.settled || this.unanswered(s, turn))) return turn;
     if (!s.meta.unread && turn.at === s.meta.nativeThrough) return undefined;
     const at = Date.parse(turn.at);
     return s.meta.unread || at > Date.parse(s.meta.nativeThrough ?? s.meta.updatedAt) ||
@@ -1217,7 +1241,7 @@ export class SessionManager implements AgentHandlers, McpHost {
   /** Reopening can take seconds. Only the position observed before it is known to have
    * been imported; a newer turn must not be hidden behind our own new timestamp. */
   private checkNativePosition(s: BridgeSession, before: TranscriptTurn | undefined, imported: boolean): void {
-    const now = this.nativeTurn(s);
+    const now = this.othersTurn(s, before?.at);
     if (imported) {
       s.meta.nativeThrough = before?.at ?? s.meta.updatedAt;
       if (s.meta.queuedNative !== undefined) s.meta.queuedNative = before ? { ...before } : null;
@@ -1236,7 +1260,29 @@ export class SessionManager implements AgentHandlers, McpHost {
   /** Once a log write or backend contact advances updatedAt, its timestamp can no longer prove an external write. */
   private noteUnread(s: BridgeSession, closing = false): void {
     if (s.meta.unread || s.replaying || s.meta.connection === "desktop" || (!closing && (s.turn || s.activating))) return;
-    if (this.movedElsewhere(s) || ((!this.passive(s) || closing) && this.desktopWroteSince(s))) this.setUnread(s, true);
+    if (this.movedElsewhere(s) || ((!this.passive(s) || closing) && this.desktopWroteSince(s))) { this.setUnread(s, true); return; }
+    // Who wrote a message can no longer be told once the process is gone, or the bridge has restarted.
+    const turn = this.nativeTurn(s);
+    if (turn && turn.at !== s.meta.nativeThrough && this.wroteItself(s, turn)) s.meta.nativeThrough = turn.at;
+  }
+
+  /** Whether the message may belong to a turn that is still running in another app. */
+  private unanswered(s: BridgeSession, turn: TranscriptTurn, now = Date.now()): boolean {
+    return !turn.settled && now - Date.parse(turn.at) <= ABANDONED_TURN_MS && !this.wroteItself(s, turn) && !this.cutShort(s, turn);
+  }
+
+  /** Whether the turn was codeaw's own and went down with its process, so that nobody will finish it. */
+  private cutShort(s: BridgeSession, turn: TranscriptTurn): boolean {
+    if (!this.passive(s)) return false;
+    if (turn.entrypoint !== undefined) {
+      const agent = this.registry.get(s.meta.agentId);
+      if (!this.native.ownKind(agent.config, turn)) return false;
+      const alive = this.native.writersAlive(agent.id, agent.config, s.meta.backendId, turn, this.opts.claudeProcessAlive);
+      if (alive !== undefined) return alive === 0;
+    }
+    // Codex does not say who wrote a message, but the bridge knows which of its own turns ended with it.
+    const at = Date.parse(turn.at), run = this.runs.interrupted(s.id);
+    return !!run?.startedAt && !!run.endedAt && at >= run.startedAt && at <= run.endedAt + AGENT_STOP_MS;
   }
 
   /**
@@ -1244,8 +1290,7 @@ export class SessionManager implements AgentHandlers, McpHost {
    * message makes the agent answer it there, which would write into that app's running turn.
    */
   private turnOver(s: BridgeSession, turn: TranscriptTurn, now = Date.now()): boolean {
-    if (!turn.settled && now - Date.parse(turn.at) <= ABANDONED_TURN_MS) return false;
-    return !this.desktopHolder(s)?.busy;
+    return !this.unanswered(s, turn, now) && !this.desktopHolder(s)?.busy;
   }
 
   /**
@@ -1296,11 +1341,15 @@ export class SessionManager implements AgentHandlers, McpHost {
     }
     const inUse = () => !!s.turn || !!s.activating || (!forQueue && s.queued > 0) || s.pending.size > 0;
     if (inUse()) return true;
+    let own: string | undefined;
     if (!this.passive(s)) {
       // A terminal can write the native transcript while our process is still live, too.
       if (s.meta.connection === "desktop" || (!this.movedElsewhere(s) && !this.desktopWroteSince(s))) return true;
       if (s.steering.size) throw acp.RequestError.invalidRequest(undefined, "Waiting for the agent to confirm an insertion; try again shortly");
       log.info(`Another app continued ${s.id}; closing the backend that has not seen that`);
+      const last = this.nativeTurn(s);
+      // Its process may take a moment to go, and must not pass for another app's meanwhile.
+      if (last && this.wroteItself(s, last)) own = last.at;
       await this.releaseBackend(s);
       if (inUse()) return true;
       if (!this.passive(s)) return false;
@@ -1308,7 +1357,7 @@ export class SessionManager implements AgentHandlers, McpHost {
     const moved = this.movedElsewhere(s);
     if (!moved) return true;
     if (s.steering.size) throw acp.RequestError.invalidRequest(undefined, "Waiting for the agent to confirm an insertion; try again shortly");
-    if (!moved.settled && Date.now() - Date.parse(moved.at) <= ABANDONED_TURN_MS) {
+    if (moved.at !== own && this.unanswered(s, moved)) {
       throw acp.RequestError.invalidRequest(undefined, "Another app is in the middle of a turn in this chat. Send this after that turn ends.");
     }
     return this.catchUp(s);

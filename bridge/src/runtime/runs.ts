@@ -288,6 +288,14 @@ export class RunLedger {
 
   get(id: string) { return this.access(db => this.read(db, id)); }
 
+  /** The chat's last turn that ended because the bridge did. */
+  interrupted(session: string): Run | undefined {
+    return this.access(db => {
+      const row = db.prepare("SELECT snapshot FROM runs WHERE session=? AND state='interrupted' ORDER BY ordinal DESC LIMIT 1").get(session);
+      return row ? JSON.parse(String(row.snapshot)) : undefined;
+    });
+  }
+
   latest(session: string): Run | undefined {
     return this.access(db => {
       const row = db.prepare("SELECT snapshot FROM runs WHERE session=? ORDER BY ordinal DESC LIMIT 1").get(session);
